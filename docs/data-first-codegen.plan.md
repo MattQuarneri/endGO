@@ -1,6 +1,6 @@
 # Data-first code generation plan
 
-Teach endGO to read two metadata files — the API's shape (`api.openAPI.json`) and the data's shape (`database.sql`) — and generate the imperative code between them: endpoints, validation, auth, SQL, and the business-logic seams. Hand-written logic plugs into those seams and survives regeneration.
+Build the application's canonical object graph from `database.sql`, enrich it with typed queries from sqlc, and reconcile it with the contract in `api.openAPI.json`. Generate TypeScript models, API types, validators, endpoints, auth, SQL, and the business-logic seams from the checked result. Hand-written logic plugs into those seams and survives regeneration.
 
 Reference: [CloudC developer guide](../src/cloudC%20README.md), [CloudC plan](./cloudC.plan.md), [endpoint modules](../src/endpoint.ts), [validate middleware](../src/builtins/validate.ts). The first worked example is BetaBug (`taskimatic.com/betabug/betabug.openAPI.json` and `betabug.sql`).
 
@@ -11,10 +11,15 @@ Cloudflare's `chanfana-openapi-template` is **code-first**: you write Hono route
 This plan is **data-first**: the spec and the SQL are the inputs and the source of truth. Code is an output, and most of it is disposable.
 
 ```text
-api.openAPI.json ─┐                          ┌─ gen/types.ts, validators.ts
-                  ├─ read ─▶ IR ─▶ bind ─▶ check ─▶ emit ─┼─ gen/endpoints/*.ts, app.ts
-database.sql ─────┘   (endgo.ir.json)                 ├─ gen/sql.ts, migrations/
-                                                      └─ logic/*.ts  (created once, then yours)
+database.sql ──▶ throwaway database ──▶ catalog ──▶ canonical object graph ──┐
+schema + fixed named queries ──▶ sqlc JSON ───────▶ typed query shapes ─────┤
+api.openAPI.json ──▶ normalize ──────────────────▶ wire contract ──────────┤
+                                                                           ▼
+                                                        bind and check gen/ir.json
+                                                                           │
+                     ┌─────────────────────────────────────────────────────┴────┐
+                     ▼                                                          ▼
+         model, query and API code                                endpoints, ports, logic stubs
 ```
 
 What to borrow from Chanfana: generic list/create/read/update/delete behaviour (search fields, default ordering, pagination), a consistent error envelope, and a docs page served from the spec. What to leave behind: the class hierarchy, the runtime dependency on Zod, and deriving the contract from code.
@@ -79,6 +84,7 @@ Data-first doesn't contradict that. The schema here is **declared** (by `databas
 api/
   api.openAPI.json       the wire contract (OpenAPI 3.1; 3.0 accepted and upgraded)
   database.sql           the data contract (canonical dialect: Postgres — see decision 1)
+  queries.sql            optional named SQL queries for the canonical dialect
   endgo.config.json      targets, dialect, base path, overrides that don't belong in either file
 ```
 
@@ -122,11 +128,43 @@ Parsing Postgres DDL well is hard (dollar-quoted PL/pgSQL, nested comments — B
 - **Postgres dialect:** [PGlite](https://pglite.dev) (Postgres compiled to WASM, runs in-process in Bun/Node). Apply the file, then query `pg_catalog`/`information_schema` for schemas, tables, columns (type, nullability, default, identity), primary/foreign/unique keys, `CHECK` constraints, views and their columns, functions (argument names/types/defaults, return type, volatility, `SECURITY DEFINER`), roles, and grants including column grants.
 - **SQLite dialect:** apply to in-memory SQLite and read `sqlite_schema` plus `PRAGMA table_info / foreign_key_list / index_list`.
 
-This gives the real database's own interpretation, catches syntax errors as a side effect, and lets the same PGlite instance serve as LandCloud's local Postgres for dev and tests (including PL/pgSQL functions). A parser (`libpg-query`) is still useful for one thing the catalog can't give: `CHECK` expressions in structured form, so `answer IN ('a','b')` can become an enum in validators. Use it only for that.
+This gives the real database's own interpretation and catches syntax errors. LandCloud can use PGlite for local dev and tests, including PL/pgSQL functions. The catalog reader uses `libpg-query` to turn `CHECK` expressions into structured constraints, so `answer IN ('a','b')` can become an enum in validators.
+
+## Building the canonical object graph with sqlc
+
+The reflected catalog gives each table and view a stable identity, qualified by schema where supported. Columns record SQL type, nullability, defaults and generated values. Primary and unique keys identify records, and foreign keys supply relationship edges, including the ordered column pairs for composite keys. Views and function signatures supply read shapes and callable operations. The TypeScript emitter uses that graph to derive `Row`, `Insert`, and `Update` types where applicable. A column can be nullable, optional on insert because of a default, or absent from write types because the database generates it. Relationship edges support binding and checking without implying that queries load related objects.
+
+When sqlc is enabled for a target, endGO runs a pinned `sqlc generate` at build time. It stages the target's schema SQL and fixed statements annotated with sqlc names and cardinality, such as `-- name: GetReportById :one`. The statements can come from `queries.sql`, a target-specific query file configured in `endgo.config.json`, or fixed statements endGO plans from operation bindings. An operation can bind an authored query with `x-endgo.bind.query`. Convention bindings are resolved provisionally before planning their fixed statements. endGO then analyzes the batch and checks the resulting signatures against the final bindings. Dynamic filters and projections stay with `endgo/rest`. [sqlc generation](https://docs.sqlc.dev/en/latest/howto/generate.html)
+
+Use sqlc's built-in `gen.json` output and normalize it into the graph's query nodes. Keep parameter and result names, types, nullability, cardinality, and any source-column links reported by sqlc. Computed columns and joins have query-specific result shapes. Catalog metadata supplies storage constraints and relationships, and sqlc supplies the analyzed shape of each named statement. endGO emits driver-neutral TypeScript query types and bindings and executes them through CloudC. [sqlc JSON configuration](https://docs.sqlc.dev/en/latest/reference/config.html#json)
+
+Postgres and SQLite both use the same JSON path with separate dialect inputs. By default sqlc reads files and needs no database connection. Postgres still uses PGlite for catalog reflection, and SQLite uses an in-memory SQLite database. When targeting D1 from Postgres, feed sqlc the translated SQLite DDL and SQLite statements. Validate each enabled target independently. Keep catalog-only generation available for targets without sqlc. A binding that explicitly requires a named query must resolve and analyze successfully for its target. [sqlc database support](https://docs.sqlc.dev/en/latest/reference/language-support.html) · [sqlc analyzers](https://docs.sqlc.dev/en/latest/howto/generate.html)
+
+## Generating and reconciling the OpenAPI contract
+
+Normalize OpenAPI to 3.1, resolve references while retaining source locations, and record each operation's path, query, headers, and body inputs along with status-specific response bodies and headers. From these schemas, endGO emits TypeScript wire types and Standard Schema validators. A wire type can represent a projection, a renamed field, or an object assembled from several relations.
+
+For each bound operation, resolve wire fields to table columns, function arguments or results, or sqlc query parameters and result fields. Use name matching for conventional bindings and allow explicit request and response field mappings under `x-endgo.bind` for renames and projections. Use a custom operation when conversion requires business logic. Record the resolved mapping and any supported conversion in the IR so generated validators, ports, and response serialization agree. A JSON-valued SQL function can use the spec for the payload shape, with its SQL argument and return types checked at the boundary and contract tests covering the payload.
+
+For example, a report lookup can map the `reportId` path parameter to a named query's `id` parameter and serialize the query's `created_at` timestamp as the `createdAt` field in its `200` response. The OpenAPI schema declares the wire format as `date-time`.
+
+```json
+{
+  "x-endgo": {
+    "bind": {
+      "query": "GetReportById",
+      "request": { "id": "params.reportId" },
+      "responses": { "200": { "createdAt": "created_at" } }
+    }
+  }
+}
+```
+
+`endgo check` reconciles these normalized shapes before code emission. It checks request compatibility from wire to database and response compatibility from database to wire. The generated TypeScript then type-checks those mappings again at the points where the endpoint, operation, and database port meet.
 
 ## The IR
 
-`endgo.ir.json` is the single intermediate every emitter reads and the thing `endgo check` reasons about. It's JSON so it can be diffed in review and consumed by other tools (docs, SDK generators).
+`gen/ir.json` is the single intermediate every emitter reads and the thing `endgo check` reasons about. It's JSON so it can be diffed in review and consumed by other tools (docs, SDK generators).
 
 ```ts
 interface EndgoIR {
@@ -135,9 +173,11 @@ interface EndgoIR {
   schemas: Record<string, JsonSchema>;              // resolved components, $refs inlined or named
   data: {
     dialect: 'postgres' | 'sqlite';
-    relations: Relation[];                          // tables and views
+    relations: Relation[];                          // tables, views, columns, and keys
+    relationships: Relationship[];                 // foreign keys between canonical relations
     functions: SqlFunction[];
     roles: Role[];                                  // with table/column/function grants
+    queries: Record<string, QueryIR[]>;             // analyzed named queries by target
   };
   security: Record<string, SecurityScheme>;
   operations: OperationIR[];
@@ -149,12 +189,15 @@ interface OperationIR {
   path: string;                                     // OpenAPI form: /reports/{id}
   route: string;                                    // endGO form:   /reports/:id
   input: { params?: JsonSchema; query?: JsonSchema; headers?: JsonSchema; body?: JsonSchema };
-  responses: Record<string, { schema?: JsonSchema; headers?: string[] }>;
+  responses: Record<string, { schema?: JsonSchema; headers?: Record<string, JsonSchema> }>;
   security: Array<Record<string, string[]>>;        // OpenAPI semantics: any entry may satisfy
   binding:
     | { kind: 'table'; relation: string; action: 'select' | 'insert' | 'update' | 'delete'; keyed?: boolean }
     | { kind: 'call'; fn: string; argMode: 'named' | 'singleJson' }
+    | { kind: 'query'; name: string }
     | { kind: 'none' };
+  queryByTarget?: Record<string, string>;             // fixed statement behind a table or call binding
+  mappingByTarget?: Record<string, OperationMapping>; // resolved request and response field mappings
   policy?: CloudPolicy;
   invalidatedBy?: string[];
   logic: 'default' | 'custom';
@@ -167,8 +210,10 @@ interface OperationIR {
 ```text
 gen/                         overwritten on every run; header says "do not edit"
   ir.json
-  types.ts                   component schemas → TS types; relations → Row/Insert/Update types
-  validators.ts              JSON Schema → Standard Schema v1 validators (zero runtime deps)
+  model.ts                   canonical graph → Row/Insert/Update types
+  types.ts                   OpenAPI → component and operation wire types
+  validators.ts              OpenAPI JSON Schema → Standard Schema v1 validators (zero runtime deps)
+  queries/<target>.ts        sqlc shapes → typed parameters, results, and CloudC query bindings
   sql.ts                     parameterised statements per operation, as readable constants
   ports.ts                   per-operation Ports types + the factory that builds them from CloudC
   endpoints/<path>.ts        one defineEndpoint() per path, verbs mapped to operations
@@ -218,7 +263,7 @@ export const submitReport: Operation<Report, Accepted, SubmitReportPorts> = asyn
 
 ### Emit code, keep it thin
 
-Emitted code is readable and type-checked, and it calls a small runtime kit (`endgo/ops`, `endgo/rest`) for the parts that are the same everywhere: the PostgREST filter parser (column names whitelisted from the IR, values always bound as parameters), `Prefer` handling, the error envelope, and response serialisation. Statements that never vary are emitted as constants in `gen/sql.ts`, so a reviewer can grep for exactly what SQL an endpoint runs.
+Emitted code is readable and type-checked, and it calls a small runtime kit (`endgo/ops`, `endgo/rest`) for the PostgREST filter parser (column names whitelisted from the IR, values always bound as parameters), `Prefer` handling, the error envelope, and response serialisation. Fixed statements are emitted as constants in `gen/sql.ts`. When sqlc analyzes a statement, its generated binding references that same statement and executes it through the scoped CloudC port.
 
 ## Functions: push down or lift
 
@@ -241,6 +286,8 @@ Two sources describe who may do what, and the generator joins them:
 
 Fail closed: an operation whose role can't be resolved, or whose grant is missing, is a check error, not an open endpoint. On Postgres targets the Worker can also `SET ROLE` per request so Postgres enforces the grants (and any RLS) itself; on D1 the generated check is the only enforcement.
 
+The checker must establish the complete access footprint of an authored named query before enabling a generated endpoint for it. For supported statement shapes, resolve the referenced relations, columns, actions, and called functions and verify their privileges against the catalog. Queries whose footprint cannot be established require a custom operation with an explicit authorization policy. Generated fixed queries inherit the checked access of their table or function binding.
+
 Public operations (BetaBug's widget endpoints) get a generated reminder in `check` output that they need rate limiting; the plan adds an optional `x-endgo.rateLimit` that emits a Cloudflare Rate Limiting binding check.
 
 ## Keeping the two files honest: `endgo check`
@@ -249,8 +296,10 @@ Because neither file is derived from the other, they can drift. `endgo check` fa
 
 - An operation with no `operationId`, or two with the same one.
 - A convention-bound path naming a relation or function that doesn't exist.
-- A request/response schema property with no matching column (or function argument / result field), or the reverse for required columns without a default.
-- Type mismatches: `integer` vs `text`, `format: date-time` vs `timestamptz`, nullable vs `required`, `maxLength` vs `varchar(n)`, `enum` vs a `CHECK (x IN …)` list.
+- An unresolved field mapping, a missing required query argument or insert column without a default, or a required response field the binding cannot supply.
+- Incompatible wire and SQL types or constraints after supported conversions. Check nullability separately from field presence, and check types, formats, lengths, enums, and `CHECK` constraints where the catalog or query analysis provides them.
+- Query result cardinality incompatible with the operation, such as a multi-row result mapped directly to a single-object response or a single-row lookup with no declared response for a miss.
+- A missing or ambiguous named query, failed sqlc analysis for an enabled target, or an unresolved query type that requires explicit typing before the operation can be generated.
 - A security requirement with no role mapping, or a role lacking the grant the operation needs.
 - A lifted function (D1 target) whose logic file still contains the generated `TODO`.
 - `x-endgo` keys it doesn't recognise (typos shouldn't silently do nothing).
@@ -261,14 +310,14 @@ It reports, it never auto-fixes: the SQL owns storage types and constraints, the
 
 | Command | Does |
 | --- | --- |
-| `endgo ir` | Read both files, write `gen/ir.json`. |
-| `endgo check` | Bind and run the consistency rules; non-zero exit on errors. |
+| `endgo ir` | Reflect the schema, normalize OpenAPI, run enabled sqlc analysis, and write `gen/ir.json` with the resolved bindings. |
+| `endgo check` | Run the same pipeline and check the reconciled contracts for each configured target. Exit non-zero on errors. |
 | `endgo gen` | `check`, then emit `gen/`, create missing `logic/` files, emit contract tests. |
-| `endgo gen --watch` | Regenerate when either file changes; pairs with `wrangler dev` / LandCloud. |
+| `endgo gen --watch` | Regenerate when the schema, OpenAPI, query files, or codegen config change. Pairs with `wrangler dev` and LandCloud. |
 | `endgo diff` | Plan the migration from the deployed schema to `database.sql` (CloudC `Init.Table` → `diff`). |
 | `endgo scaffold-spec` | Draft `api.openAPI.json` from `database.sql`. |
 
-The generator lives in its own workspace package (`packages/gen`, published as `@endgo/gen`), so its dev-time dependencies (PGlite, a JSON Schema bundler, `libpg-query`) never reach the zero-dependency runtime.
+The generator lives in its own workspace package (`packages/gen`, published as `@endgo/gen`). PGlite, the JSON Schema bundler, `libpg-query`, and the pinned sqlc CLI used by enabled targets are build-time dependencies of the generator.
 
 ## BetaBug as the worked example
 
@@ -287,6 +336,8 @@ Every BetaBug operation resolves by convention except caching on `getConfig`:
 
 On a Postgres target the result is zero hand-written logic files. On a D1 target, `config`, `report` and `poll_response` become three lifted stubs (and `is_live`'s rollout hash needs a JS port that matches `hashtext`, or a switch to a hash both sides can compute).
 
+Use `getConfig` to exercise the fixed-query path. The Postgres target plans a named statement for `betabug.config(app, page, session_id)` and checks its analyzed arguments and result against the OpenAPI operation. Use `updateReports` to exercise catalog-derived write types, column grants, and dynamic filters. On D1, the lifted `getConfig` implementation retains the API types and validators and can call SQLite queries analyzed for that target.
+
 ## Phases
 
 ### Phase 0: Hand-written spike
@@ -299,13 +350,15 @@ Write, by hand, the exact code the generator should produce for BetaBug, running
 
 - OpenAPI loader: resolve `$ref`s, upgrade 3.0 → 3.1, collect operations, normalise paths to endGO routes.
 - SQL reader: PGlite and in-memory SQLite introspection; `libpg-query` for `CHECK` expressions.
-- `endgo ir` command; snapshot tests on BetaBug and the Chanfana `tasks` example (translated to the two files).
+- Canonical graph with keys and relationships. Verify pinned sqlc JSON output against representative Postgres and SQLite named queries, then normalize parameters and results into the IR.
+- `endgo ir` command with snapshot tests on BetaBug and the Chanfana `tasks` example.
 
 **Done when:** `gen/ir.json` for BetaBug is stable and reviewed.
 
 ### Phase 2: Binder and checker
 
-- Convention binding, `x-endgo` parsing, role mapping from config.
+- Convention binding, fixed query planning, `x-endgo` field mappings, and role mapping from config.
+- Reconcile normalized OpenAPI inputs and responses with the catalog and analyzed query shapes for each target.
 - Every rule in the check list above, each with a failing fixture.
 
 **Done when:** `endgo check` passes on BetaBug and each seeded drift (renamed column, missing grant, typo'd extension) fails with a readable message pointing at both files.
@@ -320,14 +373,14 @@ Write, by hand, the exact code the generator should produce for BetaBug, running
 
 ### Phase 4: Emitters
 
-Types, validators, SQL constants, ports, endpoints, auth, app, served spec, logic stubs, contract tests. Generation-gap handling: never touch an existing `logic/` file; warn when its exported type no longer matches.
+Emit canonical data types, sqlc-backed query bindings, OpenAPI wire types and validators, SQL constants, ports, endpoints, auth, the app, the served spec, logic stubs, and contract tests. Preserve existing `logic/` files and report exported types that no longer match.
 
 **Done when:** `endgo gen` on BetaBug reproduces the Phase 0 golden output (modulo formatting), and the generated contract tests pass against LandCloud.
 
 ### Phase 5: Targets and migrations
 
 - Postgres push-down target first (it's BetaBug's).
-- D1 target: translate the portable subset of the catalog (tables, views, keys, defaults, `CHECK`s) to SQLite DDL, emit lifted stubs, and report unsupported features (PL/pgSQL, roles, RLS, sequences shared across tables) as check errors.
+- D1 target: translate the portable subset of the catalog (tables, views, keys, defaults, `CHECK`s) to SQLite DDL, analyze the target's fixed queries with sqlc when enabled, emit lifted stubs, and report unsupported features (PL/pgSQL, roles, RLS, sequences shared across tables) as check errors.
 - `endgo diff` via `Init.Table`.
 
 **Done when:** BetaBug deploys to both a Postgres-backed and a D1-backed Worker from the same two files, with the D1 one needing only the three ported function bodies.
@@ -350,15 +403,17 @@ Phases 1–2 and Phase 3 can run in parallel: the generator side and the runtime
 
 ## Decisions to settle before coding
 
-1. **Canonical SQL dialect.** *Recommendation:* Postgres. It's the only dialect that can carry functions, roles and grants, PGlite makes it local and testable, and D1 becomes a translated target with a documented subset. The alternative (SQLite as canonical) keeps everything on D1 but moves all logic out of the SQL file.
+1. **Canonical SQL dialect.** Use Postgres for BetaBug so its functions, roles, and grants are available. Use PGlite locally and translate the supported subset for D1. SQLite-first services can build the same graph and run sqlc without Postgres.
 2. **Emit code or interpret the IR at runtime.** *Recommendation:* emit, for readability, tree-shaking and type checking. An interpreted `app.mount(fromIR(ir))` mode is a cheap later add-on for prototyping, since both share the runtime kit.
 3. **How much PostgREST to speak.** *Recommendation:* the subset BetaBug's spec uses: `eq, neq, gt, gte, lt, lte, like, ilike, in, is`, `order`, `limit`/`offset`, `select` (columns only, no embedding), `Prefer: return=representation|minimal`, and the profile headers. Anything else is a 400, not a silent ignore.
 4. **Where per-operation behaviour lives.** *Recommendation:* in the spec as `x-endgo`, so the contract and its operational policy are reviewed together; `endgo.config.json` holds only target/environment settings.
 5. **Which file wins on disagreement.** *Recommendation:* neither; `check` reports and a human fixes. SQL owns storage, the spec owns the wire.
+6. **sqlc integration.** Enable pinned sqlc JSON analysis for fixed queries by target and emit TypeScript through endGO. Keep the catalog as the source for the canonical model and use analyzed signatures for query-specific types.
 
 ## Risks and out of scope
 
 - **PL/pgSQL on D1** is impossible; lifted functions are real hand-porting work, and two implementations of the same rule can diverge. Contract tests generated from spec examples are the guard.
 - **PGlite coverage**: extensions it lacks (some PostGIS, `pg_cron`) make introspection fail. Fallback: introspect a real Postgres via `DATABASE_URL`.
+- **sqlc inference** depends on the dialect and query. Exercise nullable expressions, joins, and function calls in the pinned-version fixtures. Require an explicit cast or other SQL change where an enabled binding cannot infer a usable type.
 - **Security**: generated public endpoints are only as safe as the grants. The checker fails closed, but rate limiting and abuse protection still need deliberate configuration.
 - **Out of scope:** GraphQL, client SDK generation (the IR makes it easy later), multi-database operations, automatic data migrations beyond the DDL diff, and non-Cloudflare control-plane provisioning.
