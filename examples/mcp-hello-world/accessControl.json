@@ -1,0 +1,42 @@
+{
+  "defaultPolicy": "deny",
+  "public": [
+    "/",
+    "/health",
+    "/mcp",
+    "/mcp/code/hello.js"
+  ],
+  "bypass": [],
+  "policies": {
+    "adminOnly": {
+      "roles": ["admin", "controller"],
+      "domains": ["mentic.com"],
+      "users": ["usr_vip"],
+      "denyReason": "Requires admin role on mentic.com (or allowlisted user)"
+    }
+  },
+  "rules": [
+    {
+      "endpoint": "/mcp/code/serverSecret.js",
+      "denyAll": true,
+      "denyReason": "Server-side only: this MCP code file cannot be sent to clients"
+    },
+    {
+      "endpoint": "/mcp/code/*",
+      "denyAll": true,
+      "denyReason": "Code delivery denied unless explicitly allowed in accessControl.json"
+    }
+  ],
+  "mcp": {
+    "defaultPolicy": "deny",
+    "public": [
+      "tool:hello"
+    ],
+    "rules": [
+      {
+        "target": "tool:server_secret",
+        "policy": "adminOnly"
+      }
+    ]
+  }
+}

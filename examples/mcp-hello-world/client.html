@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>endGO MCP Hello World MVP</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #111; }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin: 1rem 0; }
+    button, select, input { padding: 0.5rem 0.75rem; font-size: 0.95rem; }
+    pre { background: #f4f4f6; padding: 1rem; border-radius: 8px; overflow-x: auto; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; background: #e6f4ea; color: #137333; }
+    .badge.server { background: #fce8e6; color: #c5221f; }
+  </style>
+</head>
+<body>
+  <h1>endGO MCP Hello World MVP</h1>
+  <p>All MCP tools live in <code>/mcp</code>. <code>accessControl.json</code> controls both tool access and whether a code file may be sent to the browser for client-side execution.</p>
+
+  <div class="row">
+    <label for="persona">Caller:</label>
+    <select id="persona">
+      <option value="">Guest (unauthenticated)</option>
+      <option value="user-token">Bob (user @ example.com)</option>
+      <option value="vip-token">Vera (allowlisted usr_vip)</option>
+      <option value="admin-token">Alice (admin @ mentic.com)</option>
+    </select>
+    <input id="nameInput" value="endGO" placeholder="Name for hello" />
+    <button id="btnList">1. List MCP Tools</button>
+    <button id="btnClientHello">2. Run hello.js Client-Side</button>
+    <button id="btnServerHello">3. Call hello Server-Side</button>
+    <button id="btnFetchSecret">4. Try Fetch serverSecret.js</button>
+    <button id="btnCallSecret">5. Call server_secret Server-Side</button>
+  </div>
+
+  <pre id="output">Click a button to test MCP discovery, client-side execution, and accessControl enforcement.</pre>
+
+  <script type="module">
+    const out = document.getElementById('output');
+    const persona = document.getElementById('persona');
+    const nameInput = document.getElementById('nameInput');
+
+    function authHeaders() {
+      const token = persona.value;
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
+    async function mcpRpc(method, params = {}) {
+      const res = await fetch('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method, params }),
+      });
+      return { status: res.status, body: await res.json() };
+    }
+
+    function show(label, data) {
+      out.textContent = `${label}\n\n${JSON.stringify(data, null, 2)}`;
+    }
+
+    document.getElementById('btnList').onclick = async () => {
+      show('POST /mcp (tools/list)', await mcpRpc('tools/list'));
+    };
+
+    document.getElementById('btnClientHello').onclick = async () => {
+      const mod = await import('/mcp/code/hello.js');
+      const result = mod.run({ name: nameInput.value });
+      show('Client-side import("/mcp/code/hello.js").run()', result);
+    };
+
+    document.getElementById('btnServerHello').onclick = async () => {
+      show('POST /mcp (tools/call -> hello)', await mcpRpc('tools/call', {
+        name: 'hello',
+        arguments: { name: nameInput.value },
+      }));
+    };
+
+    document.getElementById('btnFetchSecret').onclick = async () => {
+      const res = await fetch('/mcp/code/serverSecret.js', { headers: authHeaders() });
+      show('GET /mcp/code/serverSecret.js (expected 403)', {
+        status: res.status,
+        body: await res.json(),
+      });
+    };
+
+    document.getElementById('btnCallSecret').onclick = async () => {
+      show('POST /mcp (tools/call -> server_secret)', await mcpRpc('tools/call', {
+        name: 'server_secret',
+        arguments: { topic: 'quarterly-audit' },
+      }));
+    };
+  </script>
+</body>
+</html>

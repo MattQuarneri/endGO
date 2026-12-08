@@ -1,4 +1,23 @@
 export {
+  accessControl,
+  evaluateAccessControl,
+  evaluateMcpAccess,
+  validateAccessControlPolicy,
+  type AccessConstraint,
+  type AccessControlOptions,
+  type AccessControlPolicy,
+  type AccessDecision,
+  type AccessDenyCode,
+  type AccessRule,
+  type AccessSubject,
+  type DefaultAccessPolicy,
+  type McpAccessRule,
+  type McpAccessSection,
+  type McpOperationKind,
+  type McpOperationTarget,
+  type PolicySource,
+} from './accessControl.js';
+export {
   bearerAuth,
   requireAuth,
   requirePermission,
