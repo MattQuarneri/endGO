@@ -455,6 +455,21 @@ app.end('/mcp', createMcpHandler(app, {
 }));
 ```
 
+### Client-Side Code Delivery & Code-First Orchestration
+
+When MCP functional modules live in `/mcp/*.js`, `accessControl.json` also acts as the single authority deciding **where code is allowed to run**:
+
+- **Client-runnable modules**: Explicitly allow `GET /mcp/code/<file>.js` in `public` or an HTTP `rule`. Clients—and sandboxed **Code-First Orchestration** agents importing `/mcp/sdk.js`—can load and execute that module directly with zero network round-trip.
+- **Server-only modules**: Block `GET /mcp/code/<file>.js` with `denyAll: true` (and default-deny `/mcp/code/*`). The generated `/mcp/sdk.js` facade still exposes the tool to authorized callers as a native `async` function, but routes it through `POST /mcp` (`tools/call`) so source code, secrets, and LLM API keys never leave the server.
+- **Boot-time import-graph check**: Validate that no client-allowed `/mcp/*.js` file imports a server-only file (otherwise browser/sandbox imports would fail with `403`).
+- **Trust boundary**: Client-side execution is strictly a latency/UX optimization, never a security boundary. Any tool touching secrets, private data, `server.services.llm`, or authoritative writes must remain `server-only`.
+
+### Composition Rules (`ctx.mcp.call`, Gateways, and Loops)
+
+- **Internal consolidation (`ctx.mcp.call`)**: Server-side composite tools call sub-tools via `ctx.mcp.call(name, args)` rather than raw JS imports so `evaluateMcpAccess()` still runs against the original caller (`mode: 'asCaller'`). Any `mode: 'elevated'` sub-call must be explicitly policy-gated. Sub-tools can set `discoverable: false` to stay hidden from `tools/list` while remaining callable by composite tools.
+- **Gateway upstreams**: Aggregated downstream MCP servers mounted under a namespace (`github__create_issue`) are governed by standard wildcard rules (`"target": "tool:github__*"`), and upstream tools default to `server-only` code delivery.
+- **Code-First loop & budget protection**: Because Code-First Orchestration scripts execute loops and JSON-RPC batches, pair `accessControl.json` with per-caller rate/concurrency limits (especially on `server-only` reasoning tools that invoke `server.services.llm`), and return structured retryable error metadata (`retryable`, `retryAfterMs`) for clean `try/catch` handling.
+
 ### Stdio Transport Compatibility
 
 When running `endgo/mcp` over `stdio`, there is no HTTP `Request` or network peer IP. The `stdio` adapter builds a frozen `Requestor` from the local operator's configured identity/token and passes it into the same `evaluateMcpAccess()` callback (with `resolvePeerIp: () => '127.0.0.1'` if local operator trust is enabled).
