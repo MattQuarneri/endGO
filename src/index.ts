@@ -66,3 +66,20 @@ export {
   type EventDispatchOptions,
   type UnifiedOperation,
 } from './unified.js';
+export {
+  declaredManifest,
+  probeRuntime,
+  operatorConfigFromEnv,
+  reconcileCapabilities,
+  capabilitySummary,
+  CapabilityError,
+  KNOWN_ADAPTERS,
+  type Support,
+  type Provenance,
+  type GrpcMode,
+  type CapabilityManifest,
+  type CapabilityName,
+  type EndpointRequirements,
+  type OperatorConfig,
+  type ReconciledCapabilities,
+} from './capabilities.js';

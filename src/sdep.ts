@@ -35,6 +35,7 @@ import type {
   TransportKind,
 } from './types.js';
 import { streamMessagesToBytes } from './unified.js';
+import { capabilitySummary, type ReconciledCapabilities } from './capabilities.js';
 
 export { reply, emit, setSession, close } from './effects.js';
 
@@ -933,6 +934,8 @@ export interface SdepOptions {
   readonly secrets?: Readonly<Record<string, string>>;
   readonly eventSink?: SdepEventSink;
   readonly logger?: { info(msg: string, ...meta: unknown[]): void; error(msg: string, ...meta: unknown[]): void };
+  /** Reconciled deployment capabilities; surfaced by META CAPABILITIES. */
+  readonly deployment?: ReconciledCapabilities;
 }
 
 interface VersionRecord {
@@ -1086,6 +1089,7 @@ export class SdepControlPlane {
         default: 'vendor:endgo-v1',
         supported: ['vendor:endgo-v1', 'std:http-v1', 'std:json-rpc', 'std:cloudevents'],
       },
+      ...(this.opts.deployment ? { deployment: capabilitySummary(this.opts.deployment) } : {}),
     };
   }
 

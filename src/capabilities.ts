@@ -1,0 +1,418 @@
+/**
+ * Capability Manifest: reflect to discover, declare to decide,
+ * reconcile at boot, fail closed.
+ *
+ * Design: docs/capability-manifest.design.md. The manifest is feature-level,
+ * not protocol-level (Bun speaks HTTP/2 without trailers, so native gRPC
+ * still does not ride it), and every field carries provenance:
+ * `probed` (feature test at boot), `declared` (platform knowledge reflection
+ * cannot reach, versioned with the adapter), `configured` (operator env).
+ */
+
+export type Support = 'native' | 'ingress' | 'translated' | 'beta' | 'none';
+export type Provenance = 'probed' | 'declared' | 'configured';
+export type GrpcMode = 'native' | 'grpc-web' | 'connect';
+
+export interface CapabilityManifest {
+  readonly adapter: string;
+  readonly adapterVersion: string;
+  readonly probedAt: string;
+  readonly transports: {
+    readonly http1: Support;
+    readonly http2: Support;
+    readonly http3: Support;
+    readonly websocket: {
+      readonly support: Support;
+      readonly over: readonly ('http1' | 'http2')[];
+      readonly hibernation: boolean;
+    };
+    readonly grpc: {
+      readonly support: Support;
+      readonly modes: readonly GrpcMode[];
+      readonly streaming: { readonly client: boolean; readonly server: boolean; readonly bidi: boolean };
+    };
+  };
+  readonly features: {
+    readonly trailers: boolean;
+    readonly requestBodyStreaming: boolean;
+    readonly responseStreaming: boolean;
+    readonly fullDuplex: boolean;
+    readonly earlyHints: boolean;
+  };
+  readonly execution: {
+    readonly model: 'request-scoped' | 'long-lived';
+    readonly maxRequestMs: number | null;
+    readonly backgroundAfterResponse: boolean;
+    readonly scaleToZero: boolean;
+  };
+  readonly bindings: Readonly<Record<string, string>>;
+  readonly provenance: Readonly<Record<string, Provenance>>;
+  /** Date the declared facts were last verified against vendor docs. */
+  readonly declaredVerifiedAt: string;
+}
+
+export type CapabilityName =
+  | 'http1' | 'http2' | 'http3' | 'websocket' | 'grpc'
+  | 'trailers' | 'requestBodyStreaming' | 'responseStreaming'
+  | 'fullDuplex' | 'earlyHints' | 'backgroundAfterResponse';
+
+export interface EndpointRequirements {
+  readonly endpoint: string;
+  readonly require?: readonly CapabilityName[];
+  readonly grpc?: { readonly require: GrpcMode } | { readonly prefer: GrpcMode; readonly fallback: GrpcMode };
+  readonly maxRequestMs?: number;
+}
+
+export interface OperatorConfig {
+  /** Transports the operator enabled; undefined = all the manifest allows. */
+  readonly transports?: readonly string[];
+  /** Capability overrides; only narrowing values are honored. */
+  readonly capabilities?: Readonly<Record<string, 'off' | 'on'>>;
+  readonly bindings?: Readonly<Record<string, string>>;
+}
+
+export interface ReconciledCapabilities {
+  readonly manifest: CapabilityManifest;
+  readonly enabled: readonly CapabilityName[];
+  readonly grpcMode: GrpcMode | null;
+  readonly decisions: readonly string[];
+}
+
+export class CapabilityError extends Error {
+  readonly capability: string;
+  readonly endpoint: string | null;
+  readonly layer: 'manifest' | 'operator' | 'requirements';
+  constructor(capability: string, endpoint: string | null, layer: CapabilityError['layer'], message: string) {
+    super(message);
+    this.name = 'CapabilityError';
+    this.capability = capability;
+    this.endpoint = endpoint;
+    this.layer = layer;
+  }
+}
+
+const DECLARED_VERIFIED_AT = '2026-12-17';
+const ADAPTER_VERSION = '1';
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+function baseManifest(adapter: string): Mutable<CapabilityManifest> {
+  return {
+    adapter,
+    adapterVersion: ADAPTER_VERSION,
+    probedAt: new Date().toISOString(),
+    transports: {
+      http1: 'none', http2: 'none', http3: 'none',
+      websocket: { support: 'none', over: [], hibernation: false },
+      grpc: { support: 'none', modes: [], streaming: { client: false, server: false, bidi: false } },
+    },
+    features: {
+      trailers: false, requestBodyStreaming: false, responseStreaming: false,
+      fullDuplex: false, earlyHints: false,
+    },
+    execution: { model: 'long-lived', maxRequestMs: null, backgroundAfterResponse: false, scaleToZero: false },
+    bindings: {},
+    provenance: {},
+    declaredVerifiedAt: DECLARED_VERIFIED_AT,
+  };
+}
+
+function declare(m: Mutable<CapabilityManifest>, path: string): void {
+  (m.provenance as Record<string, Provenance>)[path] = 'declared';
+}
+function probed(m: Mutable<CapabilityManifest>, path: string): void {
+  (m.provenance as Record<string, Provenance>)[path] = 'probed';
+}
+
+/**
+ * Declared adapter profiles from the verified matrix in the design doc.
+ * These are platform facts reflection cannot reach; probeRuntime() overlays
+ * probed facts for the local runtimes.
+ */
+export function declaredManifest(adapter: string): CapabilityManifest {
+  const m = baseManifest(adapter);
+  const t = m.transports as Mutable<CapabilityManifest['transports']>;
+  const f = m.features as Mutable<CapabilityManifest['features']>;
+  const e = m.execution as Mutable<CapabilityManifest['execution']>;
+  switch (adapter) {
+    case 'cloudflare-workers':
+      t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'ingress';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: true };
+      // Native gRPC is a public-beta Spectrum -> Container path, not a
+      // Worker capability; grpc-web/connect transcoding is the Worker mode.
+      t.grpc = { support: 'beta', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true;
+      e.model = 'request-scoped'; e.backgroundAfterResponse = true; e.scaleToZero = true;
+      break;
+    case 'aws-lambda':
+      t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'ingress';
+      t.websocket = { support: 'ingress', over: ['http1'], hibernation: false };
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: false, bidi: false } };
+      f.responseStreaming = true;
+      e.model = 'request-scoped'; e.scaleToZero = true;
+      break;
+    case 'aws-ecs-alb':
+      t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
+      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      break;
+    case 'gcp-cloud-run':
+      t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
+      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      e.maxRequestMs = 3_600_000; e.scaleToZero = true;
+      break;
+    case 'azure-container-apps':
+      t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'none';
+      t.websocket = { support: 'ingress', over: ['http1'], hibernation: false };
+      t.grpc = { support: 'ingress', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
+      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      e.maxRequestMs = 240_000; e.scaleToZero = true;
+      break;
+    case 'bun':
+      t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'beta';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      // HTTP/2 without trailers: native gRPC does not ride it (yet).
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      break;
+    case 'node':
+      t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'none';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
+      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      break;
+    case 'deno':
+      t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'none';
+      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      // h2 present but Fetch exposes no trailers: native gRPC server is not
+      // expressible through Deno.serve alone.
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      break;
+    default:
+      throw new CapabilityError(adapter, null, 'manifest', `unknown adapter profile: ${adapter}`);
+  }
+  for (const path of [
+    'transports.http1', 'transports.http2', 'transports.http3',
+    'transports.websocket', 'transports.grpc', 'features', 'execution',
+  ]) declare(m, path);
+  return m;
+}
+
+export const KNOWN_ADAPTERS = [
+  'cloudflare-workers', 'aws-lambda', 'aws-ecs-alb', 'gcp-cloud-run',
+  'azure-container-apps', 'bun', 'node', 'deno',
+] as const;
+
+/**
+ * Reflect against the current runtime and overlay probed facts on the
+ * declared profile. `env` is injectable for tests.
+ */
+export function probeRuntime(env: Record<string, unknown> = globalThis as Record<string, unknown>): CapabilityManifest {
+  const isBun = typeof (env.Bun as { serve?: unknown } | undefined)?.serve === 'function';
+  const isDeno = typeof (env.Deno as { serve?: unknown } | undefined)?.serve === 'function';
+  const isWorkers = typeof env.WebSocketPair === 'function' && typeof env.caches === 'object';
+  const proc = env.process as { versions?: Record<string, string> } | undefined;
+  const isNode = !isBun && typeof proc?.versions?.node === 'string';
+
+  const adapter = isWorkers ? 'cloudflare-workers' : isBun ? 'bun' : isDeno ? 'deno' : isNode ? 'node' : 'node';
+  const m = declaredManifest(adapter) as Mutable<CapabilityManifest>;
+  m.probedAt = new Date().toISOString();
+
+  if (isWorkers) {
+    probed(m, 'transports.websocket');
+  }
+  if (isBun) {
+    probed(m, 'transports.http1');
+    const version = (env.Bun as { version?: string }).version ?? '';
+    // HTTP/2 in Bun.serve landed in the 1.4 line; older Bun is http1-only.
+    const [major, minor] = version.split('.').map(Number);
+    if (!(major > 1 || (major === 1 && minor >= 4))) {
+      (m.transports as Mutable<CapabilityManifest['transports']>).http2 = 'none';
+      (m.transports as Mutable<CapabilityManifest['transports']>).http3 = 'none';
+    }
+    probed(m, 'transports.http2');
+  }
+  if (isDeno) {
+    const upgrade = typeof (env.Deno as { upgradeWebSocket?: unknown }).upgradeWebSocket === 'function';
+    if (!upgrade) {
+      (m.transports as Mutable<CapabilityManifest['transports']>).websocket =
+        { support: 'none', over: [], hibernation: false };
+    }
+    probed(m, 'transports.websocket');
+  }
+  if (isNode) {
+    probed(m, 'transports.http1');
+    probed(m, 'transports.http2');
+  }
+  return m;
+}
+
+/** Parse ENDGO_* operator config. Unknown keys are ignored, never widening. */
+export function operatorConfigFromEnv(env: Record<string, string | undefined>): OperatorConfig {
+  const transports = env.ENDGO_TRANSPORTS
+    ? env.ENDGO_TRANSPORTS.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+  const capabilities: Record<string, 'off' | 'on'> = {};
+  const bindings: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    const cap = /^ENDGO_CAPABILITY_([A-Z0-9_]+)$/.exec(key);
+    if (cap && (value === 'off' || value === 'on')) {
+      capabilities[cap[1].toLowerCase()] = value;
+      continue;
+    }
+    const bind = /^ENDGO_BIND_([A-Z0-9_]+)$/.exec(key);
+    if (bind) bindings[bind[1].toLowerCase()] = value;
+  }
+  return { transports, capabilities, bindings };
+}
+
+function supportOf(m: CapabilityManifest, cap: CapabilityName): Support | boolean {
+  switch (cap) {
+    case 'http1': return m.transports.http1;
+    case 'http2': return m.transports.http2;
+    case 'http3': return m.transports.http3;
+    case 'websocket': return m.transports.websocket.support;
+    case 'grpc': return m.transports.grpc.support;
+    case 'backgroundAfterResponse': return m.execution.backgroundAfterResponse;
+    default: return m.features[cap];
+  }
+}
+
+function available(m: CapabilityManifest, cap: CapabilityName): boolean {
+  const s = supportOf(m, cap);
+  return typeof s === 'boolean' ? s : s !== 'none';
+}
+
+/**
+ * Reconcile endpoint requirements × manifest × operator config at boot.
+ * Fail closed: the first unmet requirement throws a CapabilityError naming
+ * the capability, the endpoint, and which layer said no. Operator config
+ * can enable, link, and narrow — never widen past the manifest.
+ */
+export function reconcileCapabilities(
+  requirements: readonly EndpointRequirements[],
+  manifest: CapabilityManifest,
+  operator: OperatorConfig = {},
+): ReconciledCapabilities {
+  const decisions: string[] = [];
+
+  // Operator 'on' for something the manifest does not have is a boot error,
+  // not a runtime 501.
+  for (const [cap, value] of Object.entries(operator.capabilities ?? {})) {
+    if (value === 'on' && !available(manifest, cap as CapabilityName)) {
+      throw new CapabilityError(
+        cap, null, 'operator',
+        `ENDGO_CAPABILITY_${cap.toUpperCase()}=on but adapter ${manifest.adapter} does not provide ${cap}; ` +
+        'operator config can enable and narrow, never assert a capability into existence',
+      );
+    }
+  }
+
+  const narrowed = new Set(
+    Object.entries(operator.capabilities ?? {}).filter(([, v]) => v === 'off').map(([k]) => k),
+  );
+  const transportAllow = operator.transports ? new Set(operator.transports) : null;
+
+  const enabled = new Set<CapabilityName>();
+  let grpcMode: GrpcMode | null = null;
+
+  for (const req of requirements) {
+    for (const cap of req.require ?? []) {
+      if (!available(manifest, cap)) {
+        throw new CapabilityError(
+          cap, req.endpoint, 'manifest',
+          `endpoint ${req.endpoint} requires ${cap}, which adapter ${manifest.adapter} does not provide`,
+        );
+      }
+      if (narrowed.has(cap)) {
+        throw new CapabilityError(
+          cap, req.endpoint, 'operator',
+          `endpoint ${req.endpoint} requires ${cap}, but operator config narrowed it off`,
+        );
+      }
+      if (transportAllow && ['http1', 'http2', 'http3', 'websocket', 'grpc'].includes(cap) && !transportAllow.has(cap)) {
+        throw new CapabilityError(
+          cap, req.endpoint, 'operator',
+          `endpoint ${req.endpoint} requires ${cap}, but ENDGO_TRANSPORTS does not enable it`,
+        );
+      }
+      enabled.add(cap);
+    }
+
+    if (req.grpc) {
+      const modes = manifest.transports.grpc.modes;
+      if ('require' in req.grpc) {
+        if (!modes.includes(req.grpc.require)) {
+          throw new CapabilityError(
+            'grpc', req.endpoint, 'manifest',
+            `endpoint ${req.endpoint} requires grpc mode ${req.grpc.require}, ` +
+            `but adapter ${manifest.adapter} offers [${modes.join(', ') || 'none'}]`,
+          );
+        }
+        grpcMode = req.grpc.require;
+      } else if (modes.includes(req.grpc.prefer)) {
+        grpcMode = req.grpc.prefer;
+      } else if (modes.includes(req.grpc.fallback)) {
+        grpcMode = req.grpc.fallback;
+        decisions.push(
+          `endpoint ${req.endpoint}: grpc prefer ${req.grpc.prefer} unavailable on ${manifest.adapter}, using fallback ${req.grpc.fallback}`,
+        );
+      } else {
+        throw new CapabilityError(
+          'grpc', req.endpoint, 'manifest',
+          `endpoint ${req.endpoint} wants grpc ${req.grpc.prefer} (fallback ${req.grpc.fallback}), ` +
+          `but adapter ${manifest.adapter} offers [${modes.join(', ') || 'none'}]`,
+        );
+      }
+      if (narrowed.has('grpc')) {
+        throw new CapabilityError(
+          'grpc', req.endpoint, 'operator',
+          `endpoint ${req.endpoint} requires grpc, but operator config narrowed it off`,
+        );
+      }
+      enabled.add('grpc');
+    }
+
+    if (req.maxRequestMs !== undefined && manifest.execution.maxRequestMs !== null
+        && req.maxRequestMs > manifest.execution.maxRequestMs) {
+      throw new CapabilityError(
+        'maxRequestMs', req.endpoint, 'manifest',
+        `endpoint ${req.endpoint} needs ${req.maxRequestMs}ms requests, ` +
+        `but adapter ${manifest.adapter} caps requests at ${manifest.execution.maxRequestMs}ms`,
+      );
+    }
+  }
+
+  const bindings = { ...manifest.bindings, ...(operator.bindings ?? {}) };
+  const provenance = { ...manifest.provenance };
+  if (operator.bindings && Object.keys(operator.bindings).length > 0) {
+    provenance.bindings = 'configured';
+  }
+  const reconciledManifest: CapabilityManifest = { ...manifest, bindings, provenance };
+
+  return { manifest: reconciledManifest, enabled: [...enabled], grpcMode, decisions };
+}
+
+/** The deployment block SDEP META CAPABILITIES surfaces. */
+export function capabilitySummary(reconciled: ReconciledCapabilities): Record<string, unknown> {
+  const m = reconciled.manifest;
+  return {
+    adapter: m.adapter,
+    adapter_version: m.adapterVersion,
+    probed_at: m.probedAt,
+    declared_verified_at: m.declaredVerifiedAt,
+    transports: m.transports,
+    features: m.features,
+    execution: m.execution,
+    bindings: m.bindings,
+    provenance: m.provenance,
+    enabled: reconciled.enabled,
+    grpc_mode: reconciled.grpcMode,
+    decisions: reconciled.decisions,
+  };
+}
