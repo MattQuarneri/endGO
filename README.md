@@ -18,6 +18,44 @@ Every handler receives an immutable tripartite context (`{ request, requestor, s
 - **`requestor`** — frozen identity snapshot (`user`, `tenant`, `roles`, `permissions`, `locale`, `timezone`) with a lazy `device` Proxy that avoids parsing `User-Agent` until accessed.
 - **`server`** — per-request scoped `env` and `ctx` (`ExecutionContext`), DI containers (`modules`, `services`, `cache`), `logger`, `router`, `reply()`, and lifecycle events.
 
+## Unified Event Model (canonical)
+
+As of 2026-12-17 the SDEP **Unified Event Model** is endGO's canonical core: every transport (HTTP, WebSockets, typed RPC, MCP, SDEP-deployed services) is a shell feeding the same envelope router, policy gate, and handler contract. The tripartite handler above is one execution binding of that core — `REQ_CTX_RES`, the HTTP binding — and existing `app.end()` / verb-map code is unchanged.
+
+The five handler signatures (execution bindings) are:
+
+| Signature | Shape | Role |
+| --- | --- | --- |
+| `REQ_RES` | `(Request) => Response` | Unary adapter |
+| `REQ_CTX_RES` | `({ request, requestor, server }) => Response` | Legacy tripartite HTTP binding |
+| `ACTOR_PAY_SRV` | `(actor, payload, server) => …` | Unary adapter |
+| `ACTOR_EVT_SRV` | `(actor, event, ctx) => Effect \| Effect[]` | **Default** for new multi-transport operations |
+| `ACTOR_STREAM_BIDI` | `(actor, inputStream, ctx) => outputStream` | Stream-pinned opt-in (see `streamPolicy`) |
+
+An `ACTOR_EVT_SRV` handler receives the frozen actor (requestor), a normalized `EndGOEvent` (`kind`, `transport`, `shape`, shape-extracted `routeKey`, `params`, `query`, `headers`, reassembled `payload`, decoded `input`, `signal`), and an enriched server context. Instead of mutating sockets it returns declarative **effects**, executed atomically by the shell (validate all, then apply in order; the first `reply` fulfills a unary response, `close` applies after delivery). The effect constructors `reply()`, `emit()`, `setSession()`, and `close()` are exported from the package root.
+
+The enriched context extends the tripartite `server` pillar with eight capabilities: `conn`, `session`, `cache` (TTL + tag invalidation), `sideChannel`, `kv`, `secrets`, `invoke` (internal unified-event RPC preserving actor/trace/policy), and `telemetry`.
+
+`defineEndpoint()` declares the binding explicitly — `signature`, `eventHandler` / `streamHandler`, `streamPolicy`, `mcp`, and Standard Schema `input` / `output` shared by the HTTP, RPC, and MCP bindings. With only `eventHandler` (or `streamHandler`) it defaults to `ACTOR_EVT_SRV` (or `ACTOR_STREAM_BIDI`) and adapts to HTTP dispatch automatically; legacy `actions` / `load` / `versions` default to `REQ_CTX_RES`.
+
+```ts
+import { defineEndpoint, reply } from 'endgo';
+
+export const chatSend = defineEndpoint({
+  id: 'chat.send',
+  path: '/chat/send',
+  signature: 'ACTOR_EVT_SRV',
+  eventHandler: (actor, event, ctx) => reply({ routeKey: event.routeKey }),
+});
+```
+
+Transport shells are explicit subpath exports, never imported by the root entry:
+
+- **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer` (multiplexed `{ id, routeKey, shape, payload }` frames, envelope routing, policy gate, atomic effects, dedicated `ACTOR_STREAM_BIDI` streams), `StreamPolicy` evaluation, and the injectable frame codec. Bun and Cloudflare upgrade seams live in `src/adapters/ws-bun.ts` / `src/adapters/ws-cloudflare.ts`.
+- **`endgo/rpc`** — typed RPC over the same operations: `createRpcClient<typeof routes>()` infers params/input/output from a route manifest; `createRpcHandler` / `registerRpcRoutes` serve it; transports are HTTP unary, multiplexed WebSocket frames, internal invoke, or `auto` (WS with HTTP fallback on connection failure).
+- **`endgo/sdep`** — the SDEP deployment control plane (`POST /v1/sdep`) and data-plane dispatch over the unified core. See [docs/sdep.implementation.md](./docs/sdep.implementation.md) and [docs/sdep.openAPI.json](./docs/sdep.openAPI.json).
+- **`endgo/mcp`** — MCP **catalog seam only** for now: operation-descriptor projection, provider/transform interfaces, hidden-means-uncallable enforcement via `evaluateMcpAccess`, and the `ACTOR_EVT_SRV` event binding. There is no MCP wire server yet; the entry-point/naming/schema decisions (meta-MCP D1–D9) are still open.
+
 ## Quickstart (Cloudflare Workers)
 
 ```ts

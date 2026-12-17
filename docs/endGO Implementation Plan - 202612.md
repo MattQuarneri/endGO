@@ -4,6 +4,8 @@
 
 **Start with A0.** The first product gate is a running reports example on Bun and a local Worker. One operation serves HTTP and MCP, uses a real tenant boundary and can move between two installed revisions. The next gate adds an independently qualified deployment service. No task here authorizes a production change, package publication, external data import or customer cutover.
 
+> **Status note — 2026-12-17.** Matthew has made the SDEP Unified Event Model canonical/ultimate (see [unified-sdep-event-plan.md](./unified-sdep-event-plan.md)). The SDEP control plane is implemented on main at `905eaa9c`. Implemented locally on top of that (uncommitted): the unified core (types/effects/context/envelope router), `endgo/ws`, and `endgo/rpc`; `defineEndpoint` carries `signature`/`streamPolicy`/`mcp`/`input`/`output`/`eventHandler`/`streamHandler` on the frozen module. `endgo/mcp` is a catalog seam only (descriptor/provider/transform, hidden-means-uncallable, event binding) — no wire server, and meta-MCP decisions D1–D9 remain parked, not decided here. Language updates: F1 — an operation handler is an `ACTOR_EVT_SRV` event handler, the legacy tripartite handler is the `REQ_CTX_RES` binding; F9 — sockets run via the `endgo/ws` multiplexer; F12 — MCP tools invoke unified events through the same dispatcher/policy. Baseline tests: 129 pass / 1 fail / 1 error, the pre-existing cloudland failure/error unchanged. No gate or row below is marked verified/complete by this note beyond that evidence; rows still close only on their listed checks, and Q1–Q10 are unchanged.
+
 ## 1. Baseline for the next agent
 
 Inspected local `main` at `87fd441`, one commit ahead of the locally recorded `origin/main`. Recheck the intended checkout and HEAD before making changes. Remote freshness was not verified.
@@ -15,6 +17,7 @@ Inspected local `main` at `87fd441`, one commit ahead of the locally recorded `o
 | [CloudC](../src/cloudC.ts) and [Cloudflare](../src/adapters/cloudflare.ts) are tracked. The older model and provider also exist. | Trace consumers before retiring anything. CloudLand currently subclasses the Cloudflare provider. Keep the small working provider available during extraction. |
 | [Store](../playground/state-store.ts), [manifest](../playground/state-manifest.ts) and [reload](../playground/hot-reload.ts) sketch persistence. | Imports such as `./pipeline` and `./store` do not resolve as written. Store put lacks conditional head replacement. Do not copy the reference server’s placeholder identity or public inventory. |
 | Local sibling `taskimatic.com` at `79d7031` contains `betabug/betabug.openAPI.json` and `betabug.sql`. Counted 10 paths and **25** operation IDs, versus 22 in the older plan. `../taskimatic/taskimatic_web/bunny.ts` exists locally. | Pin exact fixture hashes and count by HTTP method. Do not assume siblings exist in CI. Never ingest live state. Gateway, CloudC and Why endGO notes are Git-ignored. |
+| **Update 2026-12-17:** main at `905eaa9c` (SDEP control plane implemented) plus the uncommitted unified-core implementation (core, `endgo/ws`, `endgo/rpc`, `endgo/mcp` seam). `bun test` reports **129 passes, 1 failure and 1 error** — the pre-existing cloudland failure/error, unchanged. | Supersedes the 86/1/1 count above as the current baseline; the cloudland item (A1) is still open. Local implementation alone does not verify any gate row. |
 
 ## 2. Execution rules
 
@@ -61,6 +64,8 @@ A0 records failures first. A1 restores the baseline. Install the Worker project�
 **Exit.** A reviewer can reproduce the first demonstration through installed rollback without credentials for a hosted service. Track storage and router timing separately. Set budgets after repeatable measurements. If the new selection path fails, pin the original local target and disable optional bindings.
 
 ## 5. Gate S — live deployment (F4–F7)
+
+**Gate S note (2026-12-17).** SDEP is now an implemented deployment surface (control plane on main at `905eaa9c`) alongside the SDP/SDDL convergence question this gate describes. Where SDEP sits against SDP is still Matthew's call; Q3 and Q5 are unchanged and not decided by the implementation, and S1–S7 below are not thereby verified or complete.
 
 | ID | Needs | Deliverable and acceptance evidence |
 | --- | --- | --- |
@@ -137,4 +142,4 @@ Failure or skipped profiles and next verification
 Rollback steps / next eligible IDs
 ```
 
-**Source crosswalk.** Meta-MCP phases 0–2 map to A/B, 3–6 to M1–M4, 7 to M5, 8–9 to M6 and release review. Gateway phases 0–5 map to A/G. CloudC phases 0–4 map to A4/C. Data-first phases 0–6 map to GEN1–GEN5 and CLI work. SDP and SDDL converge in S1–S7. See the [feature spec source map](./endGO%20Feature%20Spec%20-%20202612.md#source-map) for the underlying designs.
+**Source crosswalk.** Meta-MCP phases 0–2 map to A/B, 3–6 to M1–M4, 7 to M5, 8–9 to M6 and release review. Gateway phases 0–5 map to A/G. CloudC phases 0–4 map to A4/C. Data-first phases 0–6 map to GEN1–GEN5 and CLI work. SDP and SDDL converge in S1–S7. Unified-plan phases ([unified-sdep-event-plan.md](./unified-sdep-event-plan.md), 2026-12-17): Phase 1 (core) done locally, Phase 2 (`endgo/ws`) and Phase 3 (`endgo/rpc`) implemented locally, Phases 4–5 are the meta-MCP work (M-gates above) and remain gated on D1–D9 — only the Phase 4 catalog seam exists so far. See the [feature spec source map](./endGO%20Feature%20Spec%20-%20202612.md#source-map) for the underlying designs.

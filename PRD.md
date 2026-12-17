@@ -4,12 +4,15 @@
 
 **endGO** is a zero-dependency, Inversion-of-Control (IoC) driven web framework designed to maximize modular composability. Unlike traditional frameworks that tightly couple HTTP verbs to the core application instance (e.g., `app.get()` in Hono), endGO adopts an endpoint-centric philosophy where paths are registered as discrete entities, and handlers remain purely functional. By splitting the execution context into three distinct pillars; the Request, the Requestor, and the Server, endGO guarantees strict isolation of side effects, high testability, and seamless alignment with modern, standards-based web runtimes and microservice issolation patterns.
 
+> **Canonical model (2026-12-17):** the SDEP **Unified Event Model** is endGO's ultimate core. Every transport (HTTP, WebSockets, typed RPC, MCP, SDEP-deployed services) is a shell feeding the same envelope router, policy gate, and handler contract. The tripartite context described in this document is the `REQ_CTX_RES` execution binding — the HTTP binding — of that core, not a competing model. `ACTOR_EVT_SRV` is the default signature for new multi-transport operations. See §4.1.
+
 ## 2. Core Architecture & Philosophy
 
 * **Endpoint-Centric Registration:** Endpoints are linked off the object context rather than as methods of the core app, enabling true microservice separation and modular file structures in endGO.
 * **Lazy Evaluation:** Payload parsing (JSON, Forms, Multipart) is deferred until explicitly requested by the handler, eliminating unnecessary processing overhead.
 * **Native Web Standards:** Relies heavily on native browser APIs (e.g., `Request`, `Response`, `URL`) over monolithic framework abstractions.
-* **Tripartite Handler Context:** Every endpoint receives exactly three objects representing the *What* (`request`), the *Who* (`requestor`), and the *Where/How* (`server`).
+* **Tripartite Handler Context (HTTP binding):** Under the `REQ_CTX_RES` binding, every endpoint receives exactly three objects representing the *What* (`request`), the *Who* (`requestor`), and the *Where/How* (`server`).
+* **Unified Event Model (canonical core):** Five handler signatures bind onto one core — `REQ_RES`, `REQ_CTX_RES`, and `ACTOR_PAY_SRV` are unary adapters, `ACTOR_EVT_SRV` (`(actor, event, ctx) => Effect[]`) is the stateless event default, and `ACTOR_STREAM_BIDI` is the stream-pinned opt-in. Event handlers return declarative effects (`reply` / `emit` / `setSession` / `close`) executed atomically by the transport shell, against an enriched server context (`conn`, `session`, `cache`, `sideChannel`, `kv`, `secrets`, `invoke`, `telemetry`).
 
 ## 3. System Interfaces & Instantiation in endGO
 
@@ -42,9 +45,9 @@ app.end('/api/tasks', {
 
 ```
 
-## 4. The Tripartite Context Model
+## 4. The Tripartite Context Model (`REQ_CTX_RES` binding)
 
-The handler signature `handler(request, requestor, server)` acts as the sole entry point for endpoint logic.
+The handler signature `handler({ request, requestor, server })` is the `REQ_CTX_RES` execution binding: the entry point for HTTP endpoint logic, and an adapter onto the Unified Event Model core (§4.1). It is not the sole entry point — `ACTOR_EVT_SRV` event handlers are the canonical default for new multi-transport operations, and legacy tripartite handlers keep working unchanged through this binding.
 
 ### I. The Request Object (The "What")
 
@@ -109,6 +112,24 @@ Acts as the dependency injection container, lifecycle manager, and utility belt 
 | `server.events` | `EventEmitter` | Exposes lifecycle hooks (e.g., `server.on('shutdown', cleanup)`). |
 | `server.reply` | `Function` | Standardized response builder injecting CORS and formatting payloads. |
 
+### 4.1 The Unified Event Model (canonical core)
+
+The five SDEP handler signatures are execution bindings onto one functional core; transport shells (HTTP/1.1, WebSockets, typed RPC, MCP, SDEP dispatch) normalize wire traffic into unified events, resolve them through the envelope router (fine-grained route → lifecycle hook → parent wildcard, per the Thin Envelope Rule), run the policy gate, invoke the handler, and execute its effects atomically.
+
+| Signature | Shape | Role |
+| --- | --- | --- |
+| `REQ_RES` | `(Request) => Response` | Unary adapter |
+| `REQ_CTX_RES` | `({ request, requestor, server }) => Response` | Legacy tripartite HTTP binding (§4) |
+| `ACTOR_PAY_SRV` | `(actor, payload, server) => …` | Unary adapter |
+| `ACTOR_EVT_SRV` | `(actor, event, ctx) => Effect \| Effect[] \| void` | **Default** for new multi-transport operations |
+| `ACTOR_STREAM_BIDI` | `(actor, inputStream, ctx) => outputStream` | Stream-pinned opt-in; allocation declared via `streamPolicy` |
+
+* **Event:** `EndGOEvent` carries `id`, `kind` (`http.request` / `conn.open` / `msg.received` / `conn.close`), `transport`, envelope `shape` (`vendor:endgo-v1`, `std:http-v1`, `std:json-rpc`, `std:cloudevents`), the shape-extracted `routeKey`, `params`, `query`, `headers`, the complete reassembled `payload`, decoded `input`, and an abort `signal`. Wire frames never leak into handlers.
+* **Effects:** handlers return declarative intents instead of mutating sockets — `reply(payload)` (first reply fulfills a unary response), `emit(target, payload)` (connection / session / topic), `setSession(patch)`, `close(code, reason)` (applied after any preceding reply). Constructors are exported from the package root; the shell validates the whole batch before applying any of it.
+* **Enriched context:** the `server` pillar plus eight capabilities — `conn`, `session`, `cache` (TTL + tag invalidation), `sideChannel`, `kv`, `secrets`, `invoke` (internal unified-event RPC preserving actor, trace, deadline, and policy), and `telemetry`. Physical sockets, affinity tables, and store URIs stay opaque inside the runtime.
+* **Declaration:** `defineEndpoint()` carries `signature`, `eventHandler` / `streamHandler`, `streamPolicy`, `mcp`, and Standard Schema `input` / `output` shared by the HTTP, RPC, and MCP bindings. Event/stream-only endpoints default to `ACTOR_EVT_SRV` / `ACTOR_STREAM_BIDI` and adapt to HTTP dispatch; legacy `actions` / `load` / `versions` default to `REQ_CTX_RES`.
+* **Subpaths:** `endgo/ws` (WebSocket multiplexer + `StreamPolicy` + frame codec; Bun/Cloudflare upgrade seams), `endgo/rpc` (typed client/server over HTTP, WS frames, or internal invoke), and `endgo/sdep` (deployment control plane + data-plane dispatch) are implemented. `endgo/mcp` is a catalog seam only — descriptor projection, provider/transform interfaces, hidden-means-uncallable enforcement, and the event binding — with no wire server until meta-MCP decisions D1–D9 are settled.
+
 ## 5. Middleware and Pipeline Processing
 
 Middleware in endGO should intercept the tripartite context before it reaches the final handler. Because endGO utilizes a `request.resolved` proxy, middleware can read headers or routing parameters without triggering heavy body-parsing prematurely. Authentication middleware will populate the `requestor` object, while logging middleware utilizes `server.logger`.
@@ -119,3 +140,4 @@ Handlers are designed to remain compatible with standard Web APIs. A handler can
 
 1. **Native Web API:** `return new Response(data, { status: 200 })`
 2. **Server Helper:** `return server.reply(200, data)` to apply global response formatting, automatically serialize JSON, and inject standard framework headers.
+3. **Unified effects:** an `ACTOR_EVT_SRV` handler returns `reply(data)` (optionally alongside `emit` / `setSession` / `close` effects); the shell turns the first reply into the unary HTTP/RPC response or the correlated WebSocket reply frame.

@@ -1,5 +1,7 @@
 To support Dependency Injection for the Router in EndGo, the core system must rely on an abstract `IRouter` interface. This ensures that EndGo never cares *how* paths are matched—only that a path and an HTTP method go in, and a specific handler and extracted parameters come out.
 
+> **Unified Event Model note (2026-12-17):** this document covers the HTTP router DI design. The handler types below are the legacy tripartite handlers — the `REQ_CTX_RES` execution binding of the canonical Unified Event Model. Alongside the HTTP `IRouter` there is now an **envelope router** for unified events (WebSocket frames, RPC, MCP, SDEP dispatch); see §5. The two routers coexist: `IRouter` matches HTTP path + method, the envelope router resolves a shape-extracted routing key. `ACTOR_EVT_SRV` is the default signature for new multi-transport operations.
+
 Here are the TypeScript interfaces defining this contract, along with the structural skeletons for the `RegExRouter` and `TrieRouter` implementations.
 
 ### 1. Handler & Match Types
@@ -8,7 +10,8 @@ Before defining the router, we must define the shapes of the handlers it will st
 
 ```typescript
 /**
- * The standard Tripartite EndGo handler signature.
+ * The legacy Tripartite EndGo handler signature — the REQ_CTX_RES
+ * execution binding of the Unified Event Model (HTTP binding).
  */
 export type EndGoHandler<Req, Reqstr, Srv> = (
   request: Req,
@@ -219,3 +222,25 @@ export class TrieRouter<Req, Reqstr, Srv> implements IRouter<Req, Reqstr, Srv> {
 }
 
 ```
+---
+
+### 5. Envelope Router (Unified Event Model)
+
+Implemented in `src/routers/envelope.ts` and exported from the package root (`EnvelopeRouter`, `resolveEnvelopeRoute`, `extractRouteKey`, `lifecycleHookFor`). This is the router for unified events — WebSocket frames, typed RPC, MCP operations, internal `ctx.invoke`, and SDEP data-plane dispatch — sitting alongside the HTTP `IRouter` above, not replacing it.
+
+**Thin Envelope Rule:** the runtime inspects only the connection path and a lightweight routing key extracted per envelope SHAPE — never arbitrary business payloads. `extractRouteKey(shape, payload, fallbackPath)` performs that extraction:
+
+| Shape | Routing key from | Logical input from |
+| --- | --- | --- |
+| `vendor:endgo-v1` | JSON frame `routeKey` / `op` / `method`, else the fallback (connection) path | `input` / `params` |
+| `std:json-rpc` | `method` (dotted methods map to `/a/b`) | `params` |
+| `std:cloudevents` | `type` (dotted types map to `/a/b`) | `data` |
+| `std:http-v1` | The HTTP path itself | — |
+
+**Resolution order** (`resolveEnvelopeRoute`, pure function over registered route patterns):
+
+1. **Fine-grained** exact route — e.g. `/chat/send`.
+2. **Lifecycle hook** at the nearest ancestor — `/chat/$message`, `/chat/$connect`, `/chat/$disconnect` (mapped from the event kind by `lifecycleHookFor`: `msg.received` → `$message`, `conn.open` → `$connect`, `conn.close` → `$disconnect`).
+3. **Nearest parent wildcard** — `/chat/*`, then the root wildcard `/*`.
+
+The original routing key is preserved in the resolution (and on the event) even when a hook or wildcard matched, so handlers can see what was actually addressed. `EnvelopeRouter<THandler>` is the stateful wrapper (`register` / `unregister` / `routes` / `resolve`); it owns registration and resolution only — policy evaluation (e.g. the accessControl evaluator, via the dispatcher's `authorize` gate) stays with the transport shell, between resolution and handler invocation.

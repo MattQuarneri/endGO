@@ -2,6 +2,8 @@
 
 Status: proposed. Companion to [Dynamic MCP in endGO](./dynamic.mcp.md), which owns the wire protocol, catalog snapshot, `accessControl.json` enforcement and Code-First SDK facade. This plan covers the layer above it: how a developer *gets* tools into that catalog with as little code as possible, from hand-written functions, files on disk, endpoint modules, OpenAPI, SQL and upstream servers. It implements the MCP half of the [Metaprogramming goal](./gateway-development-plan.md#metaprogramming).
 
+> **Status / unified-model note — 2026-12-17.** Matthew has made the SDEP Unified Event Model canonical/ultimate, and the SDEP control plane is implemented on main at `905eaa9c`. Operations are `ACTOR_EVT_SRV` event handlers — `(actor, event, ctx) → Effect[]` — and a `tools/call` is a unified event invoked via `ctx.invoke`/the dispatcher, through the same policy as HTTP/WS/RPC. `defineEndpoint` now carries `mcp`/`input`/`output`/`signature`/`streamPolicy` (plus `eventHandler`/`streamHandler`) metadata on the frozen module, and the catalog seam exists in `endgo/mcp` (descriptor/provider/transform, hidden-means-uncallable, event binding; implemented locally, uncommitted). The authoring surface and wire server below are still gated on meta-MCP decisions D1–D9, which remain parked — this note does not decide them.
+
 Reference: [FastMCP](https://gofastmcp.com) (Python) and its official [TypeScript port](https://github.com/PrefectHQ/fastmcp/tree/main/ts). endGO borrows FastMCP's authoring ergonomics and its provider/transform architecture, and adds what FastMCP doesn't have: data-first generation from SQL, one operation shared by HTTP and MCP, declarative policy, and edge portability with a zero-dependency core.
 
 ## What to take from FastMCP
@@ -58,7 +60,7 @@ app.mount('/mcp', mcp.fetch);                  // Streamable HTTP binding from d
 
 ### Handler signature
 
-`(input, ctx) => Output | Promise<Output>`, where `input` is the validated, typed argument object and `ctx` is:
+`(input, ctx) => Output | Promise<Output>`, where `input` is the validated, typed argument object and `ctx` is as tabulated below. This tool-handler shape is a *binding* onto the canonical unified handler `(actor, event, ctx) → Effect[]` (`ACTOR_EVT_SRV`): the catalog seam wraps `(input, ctx)` by building the event from the validated input, taking the actor from the authorized caller, and rendering the returned effects (notably the reply effect) as the tool result. Authors write the ergonomic form; dispatch, policy and composition (`ctx.invoke`) all run on the unified form.
 
 | Field | Purpose |
 | --- | --- |

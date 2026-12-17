@@ -1,13 +1,20 @@
+import type { StandardSchemaV1 } from './builtins/validate.js';
+import type { McpDeclaration } from './mcp/index.js';
 import { resolveVerb } from './routers/shared.js';
 import type {
+  BidiStreamHandler,
   DefaultEnv,
   endGOMiddleware,
+  EventHandler,
   ExtractParams,
   HandlerContext,
+  HandlerSignature,
   IRouter,
   PathResolver,
   RoutePayload,
+  StreamPolicy,
 } from './types.js';
+import { bidiToHttpHandler, toHttpHandler } from './unified.js';
 
 /**
  * Module or payload returned by a lazy endpoint loader.
@@ -159,6 +166,47 @@ export interface EndpointDefinition<
   >;
   /** Optional timeout in milliseconds before triggering fallback on safe reads (`GET`/`HEAD`). */
   timeoutMs?: number;
+  /**
+   * Unified Event Model execution binding. Defaults to `REQ_CTX_RES` for
+   * legacy `actions`/`load`/`versions`; `ACTOR_EVT_SRV` with `eventHandler`
+   * is the canonical default for new multi-transport operations, and
+   * `ACTOR_STREAM_BIDI` with `streamHandler` is the stream-pinned opt-in.
+   */
+  signature?: HandlerSignature;
+  /** ACTOR_EVT_SRV handler; adapted to HTTP dispatch automatically. */
+  eventHandler?: EventHandler<
+    TEnv,
+    any,
+    any,
+    ExtractParams<TPath>,
+    Record<string, string>,
+    TServices,
+    TUser,
+    TTenant,
+    TSession
+  >;
+  /** ACTOR_STREAM_BIDI handler; adapted to HTTP dispatch automatically. */
+  streamHandler?: BidiStreamHandler<
+    TEnv,
+    any,
+    any,
+    TServices,
+    TUser,
+    TTenant,
+    TSession
+  >;
+  /** Stream allocation policy (multiplex/dedicated/auto) for WS/RPC shells. */
+  streamPolicy?: StreamPolicy;
+  /**
+   * MCP exposure declaration (`true` or descriptor fields). Carried on the
+   * frozen module for the catalog seam in `endgo/mcp`; naming/entry-point
+   * decisions remain meta-MCP D1/D2/D4.
+   */
+  mcp?: boolean | McpDeclaration;
+  /** Standard Schema input contract (shared by HTTP/RPC/MCP bindings). */
+  input?: StandardSchemaV1;
+  /** Standard Schema output contract (shared by HTTP/RPC/MCP bindings). */
+  output?: StandardSchemaV1;
 }
 
 /**
@@ -198,6 +246,32 @@ export interface EndpointModule<
     TRouter,
     TResolver
   >;
+  /** Unified execution binding declared on the definition. */
+  readonly signature: HandlerSignature;
+  readonly streamPolicy?: StreamPolicy;
+  readonly mcp?: boolean | McpDeclaration;
+  readonly input?: StandardSchemaV1;
+  readonly output?: StandardSchemaV1;
+  readonly eventHandler?: EndpointDefinition<
+    TPath,
+    TEnv,
+    TServices,
+    TUser,
+    TTenant,
+    TSession,
+    TRouter,
+    TResolver
+  >['eventHandler'];
+  readonly streamHandler?: EndpointDefinition<
+    TPath,
+    TEnv,
+    TServices,
+    TUser,
+    TTenant,
+    TSession,
+    TRouter,
+    TResolver
+  >['streamHandler'];
 }
 
 function isLazyVersionEntry<TPayload>(
@@ -387,6 +461,22 @@ export function defineEndpoint<
   >;
 
   const middleware = Object.freeze([...(definition.middleware ?? [])]);
+  const signature: HandlerSignature =
+    definition.signature ??
+    (definition.streamHandler
+      ? 'ACTOR_STREAM_BIDI'
+      : definition.eventHandler
+        ? 'ACTOR_EVT_SRV'
+        : 'REQ_CTX_RES');
+  const metadata = {
+    signature,
+    streamPolicy: definition.streamPolicy,
+    mcp: definition.mcp,
+    input: definition.input,
+    output: definition.output,
+    eventHandler: definition.eventHandler,
+    streamHandler: definition.streamHandler,
+  };
 
   if (
     definition.actions &&
@@ -399,6 +489,28 @@ export function defineEndpoint<
       path: definition.path,
       middleware,
       payload: definition.actions,
+      ...metadata,
+    });
+  }
+
+  // Unified-only endpoint: event/stream handler adapted to HTTP dispatch.
+  if (
+    !definition.actions &&
+    !definition.load &&
+    !definition.versions &&
+    (definition.eventHandler || definition.streamHandler)
+  ) {
+    const payload = (
+      definition.streamHandler
+        ? bidiToHttpHandler(definition.streamHandler as any)
+        : toHttpHandler(definition.eventHandler as any)
+    ) as Payload;
+    return Object.freeze({
+      id: definition.id,
+      path: definition.path,
+      middleware,
+      payload,
+      ...metadata,
     });
   }
 
@@ -490,5 +602,6 @@ export function defineEndpoint<
     path: definition.path,
     middleware,
     payload: compiledHandler,
+    ...metadata,
   });
 }

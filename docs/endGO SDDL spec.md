@@ -1,5 +1,7 @@
 # endGO Service DDL — Architecture Design & Reference Implementation
 
+> **Status note (2026-12-17):** SDEP is implemented and checked in (`endgo/sdep`: control plane, wire handler, data-plane dispatch; see `docs/sdep.implementation.md`), and the SDEP **Unified Event Model** is canonical — `ACTOR_EVT_SRV` is the default handler signature, with the tripartite contract below as the `REQ_CTX_RES` HTTP binding. How SDDL, SDP, and SDEP converge, and where SDEP sits against SDP, remain Matthew's call. This note is the only update; the design body below is unchanged.
+
 ## 1. Design Document
 
 ### 1.1 Overview & Core Mental Model

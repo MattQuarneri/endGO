@@ -622,3 +622,264 @@ export interface endGOOptions<
     TResolver
   >;
 }
+
+// ---------------------------------------------------------------------------
+// Unified Event Model (SDEP v0.2) — canonical core signatures
+//
+// The Unified Event Model is endGO's functional core: every transport
+// (HTTP/1.1, WebSockets, typed RPC, MCP, later gRPC/QUIC) is an imperative
+// shell feeding the same envelope router, policy evaluator, and handler
+// contract. The five SDEP signatures are execution bindings onto this core:
+// REQ_RES / REQ_CTX_RES / ACTOR_PAY_SRV are unary adapters, ACTOR_EVT_SRV is
+// the stateless event default, ACTOR_STREAM_BIDI is the stream-pinned opt-in.
+// See docs/SDEP_Unified_Event_model_implemented_by_endGO.md and
+// docs/unified-sdep-event-plan.md.
+// ---------------------------------------------------------------------------
+
+/** The five SDEP handler signatures (execution bindings onto the unified core). */
+export type HandlerSignature =
+  | 'REQ_RES'
+  | 'REQ_CTX_RES'
+  | 'ACTOR_PAY_SRV'
+  | 'ACTOR_EVT_SRV'
+  | 'ACTOR_STREAM_BIDI';
+
+/** Affinity mode declared for a service/endpoint (SDEP `AFFINITY`). */
+export type AffinityMode = 'NONE' | 'SESSION' | 'REQUESTOR';
+
+/** Logical event kinds normalized by transport shells. */
+export type EventKind =
+  | 'http.request'
+  | 'conn.open'
+  | 'msg.received'
+  | 'conn.close';
+
+/** Transport that produced an event. */
+export type TransportKind =
+  | 'http1'
+  | 'ws'
+  | 'grpc'
+  | 'http3'
+  | 'stdio'
+  | 'internal';
+
+/** Envelope shape (SDEP `SHAPE`) used to extract the routing key. */
+export type EnvelopeShape =
+  | 'vendor:endgo-v1'
+  | 'std:http-v1'
+  | 'std:json-rpc'
+  | 'std:cloudevents';
+
+/**
+ * The unified event envelope. Wire-level frames never leak into handlers;
+ * shells reassemble complete logical messages into this record.
+ */
+export interface EndGOEvent<
+  TInput = unknown,
+  TParams = Record<string, string>,
+  TQuery = Record<string, string>,
+> {
+  readonly id: string;
+  readonly kind: EventKind;
+  readonly transport: TransportKind;
+  readonly shape: EnvelopeShape;
+  /** Routing key extracted per SHAPE (e.g. `/chat/send`), before resolution. */
+  readonly routeKey: string;
+  readonly method?: string;
+  readonly params: Readonly<TParams>;
+  readonly query: Readonly<TQuery>;
+  readonly headers: Headers;
+  /** Complete, reassembled logical message body. */
+  readonly payload: Uint8Array;
+  /** Lazily decoded & schema-validated logical input (RPC / MCP / validated HTTP). */
+  readonly input: TInput;
+  readonly signal: AbortSignal;
+  /** Raw HTTP Request when transport === 'http1' (kept out of pure event code). */
+  readonly rawRequest?: Request;
+}
+
+/** Destination for an `emit` effect / side-channel send. */
+export type EmitTarget =
+  | { readonly type: 'connection'; readonly id: string }
+  | { readonly type: 'session'; readonly id: string }
+  | { readonly type: 'topic'; readonly name: string };
+
+/**
+ * Declarative effect intents returned by ACTOR_EVT_SRV handlers and executed
+ * atomically by the shell: validate all, then apply in order. The first
+ * `reply` fulfills a unary (HTTP/RPC) response; `close` terminates the
+ * connection/stream after any preceding reply is delivered.
+ */
+export type Effect<TOutput = unknown> =
+  | {
+      readonly kind: 'reply';
+      readonly payload: TOutput;
+      readonly status?: number;
+      readonly headers?: ReplyHeaders;
+    }
+  | { readonly kind: 'emit'; readonly target: EmitTarget; readonly payload: unknown }
+  | { readonly kind: 'setSession'; readonly patch: Readonly<Record<string, unknown>> }
+  | { readonly kind: 'close'; readonly code: number; readonly reason?: string };
+
+/** One message on a dedicated ACTOR_STREAM_BIDI stream. */
+export interface StreamMessage<T = unknown> {
+  readonly id?: string;
+  readonly routeKey: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly payload: Uint8Array;
+  readonly data?: T;
+}
+
+/** Connection-local state capability (node-affine, discarded on conn.close). */
+export interface ConnCapability {
+  id(): string;
+  get(key: string): unknown;
+  set(key: string, value: unknown): void;
+  del(key: string): void;
+}
+
+/** Reconnect-safe session read view; mutated only via `setSession` effects. */
+export interface SessionCapability {
+  id(): string;
+  get(key: string): unknown;
+}
+
+/** Standardized cache capability with TTL and tag invalidation. */
+export interface CacheCapability {
+  get(key: string): unknown;
+  set(key: string, value: unknown, ttlMs?: number, tags?: readonly string[]): void;
+  del(key: string): void;
+  invalidate(tag: string): void;
+}
+
+/** Out-of-band mesh/broker capability (cross-node emit forwarding). */
+export interface SideChannelCapability {
+  publish(topic: string, msg: unknown): void;
+  send(target: EmitTarget, msg: unknown): void;
+  rpc(target: string, req: unknown): Promise<unknown>;
+}
+
+/** Environment-scoped key-value capability. */
+export interface KvCapability {
+  get(key: string): unknown;
+  set(key: string, value: unknown, ttlMs?: number): void;
+  del(key: string): void;
+}
+
+/** Environment-scoped secret lookup (never leaks raw env maps). */
+export interface SecretsCapability {
+  get(key: string): string | undefined;
+}
+
+/** Structured telemetry + runtime introspection capability. */
+export interface TelemetryCapability {
+  log(level: string, msg: string, fields?: Record<string, unknown>): void;
+  version(): string;
+  env(): string;
+  traceId(): string;
+}
+
+/** Options for an internal unified-event invocation (`ctx.invoke`). */
+export interface InvokeOptions {
+  readonly environment?: string;
+  readonly deadlineMs?: number;
+  readonly signal?: AbortSignal;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Enriched server context: the existing tripartite `server` pillar plus the
+ * Unified Event Model's logical state scopes and host capabilities.
+ * `cache` is the capability object (not the legacy raw Map); physical
+ * sockets, affinity tables, and store URIs stay opaque inside the runtime.
+ */
+export type EnrichedServerContext<
+  TEnv = DefaultEnv,
+  TServices = Record<string, unknown>,
+  TRouter = IRouter<any>,
+  TResolver = PathResolver,
+> = Omit<ServerContext<TEnv, TServices, TRouter, TResolver>, 'cache'> & {
+  readonly conn: ConnCapability;
+  readonly session: SessionCapability;
+  readonly cache: CacheCapability;
+  readonly sideChannel: SideChannelCapability;
+  readonly kv: KvCapability;
+  readonly secrets: SecretsCapability;
+  /** Internal unified-event RPC preserving actor, trace, deadline, and policy. */
+  invoke<TOut = unknown>(
+    routeKey: string,
+    payload: unknown,
+    opts?: InvokeOptions
+  ): Promise<TOut>;
+  readonly telemetry: TelemetryCapability;
+};
+
+/**
+ * ACTOR_EVT_SRV — stateless event mode (the unified default).
+ * Used for HTTP/1.1, WebSockets, typed RPC, MCP operations, and lazy FaaS.
+ */
+export type EventHandler<
+  TEnv = DefaultEnv,
+  TInput = unknown,
+  TOutput = unknown,
+  TParams = Record<string, string>,
+  TQuery = Record<string, string>,
+  TServices = Record<string, unknown>,
+  TUser = unknown,
+  TTenant = unknown,
+  TSession = unknown,
+> = (
+  actor: Requestor<TUser, TTenant, TSession>,
+  event: EndGOEvent<TInput, TParams, TQuery>,
+  ctx: EnrichedServerContext<TEnv, TServices>
+) =>
+  | Effect<TOutput>
+  | readonly Effect<TOutput>[]
+  | void
+  | Promise<Effect<TOutput> | readonly Effect<TOutput>[] | void>;
+
+/**
+ * ACTOR_STREAM_BIDI — stream-pinned mode (opt-in) for high-frequency streams
+ * requiring native backpressure and connection-pinned revisions.
+ */
+export type BidiStreamHandler<
+  TEnv = DefaultEnv,
+  TIn = unknown,
+  TOut = unknown,
+  TServices = Record<string, unknown>,
+  TUser = unknown,
+  TTenant = unknown,
+  TSession = unknown,
+> = (
+  actor: Requestor<TUser, TTenant, TSession>,
+  input: ReadableStream<StreamMessage<TIn>>,
+  ctx: EnrichedServerContext<TEnv, TServices>
+) =>
+  | ReadableStream<StreamMessage<TOut>>
+  | AsyncIterable<StreamMessage<TOut>>
+  | Promise<ReadableStream<StreamMessage<TOut>> | AsyncIterable<StreamMessage<TOut>>>;
+
+/** Stream allocation mode declared by a {@link StreamPolicy}. */
+export type StreamAllocationMode = 'multiplex' | 'dedicated' | 'auto';
+
+/**
+ * StreamPolicy: declared per-endpoint (or app-level default) so transport
+ * allocation stays out of business logic. Thresholds are host-configured;
+ * the runtime invents no defaults — `auto` promotes only past configured
+ * thresholds.
+ */
+export interface StreamPolicy {
+  readonly mode: StreamAllocationMode;
+  /** Promote to dedicated stream when sustained rate exceeds this (msg/sec). */
+  readonly maxMultiplexRatePerSec?: number;
+  /** Promote to dedicated stream when a message payload exceeds this (bytes). */
+  readonly maxMultiplexPayloadBytes?: number;
+  /** Require a dedicated stream for strict backpressure / head-of-line isolation. */
+  readonly requiresBackpressure?: boolean;
+  /** Pin revision for the stream lifetime vs. hot-swap per event. */
+  readonly affinity?: AffinityMode;
+  /** Maximum concurrent in-flight multiplexed events per connection. */
+  readonly maxInFlight?: number;
+  /** Drain timeout (ms) for dedicated streams during rollout/rollback. */
+  readonly drainTimeoutMs?: number;
+}

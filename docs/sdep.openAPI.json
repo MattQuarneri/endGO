@@ -836,7 +836,14 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Signature"
-            }
+            },
+            "example": [
+              "REQ_RES",
+              "REQ_CTX_RES",
+              "ACTOR_PAY_SRV",
+              "ACTOR_EVT_SRV",
+              "ACTOR_STREAM_BIDI"
+            ]
           },
           "context_extensions": {
             "type": "array",
@@ -846,9 +853,24 @@
                 "conn",
                 "session",
                 "cache",
-                "side_channel"
+                "side_channel",
+                "kv",
+                "secrets",
+                "invoke",
+                "telemetry"
               ]
-            }
+            },
+            "example": [
+              "conn",
+              "session",
+              "cache",
+              "side_channel",
+              "kv",
+              "secrets",
+              "invoke",
+              "telemetry"
+            ],
+            "description": "All eight enriched-context capabilities (Unified Event Model): conn, session, cache, side_channel, kv, secrets, invoke, telemetry."
           },
           "actor_policies": {
             "type": "array",
@@ -1157,7 +1179,7 @@
       },
       "UnifiedEvent": {
         "type": "object",
-        "description": "ACTOR_EVT_SRV normalized event envelope (Unified Event Model \u00a72.1).",
+        "description": "ACTOR_EVT_SRV normalized event envelope (Unified Event Model \u00a72.1). In-process the event also carries an abort signal and, for http1 transport, the raw Request; neither is serialized here.",
         "required": [
           "id",
           "kind",
@@ -1192,13 +1214,39 @@
           },
           "shape": {
             "type": "string",
+            "enum": [
+              "vendor:endgo-v1",
+              "std:http-v1",
+              "std:json-rpc",
+              "std:cloudevents"
+            ],
             "example": "vendor:endgo-v1"
           },
           "route_key": {
-            "type": "string"
+            "type": "string",
+            "description": "Routing key extracted per shape (Thin Envelope Rule), preserved even when a lifecycle hook or wildcard matched."
+          },
+          "service_path": {
+            "type": "string",
+            "description": "Resolved service path that matched (fine-grained, lifecycle hook, or parent wildcard), when it differs from route_key."
           },
           "method": {
             "type": "string"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "query": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "input": {
+            "description": "Decoded logical input extracted per shape (e.g. JSON-RPC params, CloudEvents data), when the shape carries one."
           },
           "headers": {
             "type": "array",

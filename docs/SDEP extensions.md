@@ -2,6 +2,38 @@
 
 Share & Compare supplies three cases for a future protocol revision.
 
+> **Status (2026-12-17):** Parts of this proposal are now represented in
+> the implemented SDEP v0.2 Unified Event Model; the rest remains
+> proposed, with no formats or parameters decided.
+>
+> **Now represented:**
+>
+> * `META CAPABILITIES` carries `actor_policies`, `payload_encodings`,
+>   and `host_interface_versions` (host-configurable lists; `endGO`
+>   defaults `["verified-profile", "service", "public"]`,
+>   `["application/json", "application/octet-stream"]`, and
+>   `["sdep-host-v1"]`).
+> * Every service `META` response exposes the **effective bindings** per
+>   version: version, runtime, signature, shape, affinity, source,
+>   environments, and whether a handler is bound.
+> * The verified **actor stays outside caller-controlled payload**:
+>   `ACTOR_PAY_SRV` and `ACTOR_EVT_SRV` receive the actor as a separate
+>   argument, never as a payload field.
+>
+> **Still proposed** (no grammar, format, or parameter values decided):
+>
+> * The versioned **binding manifest** pinned by digest alongside
+>   `SOURCE` — its grammar, digest format, route-conflict validation,
+>   and promotion semantics.
+> * **Invocation-level idempotency** policy — key scope, content-conflict
+>   detection, and retention interval for deduplicated writes.
+> * **Shared-state declarations** — logical storage dependencies,
+>   consistency requirements, and rollback compatibility rules.
+> * The finer actor-policy and payload-framing semantics below
+>   (authorization revisions, pre-profile public calls, path/query/body
+>   field separation, duplicate query keys, size limits) beyond the
+>   advertised policy/encoding names.
+
 ### Independent actions on a shared HTTP path
 
 Use a stable SDEP service path per action. The service path `/shareCompare/exportMe` can bind to `GET /v1/share-compare/me`, and `/shareCompare/eraseMe` can bind to `DELETE /v1/share-compare/me`. Each action keeps its own revision history, routing weights and rollback target. HTTP path templates carry parameter definitions for resources such as `/share-sets/{shareSetId}`.

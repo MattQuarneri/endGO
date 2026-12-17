@@ -2,6 +2,14 @@
 
 A design guide for bringing a lightweight, declarative `accessControl.json` access-control middleware into **endGO** — inspired by Bunny's `SecurityManager`, but trimmed down to fit endGO's zero-dependency, edge-portable, tripartite-context architecture.
 
+> **Status (2026-12-17): built.** The core evaluator and middleware landed 2026-12-08 (`src/builtins/accessControl.ts`: `validateAccessControlPolicy`, `evaluateAccessControl`, `evaluateMcpAccess`, `accessControl()`; exported from `endgo/middleware`; tests in `tests/access-control.test.ts`) — Phases 1–2 of §9 are done, and the "proposed" schema in §3 is the implemented one. Since then the Unified Event Model became canonical, and the same evaluator now also gates the unified surfaces, through each shell's `authorize` hook:
+>
+> - **Unified dispatch:** `UnifiedDispatcher` runs an operation's `authorize(actor, event)` gate after envelope-router resolution and before the `ACTOR_EVT_SRV` handler; a denied operation's handler never runs. Hosts wire that gate to `evaluateAccessControl` / `evaluateMcpAccess` as appropriate.
+> - **WebSocket handshake:** `endgo/ws`'s `StreamMultiplexer.attach` takes an `authorize` gate for `conn.open` (rejection closes the socket with 4403 before any message is accepted), and the Bun/Cloudflare upgrade seams run origin/actor checks before committing the upgrade. Per-message operations go through the same dispatcher gate as above.
+> - **MCP seam:** `endgo/mcp` uses `evaluateMcpAccess` for both per-caller catalog filtering and per-call enforcement (`mcpAccessAllowed` / `filterMcpCatalogForCaller` / `invokeMcpOperation`). An operation declared `expose: false` is **hidden = uncallable**: unlisted, and indistinguishable from unknown when called. Note `endgo/mcp` is currently a catalog seam only — there is no MCP wire server (`createMcpHandler` in §7's example does not exist yet); the entry-point/naming/schema decisions are meta-MCP D1–D9, still open.
+>
+> **SDEP dispatch auth is separate.** The `endgo/sdep` control plane does not use this evaluator: it has its own bearer hook (`createSdep({ authorize })`, or the `authToken` shared-secret shortcut, or explicit `allowUnauthenticated` for local dev), with `sdep:read/write/live/admin` scope checks when the resolved actor carries scopes. No verifier configured means `UNAUTHORIZED`, never silently open.
+
 ---
 
 ## 1. Why Add `accessControl.json` to endGO?

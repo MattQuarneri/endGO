@@ -8,6 +8,23 @@
 
 **Content-Type:** `application/sdep`
 
+> **Status / canonical model (2026-12-17):** The SDEP v0.2
+> [Unified Event Model](./SDEP_Unified_Event_model_implemented_by_endGO.md)
+> is the canonical, ultimate handler model for SDEP; where this v0.1 RFC's
+> original text conflicts with it, the Unified Event Model wins. There are
+> five handler signatures. `ACTOR_EVT_SRV` — `(actor, event, ctx) ->
+> Effect[]` — is the core and the default. `REQ_RES`, `REQ_CTX_RES`, and
+> `ACTOR_PAY_SRV` are unary execution bindings/adapters onto that core, not
+> separate dispatch pipelines. `ACTOR_STREAM_BIDI` is the stream-pinned
+> mode for dedicated bidirectional streams. SDEP is implemented in `endGO`:
+> the first slice (control plane, wire handler, META, guards) was checked
+> in at `905eaa9c`, and the unified core (types/effects/context/envelope
+> router, `endgo/ws`, `endgo/rpc`, and the `endgo/mcp` catalog seam) is
+> implemented on top of it. See the
+> [Unified Event Model](./SDEP_Unified_Event_model_implemented_by_endGO.md),
+> the [implementation plan](./unified-sdep-event-plan.md), and the
+> [implementation notes](./sdep.implementation.md).
+
 ---
 
 ## Abstract
@@ -22,10 +39,12 @@ SDEP is intentionally decoupled from any single runtime or binary ABI. Any web s
 
 * **Immutable Timestamp Versioning:** Every `DEPLOY` produces an immutable revision identified by an authoritative UTC ISO-8601 timestamp (`@YYYY-MM-DDTHH:MM:SSZ`, with optional millisecond precision for tie-breaking). Re-deploying identical code creates a new timestamp so audit history remains complete.
 * **Environments:** Every service path (e.g., `/payments/charge`) supports two isolated target environments: `STAGE` and `LIVE`.
-* **Handler Signatures:** SDEP standardizes three logical endpoint contracts:
-* `REQ_RES`: `(Request) -> Response` — Pure transforms, proxies, webhooks.
-* `REQ_CTX_RES`: `(Request, ServerContext) -> Response` — Standard APIs requiring host-injected logging, secrets, or state.
-* `ACTOR_PAY_SRV`: `(Requestor, Payload, Server) -> Response` — Authenticated domain RPCs where the gateway handles auth and framing.
+* **Handler Signatures:** SDEP standardizes five logical endpoint contracts (v0.2 Unified Event Model). `ACTOR_EVT_SRV` is the core and default; the three unary signatures are execution bindings/adapters onto it, and `ACTOR_STREAM_BIDI` is stream-pinned:
+* `ACTOR_EVT_SRV` *(core/default)*: `(Requestor, Event, ServerContext) -> Effect[]` — HTTP, WebSockets, RPC, and MCP operations as normalized events with declarative effects.
+* `REQ_RES` *(unary binding)*: `(Request) -> Response` — Pure transforms, proxies, webhooks.
+* `REQ_CTX_RES` *(unary binding)*: `(Request, ServerContext) -> Response` — Standard APIs requiring host-injected logging, secrets, or state.
+* `ACTOR_PAY_SRV` *(unary binding)*: `(Requestor, Payload, Server) -> Response` — Authenticated domain RPCs where the gateway handles auth and framing; the verified actor stays outside the caller-controlled payload.
+* `ACTOR_STREAM_BIDI` *(stream-pinned)*: `(Requestor, Stream<Message>, ServerContext) -> Stream<Message>` — High-frequency bidirectional streams, pinned to the opening revision.
 
 
 * **Vendor-Native Shapes:** By default, the concrete structure of `Request`, `Requestor`, `Payload`, and `ServerContext` matches the implementing vendor's native types (`vendor:<id>`). Clients may optionally request a portable standard shape (`std:<id>`, e.g., `std:http-v1`) if supported by the server.
@@ -68,19 +87,29 @@ SDEP operates over **HTTP/2 or HTTP/3** using a single control-plane endpoint.
 
 ### Capability Discovery (`META CAPABILITIES`)
 
-Clients inspect a server's supported runtimes, signatures, and shapes before deploying:
+Clients inspect a server's supported runtimes, signatures, context extensions, and shapes before deploying. Capability lists are host-configurable; a server advertises only what it actually supports:
 
 ```json
 {
   "status": "OK",
   "command": "META",
-  "sdep_version": "0.1",
+  "sdep_version": "0.2",
   "vendor": "acme-edge",
   "runtimes": ["node22", "python3.12", "wasm"],
-  "signatures": ["REQ_RES", "REQ_CTX_RES", "ACTOR_PAY_SRV"],
+  "signatures": [
+    "REQ_RES", "REQ_CTX_RES", "ACTOR_PAY_SRV",
+    "ACTOR_EVT_SRV", "ACTOR_STREAM_BIDI"
+  ],
+  "context_extensions": [
+    "conn", "session", "cache", "side_channel",
+    "kv", "secrets", "invoke", "telemetry"
+  ],
+  "actor_policies": ["verified-profile", "service", "public"],
+  "payload_encodings": ["application/json", "application/octet-stream"],
+  "host_interface_versions": ["sdep-host-v1"],
   "shapes": {
     "default": "vendor:acme-v2",
-    "supported": ["vendor:acme-v2", "std:http-v1", "std:json-rpc"]
+    "supported": ["vendor:acme-v2", "std:http-v1", "std:json-rpc", "std:cloudevents"]
   }
 }
 
@@ -120,6 +149,7 @@ Clients inspect a server's supported runtimes, signatures, and shapes before dep
                        "RUNTIME" <runtime_id>
                        "SIGNATURE" <handler_sig>
                        [ "SHAPE" <shape_id> ]
+                       [ "AFFINITY" <affinity_mode> ]
                        "SOURCE" <artifact_ref>
                        "TO" <env_target>
                        "FLOW" <flow_strategy>
@@ -212,10 +242,12 @@ Clients inspect a server's supported runtimes, signatures, and shapes before dep
 <flow_strategy>    ::= "IMMEDIATE"
                      | "ROLLED" "(" "STEP" <percentage> "," "INTERVAL" <duration> ")"
                      | "DELAYED" "(" ( <duration> | <timestamp> ) ")" ;
-<handler_sig>      ::= "REQ_RES" | "REQ_CTX_RES" | "ACTOR_PAY_SRV" ;
+<handler_sig>      ::= "REQ_RES" | "REQ_CTX_RES" | "ACTOR_PAY_SRV"
+                     | "ACTOR_EVT_SRV" | "ACTOR_STREAM_BIDI" ;
+<affinity_mode>    ::= "NONE" | "SESSION" | "REQUESTOR" ;
 <shape_id>         ::= ( "vendor" | "std" ) ":" <ident> ;
 <lifecycle_events> ::= <lifecycle_event> { "," <lifecycle_event> } | "ALL" ;
-<lifecycle_event>  ::= "DEPLOYED" | "PROMOTED" | "ROUTED" | "ROLLED_BACK" | "DROPPED" ;
+<lifecycle_event>  ::= "DEPLOYED" | "PROMOTED" | "ROUTED" | "ROLLED_BACK" | "GUARD_BREACHED" | "DROPPED" ;
 <alert_events>     ::= <alert_event> { "," <alert_event> } | "ALL" ;
 <alert_event>      ::= "POLICY_VIOLATION" | "GUARD_THREAT" | "GUARD_TRIGGERED" | "HEALTH_DEGRADED" ;
 <service_path>     ::= "/" <ident> { "/" <ident> } ;
@@ -291,11 +323,11 @@ Clients inspect a server's supported runtimes, signatures, and shapes before dep
 
 All webhook deliveries use **at-least-once** delivery with exponential backoff, a unique `event_id` for consumer idempotency, and HMAC signing via `X-SDEP-Signature: sha256=<hmac>` and `X-SDEP-Timestamp`.
 
-1. **Lifecycle Channel:** Fires on state mutations (`DEPLOYED`, `PROMOTED`, `ROUTED`, `ROLLED_BACK`, `DROPPED`).
+1. **Lifecycle Channel:** Fires on state mutations (`DEPLOYED`, `PROMOTED`, `ROUTED`, `ROLLED_BACK`, `GUARD_BREACHED`, `DROPPED`).
 2. **`HEARTBEAT` Channel:** Pushes a `META` snapshot on a fixed `INTERVAL` for continuous monitoring.
 3. **`ALERT` Channel:** Pushes urgent policy notifications:
 * `GUARD_THREAT`: Metric entered a warning band (e.g., 80% of threshold or 2 of 3 consecutive health failures) *before* automated intervention.
-* `GUARD_TRIGGERED`: Threshold breached and `ON_BREACH` action executed.
+* `GUARD_TRIGGERED`: Threshold breached and `ON_BREACH` action executed. One breach emits **both** names — `GUARD_BREACHED` on the lifecycle channel and `GUARD_TRIGGERED` on this alert channel — with identical `details`. They are two channel views of the same breach, not two breaches; subscribing to both channels delivers both.
 * `POLICY_VIOLATION` / `HEALTH_DEGRADED`: Out-of-band SLA or liveness failures.
 
 

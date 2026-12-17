@@ -23,3 +23,46 @@ export {
   type VerbResolution,
 } from './routers/index.js';
 export * from './types.js';
+export {
+  reply,
+  emit,
+  setSession,
+  close,
+  isEffect,
+  normalizeEffects,
+  executeEffects,
+  effectReplyToResponse,
+  type EffectSink,
+  type EffectExecution,
+} from './effects.js';
+export {
+  createEnrichedServerContext,
+  createUnifiedStores,
+  applySetSession,
+  disposeConnection,
+  subscribeTopic,
+  sdepMetaCapabilities,
+  type EnrichedContextOptions,
+  type SdepCapabilities,
+  type UnifiedStores,
+} from './context.js';
+export {
+  EnvelopeRouter,
+  resolveEnvelopeRoute,
+  extractRouteKey,
+  lifecycleHookFor,
+  type EnvelopeResolution,
+  type EnvelopeResolutionVia,
+  type ExtractedRouteKey,
+} from './routers/envelope.js';
+export {
+  createEvent,
+  fromHttpHandler,
+  toHttpHandler,
+  bidiToHttpHandler,
+  streamMessagesToBytes,
+  UnifiedDispatcher,
+  type DispatchResult,
+  type EventDispatchOptions,
+  type UnifiedOperation,
+} from './unified.js';

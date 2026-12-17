@@ -549,3 +549,47 @@ describe('SDEP unified event model + subscriptions', () => {
     await expect(exec(`UNSUBSCRIBE ${subId};`)).rejects.toMatchObject({ code: 'VERSION_NOT_FOUND' });
   });
 });
+
+describe('SDEP unified-core parity', () => {
+  test('emit payload preserved, cache tags work, shape routeKey extracted', async () => {
+    const { sdep, plane, exec } = harness();
+    plane.registerHandler('sha256:parity', {
+      signature: 'ACTOR_EVT_SRV',
+      handler: (_actor: any, event: any, ctx: any) => {
+        ctx.cache.set('k', 'v', undefined, ['tag1']);
+        const before = ctx.cache.get('k');
+        ctx.cache.invalidate('tag1');
+        return [
+          { kind: 'emit', target: { type: 'topic', name: 'chat' }, payload: { text: 'hello' } },
+          reply({ before, after: ctx.cache.get('k') ?? null, routeKey: event.routeKey, servicePath: event.servicePath }),
+        ];
+      },
+    });
+    await exec(
+      'DEPLOY /chat/$message RUNTIME wasm SIGNATURE ACTOR_EVT_SRV SHAPE std:json-rpc SOURCE sha256:parity TO LIVE FLOW IMMEDIATE;',
+    );
+    const res = await plane.dispatch(
+      new Request('https://example.com/chat/send', {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'chat.send', params: {}, id: 1 }),
+      }),
+      { actor },
+    );
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      before: 'v',
+      after: null,
+      routeKey: '/chat/send',
+      servicePath: '/chat/$message',
+    });
+    const emitEvent = plane.events.find((e) => e.event_type === 'EMIT');
+    expect(emitEvent?.details.payload).toEqual({ text: 'hello' });
+    expect(sdep).toBeDefined();
+  });
+
+  test('META CAPABILITIES advertises all eight context extensions', async () => {
+    const { exec } = harness();
+    const caps = await exec('META CAPABILITIES;');
+    expect(caps.data.context_extensions).toHaveLength(8);
+  });
+});

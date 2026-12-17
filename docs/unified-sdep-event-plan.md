@@ -1,7 +1,13 @@
 # Unified Architecture & Implementation Plan: SDEP Unified Event Model in `endGO`
 
-**Status:** Proposed Unified Plan  
-**Date:** December 15, 2026  
+**Status:** Implemented in `endGO` (locally, on top of main `905eaa9c`) —
+Phase 1 implemented; Phase 2 implemented as portable
+multiplexer/adapters; Phase 3 implemented against a route manifest;
+Phase 4 catalog seam only; Phase 5 not started. Phase 0 was explicitly
+**not** done in this slice (see its status note). Per-phase status
+annotations are dated 2026-12-17; the original phase text is preserved
+below them.  
+**Date:** December 15, 2026; status updated December 17, 2026  
 **Unifies:**
 - [SDEP Unified Event Model](./SDEP_Unified_Event_model_implemented_by_endGO.md) (SDEP v0.2)
 - [Making endGO a real Hono alternative](./Making%20endGO%20a%20real%20Hono%20alternative.md)
@@ -251,10 +257,29 @@ export interface StreamPolicy {
 ## 5. Unified Implementation Phases
 
 ### Phase 0 — Baseline Hygiene (Immediate)
+
+> **Status (2026-12-17): NOT done in this slice**, by task instruction.
+> The pre-existing `cloudland` test failure/error remains: the suite
+> stands at 129 pass / 1 fail / 1 error, with `tsc` clean. This phase is
+> still open exactly as written below.
+
 - Fix `tests/cloudland.test.ts` import (`../src/adapters/landcloud.js` → `../src/adapters/cloudland.js`) and keep deprecated `./adapters/landcloud` alias pointing to the canonical module so `bun test` returns to 100% green.
 - Verify shared gate: `npm run check`, `npm run build`, `bun test`, `npm run smoke:package`, `npm run test:worker`.
 
 ### Phase 1 — SDEP Core Signatures, Envelope Router, & Effect Runtime
+
+> **Status (2026-12-17): Implemented.** Core unified
+> types/effects/context/envelope router (`src/types.ts`, `src/effects.ts`,
+> `src/context.ts`, `src/routers/envelope.ts`, `src/unified.ts`);
+> `defineEndpoint` carries `signature`/`streamPolicy`/`mcp`/`input`/
+> `output`/`eventHandler`/`streamHandler`; the three unary signatures are
+> bindings onto the `ACTOR_EVT_SRV` core and `ACTOR_STREAM_BIDI` is
+> stream-pinned; `META CAPABILITIES` advertises `sdep_version: "0.2"`,
+> the five signatures, and all eight context extensions. SDEP parity
+> fixes landed with it (incl. one guard breach emitting both
+> `GUARD_BREACHED` on the lifecycle channel and `GUARD_TRIGGERED` on the
+> alert channel, with identical details).
+
 - **Files:** `src/types.ts`, `src/effects.ts`, `src/context.ts`, `src/routers/envelope.ts`, `src/endpoint.ts`, `src/endGO.ts`, `src/index.ts`.
 - Implement `EndGOEvent`, `Effect` (`reply`, `emit`, `setSession`, `close`), `EventHandler` (`ACTOR_EVT_SRV`), `BidiStreamHandler` (`ACTOR_STREAM_BIDI`), and `StreamPolicy`.
 - Implement `EnrichedServerContext` (`conn`, `session`, `cache`, `sideChannel`, `kv`, `secrets`, `invoke`, `telemetry`) with zero-dependency in-memory defaults and pluggable adapters.
@@ -263,6 +288,17 @@ export interface StreamPolicy {
 - Add `META CAPABILITIES` descriptor helper (`sdep_version: "0.2"`, supported signatures, context extensions, and shapes).
 
 ### Phase 2 — Stream Multiplexer & Portable WebSocket Adapters (`endgo/ws`)
+
+> **Status (2026-12-17): Implemented as portable multiplexer/adapters.**
+> `endgo/ws` ships the multiplexer, `StreamPolicy` evaluation, and frame
+> codec, with Bun and Cloudflare adapter seams
+> (`src/adapters/ws-bun.ts`, `src/adapters/ws-cloudflare.ts`). Promotion
+> under `mode: 'auto'` is signalled with a promotion hint frame;
+> rate/payload thresholds are host-configured — no default thresholds
+> were decided or invented. A live `workerd`/Bun harness run is still
+> unverified, so on-runtime behavior (hibernation, upgrade rejection,
+> backpressure) is not yet proven against either runtime.
+
 - **Files:** `src/ws/multiplexer.ts`, `src/ws/policy.ts`, `src/ws/envelope.ts`, `src/adapters/ws-bun.ts`, `src/adapters/ws-cloudflare.ts`, `src/ws/index.ts`.
 - Implement the `StreamMultiplexer` and `StreamPolicy` evaluator (enforcing `multiplex` vs. `dedicated` allocation, `maxInFlight`, payload/rate promotion hints, and per-event vs. per-stream revision pinning).
 - Implement portable WebSocket adapters:
@@ -271,6 +307,13 @@ export interface StreamPolicy {
 - Test origins, subprotocols, auth rejection before upgrade, multiplexed RPC frames, `emit` fan-out across connections, `setSession` persistence, `close(code, reason)`, and dedicated `ACTOR_STREAM_BIDI` backpressure on both Bun and `workerd`.
 
 ### Phase 3 — Typed RPC Client & Transport Negotiation (`endgo/rpc`)
+
+> **Status (2026-12-17): Implemented.** Typed client/server over HTTP,
+> multiplexed WebSocket frames, and internal invocation. The route
+> **manifest is the contract**: `InferAppRoutes<TApp>` extraction from an
+> app type is still open, so callers declare the manifest explicitly
+> rather than deriving it from `typeof app`.
+
 - **Files:** `src/rpc/client.ts`, `src/rpc/types.ts`, `src/rpc/transport-http.ts`, `src/rpc/transport-ws.ts`, `src/rpc/index.ts`.
 - Extract a typed route manifest from `endGO` / `defineEndpoint` (`InferAppRoutes<TApp>`).
 - Ship `createRpcClient<typeof app>({ url, transport: 'http' | 'ws' | 'auto', ... })`:
@@ -280,12 +323,27 @@ export interface StreamPolicy {
 - Add compile-time type tests and runtime tests over both Bun HTTP/WS and `workerd`.
 
 ### Phase 4 — Unified `endgo/mcp` Core & Authoring (Meta-MCP Phases 2–3)
+
+> **Status (2026-12-17): Catalog seam only.** `endgo/mcp` provides the
+> descriptor/provider/transform interfaces, hidden-means-uncallable
+> enforcement, and event binding — and no wire server. The rest of this
+> phase is gated on the parked meta-MCP decisions **D1, D2, D4, D5, D8,
+> and D9**; nothing here should be built past the seam until those are
+> decided. The `stdio` transport is unscheduled.
+
 - **Files:** `src/mcp/index.ts`, `src/mcp/catalog.ts`, `src/mcp/wire.ts`, `src/mcp/schema.ts`, `src/mcp/providers.ts`, `src/mcp/transforms.ts`.
 - Build `createMcp({ name, version, policy })`, `defineTool()`, zero-dep `t` schema builder (`~standard.validate` + `~standard.jsonSchema`), `McpProvider` (inline, filesystem, endpoint `mcp: true`), and `McpTransform` (incl. `bind()` and hidden-means-uncallable).
 - Execute every `tools/call` through the SDEP `ACTOR_EVT_SRV` pipeline (`ctx.invoke()`) and `evaluateMcpAccess()`.
 - Ship MCP 2026-07-28 Streamable HTTP (`server/discover`, `tools/list`, `tools/call`, batching) and port `examples/mcp-hello-world/` to delete its hand-rolled JSON-RPC switch.
 
 ### Phase 5 — Providers, Code-First SDK, & Rollout Parity (Meta-MCP Phases 4–6)
+
+> **Status (2026-12-17): Not started; gated** on the parked meta-MCP
+> decisions **D3, D6, and D7**. Open question carried with this phase:
+> whether the `endgo` CLI item below displaces, or is displaced by, the
+> meta-MCP plan's own tooling — unresolved, so no CLI surface is built
+> until that is settled.
+
 - OpenAPI provider (`openApiProvider` + `RouteMap` + `mcp.overlay.json`, tested against BetaBug fixture).
 - Resources, prompts, `input_required` continuations, and `ctx.mcp.call()`.
 - Per-caller Code-First SDK facade (`/mcp/sdk.js` + `/mcp/sdk.d.ts`) and `mcp.mount()` / `mountMcpUpstream()`.

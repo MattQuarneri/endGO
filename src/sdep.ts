@@ -17,7 +17,26 @@
  * are all injectable for deterministic tests. See
  * `docs/sdep.implementation.md` for the spec-to-code map and deferred items,
  * and `docs/sdep.openAPI.json` for the wire contract.
+ *
+ * The Unified Event Model types/effects are the shared core types from
+ * `src/types.ts` / `src/effects.ts` (re-exported here for compatibility);
+ * SDEP is the deployment control plane over that core, not a parallel copy.
  */
+import { executeEffects as executeCoreEffects, normalizeEffects } from './effects.js';
+import { extractRouteKey } from './routers/envelope.js';
+import type {
+  AffinityMode,
+  Effect as CoreEffect,
+  EmitTarget as CoreEmitTarget,
+  EnvelopeShape,
+  EventKind,
+  HandlerSignature,
+  StreamMessage as CoreStreamMessage,
+  TransportKind,
+} from './types.js';
+import { streamMessagesToBytes } from './unified.js';
+
+export { reply, emit, setSession, close } from './effects.js';
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -25,14 +44,9 @@
 
 export type SdepEnvironment = 'STAGE' | 'LIVE';
 
-export type SdepSignature =
-  | 'REQ_RES'
-  | 'REQ_CTX_RES'
-  | 'ACTOR_PAY_SRV'
-  | 'ACTOR_EVT_SRV'
-  | 'ACTOR_STREAM_BIDI';
+export type SdepSignature = HandlerSignature;
 
-export type SdepAffinity = 'NONE' | 'SESSION' | 'REQUESTOR';
+export type SdepAffinity = AffinityMode;
 
 export type SdepCommand =
   | 'DEPLOY'
@@ -134,48 +148,33 @@ export type SplitKey =
 // Unified Event Model (v0.2): Event envelope, Effects, enriched context
 // ---------------------------------------------------------------------------
 
-export type SdepEventKind = 'http.request' | 'conn.open' | 'msg.received' | 'conn.close';
-export type SdepTransport = 'http1' | 'ws' | 'grpc' | 'http3' | 'stdio' | 'internal';
+export type SdepEventKind = EventKind;
+export type SdepTransport = TransportKind;
 
 export interface SdepUnifiedEvent {
   readonly id: string;
   readonly kind: SdepEventKind;
   readonly transport: SdepTransport;
   readonly shape: string;
+  /** Original routing key (shape-extracted), preserved across hook/wildcard resolution. */
   readonly routeKey: string;
+  /** Resolved service path that matched (fine/lifecycle/wildcard). */
+  readonly servicePath?: string;
   readonly method?: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly query: Readonly<Record<string, string>>;
   readonly headers: readonly (readonly [string, string])[];
   readonly payload: Uint8Array;
+  readonly input?: unknown;
+  readonly signal: AbortSignal;
   readonly rawRequest?: Request;
 }
 
-export type EmitTarget =
-  | { readonly type: 'connection'; readonly id: string }
-  | { readonly type: 'session'; readonly id: string }
-  | { readonly type: 'topic'; readonly name: string };
+export type EmitTarget = CoreEmitTarget;
 
-export type Effect =
-  | { readonly kind: 'reply'; readonly payload: unknown; readonly status?: number; readonly headers?: Record<string, string> }
-  | { readonly kind: 'emit'; readonly target: EmitTarget; readonly payload: unknown }
-  | { readonly kind: 'setSession'; readonly patch: Readonly<Record<string, unknown>> }
-  | { readonly kind: 'close'; readonly code: number; readonly reason?: string };
+export type Effect = CoreEffect;
 
-export const reply = (payload: unknown, init?: { status?: number; headers?: Record<string, string> }): Effect => ({
-  kind: 'reply',
-  payload,
-  ...init,
-});
-export const emit = (target: EmitTarget, payload: unknown): Effect => ({ kind: 'emit', target, payload });
-export const setSession = (patch: Readonly<Record<string, unknown>>): Effect => ({ kind: 'setSession', patch });
-export const close = (code: number, reason?: string): Effect => ({ kind: 'close', code, reason });
-
-export interface StreamMessage<T = unknown> {
-  readonly id?: string;
-  readonly routeKey: string;
-  readonly headers?: Readonly<Record<string, string>>;
-  readonly payload: Uint8Array;
-  readonly data?: T;
-}
+export type StreamMessage<T = unknown> = CoreStreamMessage<T>;
 
 /**
  * Enriched ServerContext (Unified Event Model §4): logical state scopes and
@@ -191,7 +190,7 @@ export interface SdepServerContext {
   readonly session: { id(): string; get(key: string): unknown };
   readonly cache: {
     get(key: string): unknown;
-    set(key: string, value: unknown, ttlMs?: number): void;
+    set(key: string, value: unknown, ttlMs?: number, tags?: readonly string[]): void;
     del(key: string): void;
     invalidate(tag: string): void;
   };
@@ -1079,7 +1078,7 @@ export class SdepControlPlane {
       vendor: this.opts.vendor ?? 'endgo',
       runtimes: this.opts.runtimes ?? ['wasm', 'go1.23', 'node22', 'python3.12'],
       signatures: this.opts.signatures ?? [...SIGNATURES],
-      context_extensions: this.opts.contextExtensions ?? ['conn', 'session', 'cache', 'side_channel'],
+      context_extensions: this.opts.contextExtensions ?? ['conn', 'session', 'cache', 'side_channel', 'kv', 'secrets', 'invoke', 'telemetry'],
       actor_policies: this.opts.actorPolicies ?? ['verified-profile', 'service', 'public'],
       payload_encodings: this.opts.payloadEncodings ?? ['application/json', 'application/octet-stream'],
       host_interface_versions: this.opts.hostInterfaceVersions ?? ['sdep-host-v1'],
@@ -1772,12 +1771,14 @@ export class SdepControlPlane {
     version: string,
     actor: SdepActor,
     traceId: string,
+    opts: { connId?: string; sessionId?: string } = {},
   ): SdepServerContext {
-    const sessionId = actor.subject;
+    const sessionId = opts.sessionId ?? actor.subject;
     if (!this.sessions.has(sessionId)) this.sessions.set(sessionId, new Map());
     const sessionStore = this.sessions.get(sessionId)!;
-    if (!this.conns.has(traceId)) this.conns.set(traceId, new Map());
-    const connStore = this.conns.get(traceId)!;
+    const connId = opts.connId ?? traceId;
+    if (!this.conns.has(connId)) this.conns.set(connId, new Map());
+    const connStore = this.conns.get(connId)!;
     const now = () => this.nowMs();
     const cacheStore = this.cacheStore;
     const kvStore = this.kvStore;
@@ -1786,7 +1787,7 @@ export class SdepControlPlane {
     };
     const ctx: SdepServerContext = {
       conn: {
-        id: () => traceId,
+        id: () => connId,
         get: (k) => connStore.get(k),
         set: (k, v) => void connStore.set(k, v),
         del: (k) => void connStore.delete(k),
@@ -1798,8 +1799,12 @@ export class SdepControlPlane {
           if (!e || (e.expiresMs !== undefined && e.expiresMs <= now())) return undefined;
           return e.value;
         },
-        set: (k, v, ttlMs) =>
-          void cacheStore.set(k, { value: v, expiresMs: ttlMs ? now() + ttlMs : undefined, tags: new Set() }),
+        set: (k, v, ttlMs, tags) =>
+          void cacheStore.set(k, {
+            value: v,
+            expiresMs: ttlMs ? now() + ttlMs : undefined,
+            tags: new Set(tags ?? []),
+          }),
         del: (k) => void cacheStore.delete(k),
         invalidate: (tag) => {
           for (const [k, e] of cacheStore) if (e.tags.has(tag)) cacheStore.delete(k);
@@ -1807,11 +1812,11 @@ export class SdepControlPlane {
       },
       sideChannel: {
         publish: (topic, msg) =>
-          this.emit('lifecycle', 'SIDE_CHANNEL', svc.path, environment, version, { topic, msg: String(msg) }),
+          this.emit('lifecycle', 'SIDE_CHANNEL', svc.path, environment, version, { topic, msg }),
         send: (target, msg) =>
           this.emit('lifecycle', 'SIDE_CHANNEL', svc.path, environment, version, {
-            target: JSON.stringify(target),
-            msg: String(msg),
+            target,
+            msg,
           }),
         rpc: async (target, req) => this.invokeInternal(target, req, actor, environment),
       },
@@ -1873,6 +1878,8 @@ export class SdepControlPlane {
       environment?: SdepEnvironment;
       kind?: SdepEventKind;
       transport?: SdepTransport;
+      connId?: string;
+      sessionId?: string;
     } = {},
   ): Promise<Response> {
     await this.tick();
@@ -1894,7 +1901,7 @@ export class SdepControlPlane {
     }
     const started = this.nowMs();
     const traceId = nextId('trace');
-    const ctx = this.makeContext(svc, environment, version, actor, traceId);
+    const ctx = this.makeContext(svc, environment, version, actor, traceId, opts);
     let response: Response;
     try {
       response = await this.invokeHandler(record, svc, environment, actor, request, ctx, opts);
@@ -1906,6 +1913,7 @@ export class SdepControlPlane {
     out.headers.set('x-sdep-version', version);
     out.headers.set('x-sdep-environment', environment);
     out.headers.set('x-sdep-service', servicePath);
+    if (!opts.connId) this.conns.delete(traceId);
     this.telemetry.record({
       service: servicePath,
       environment,
@@ -1924,7 +1932,7 @@ export class SdepControlPlane {
     actor: SdepActor,
     request: Request,
     ctx: SdepServerContext,
-    opts: { kind?: SdepEventKind; transport?: SdepTransport },
+    opts: { kind?: SdepEventKind; transport?: SdepTransport; connId?: string; sessionId?: string },
   ): Promise<Response> {
     const handler = record.binding!.handler as (...args: unknown[]) => unknown;
     const payload = new Uint8Array(await request.clone().arrayBuffer());
@@ -1938,21 +1946,31 @@ export class SdepControlPlane {
         return valueToResponse(out);
       }
       case 'ACTOR_EVT_SRV': {
+        const url = new URL(request.url);
+        const extracted = extractRouteKey(
+          record.shape as EnvelopeShape,
+          payload,
+          url.pathname,
+        );
         const event: SdepUnifiedEvent = {
-          id: ctx.traceId(),
+          id: extracted.id ?? ctx.traceId(),
           kind: opts.kind ?? 'http.request',
           transport: opts.transport ?? 'http1',
           shape: record.shape,
-          routeKey: svc.path,
+          routeKey: extracted.routeKey,
+          servicePath: svc.path,
           method: request.method,
+          params: {},
+          query: Object.fromEntries(url.searchParams.entries()),
           headers: [...request.headers.entries()] as [string, string][],
           payload,
+          input: extracted.input,
+          signal: request.signal,
           rawRequest: request,
         };
         const out = await handler(actor, event, ctx);
-        const effects: Effect[] =
-          out === undefined || out === null ? [] : Array.isArray(out) ? (out as Effect[]) : [out as Effect];
-        return this.executeEffects(effects, svc, environment, actor, record.version);
+        const effects = normalizeEffects(out as Effect | readonly Effect[] | void);
+        return this.executeEffects([...effects], svc, environment, actor, record.version, opts.sessionId);
       }
       case 'ACTOR_STREAM_BIDI': {
         const input = new ReadableStream<StreamMessage>({
@@ -1964,58 +1982,48 @@ export class SdepControlPlane {
         const out = (await handler(actor, input, ctx)) as
           | ReadableStream<StreamMessage>
           | AsyncIterable<StreamMessage>;
-        const chunks: Uint8Array[] = [];
-        if (out instanceof ReadableStream) {
-          const reader = out.getReader();
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) chunks.push(value.payload);
-          }
-        } else {
-          for await (const msg of out) chunks.push(msg.payload);
-        }
-        const total = chunks.reduce((a, c) => a + c.length, 0);
-        const body = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          body.set(c, offset);
-          offset += c.length;
-        }
-        return new Response(body as BodyInit, { status: 200 });
+        // Stream output payloads back; never fully buffer a bidi stream.
+        return new Response(streamMessagesToBytes(out), { status: 200 });
       }
     }
   }
 
-  private executeEffects(
+  private async executeEffects(
     effects: Effect[],
     svc: ServiceState,
     environment: SdepEnvironment,
     actor: SdepActor,
     version: string,
-  ): Response {
-    let response: Response | undefined;
-    for (const effect of effects) {
-      if (effect.kind === 'reply') {
-        if (!response) response = valueToResponse(effect.payload, effect.status, effect.headers);
-      } else if (effect.kind === 'emit') {
+    sessionId?: string,
+  ): Promise<Response> {
+    const execution = await executeCoreEffects(effects, {
+      emit: (target, payload) => {
         this.emit('lifecycle', 'EMIT', svc.path, environment, version, {
-          target: JSON.stringify(effect.target),
+          target,
+          payload,
         });
-      } else if (effect.kind === 'setSession') {
-        if (!this.sessions.has(actor.subject)) this.sessions.set(actor.subject, new Map());
-        const store = this.sessions.get(actor.subject)!;
-        for (const [k, v] of Object.entries(effect.patch)) store.set(k, v);
-      } else if (effect.kind === 'close') {
-        if (!response) {
-          response = new Response(effect.reason ?? '', {
-            status: 200,
-            headers: { 'x-sdep-close-code': String(effect.code) },
-          });
-        }
-      }
+      },
+      setSession: (patch) => {
+        const id = sessionId ?? actor.subject;
+        if (!this.sessions.has(id)) this.sessions.set(id, new Map());
+        const store = this.sessions.get(id)!;
+        for (const [k, v] of Object.entries(patch)) store.set(k, v);
+      },
+    });
+    if (execution.reply) {
+      return valueToResponse(
+        execution.reply.payload,
+        execution.reply.status,
+        execution.reply.headers as Record<string, string> | undefined,
+      );
     }
-    return response ?? new Response(null, { status: 204 });
+    if (execution.close) {
+      return new Response(execution.close.reason ?? '', {
+        status: 200,
+        headers: { 'x-sdep-close-code': String(execution.close.code) },
+      });
+    }
+    return new Response(null, { status: 204 });
   }
 }
 
