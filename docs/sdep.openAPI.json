@@ -1,0 +1,1388 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SDEP \u2014 Service Deployment & Execution Protocol (endGO)",
+    "version": "0.2.0",
+    "description": "Control plane for SDEP v0.1 (docs/SDEP RCF.md, docs/SDEP Spec.md) as extended by the Unified Event Model v0.2 (docs/SDEP_Unified_Event_model_implemented_by_endGO.md, docs/unified-sdep-event-plan.md, docs/SDEP extensions.md). One statement per request, raw grammar in an application/sdep body, uniform JSON envelope out. Mutating verbs require Idempotency-Key. Data-plane dispatch: any other path is resolved as an SDEP service path (exact, then $lifecycle, then parent wildcard) and routed through the flow controller to the selected @timestamp version; see the /{servicePath} operation and docs/sdep.implementation.md.",
+    "x-sdep-version": "0.2"
+  },
+  "servers": [
+    {
+      "url": "https://control.sdep.internal",
+      "description": "SDEP control plane (example)"
+    },
+    {
+      "url": "/",
+      "description": "Same-origin endGO mount"
+    }
+  ],
+  "tags": [
+    {
+      "name": "control-plane"
+    },
+    {
+      "name": "data-plane"
+    }
+  ],
+  "paths": {
+    "/v1/sdep": {
+      "post": {
+        "tags": [
+          "control-plane"
+        ],
+        "operationId": "executeSdepStatement",
+        "summary": "Execute one SDEP statement (DEPLOY/PROMOTE/ROUTE/ROLLBACK/DROP/META/SUBSCRIBE/UNSUBSCRIBE)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Required on all mutating verbs (all except META). Exact replays within 24h return the cached response with X-SDEP-Idempotent-Replay: true; reuse with a different statement is 422 IDEMPOTENCY_MISMATCH; a concurrent duplicate is 409 REQUEST_IN_FLIGHT.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "Optimistic locking for ROUTE (and other flow mutations): the flow-generation ETag from META FLOW / a prior mutation. Stale values fail 412 STALE_FLOW_STATE. ROLLBACK always preempts and ignores If-Match.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/sdep": {
+              "schema": {
+                "type": "string",
+                "description": "One SDEP statement in the consolidated grammar (RCF \u00a74 plus v0.2 ACTOR_EVT_SRV/ACTOR_STREAM_BIDI signatures and AFFINITY)."
+              },
+              "examples": {
+                "deploy": {
+                  "summary": "DEPLOY to STAGE (ACTOR_EVT_SRV, AFFINITY)",
+                  "value": "DEPLOY /chat/send\n  RUNTIME wasm\n  SIGNATURE ACTOR_EVT_SRV\n  SHAPE std:json-rpc\n  AFFINITY SESSION\n  SOURCE s3://endgo-functions/chat-send-v2.wasm\n  TO STAGE\n  FLOW IMMEDIATE;"
+                },
+                "promote": {
+                  "summary": "PROMOTE with guarded rollout",
+                  "value": "PROMOTE /payments/charge@2026-12-12T08:50:00Z\n  TO LIVE\n  FLOW ROLLED(STEP 10%, INTERVAL 5m)\n  HEALTH (INTERVAL 10s, TIMEOUT 2s, FAILURES 3)\n  GUARD (ERROR_RATE < 1%, LATENCY(p99) < 250ms)\n  ON_BREACH ROLLBACK;"
+                },
+                "route": {
+                  "summary": "ROUTE A/B split by requestor",
+                  "value": "ROUTE /payments/charge IN LIVE\n  SPLIT @2026-12-10T14:00:00Z WEIGHT 80%,\n        @2026-12-12T08:50:00Z WEIGHT 20%\n  BY REQUESTOR;"
+                },
+                "rollback": {
+                  "summary": "ROLLBACK to previous",
+                  "value": "ROLLBACK /payments/charge IN LIVE TO PREVIOUS FLOW IMMEDIATE;"
+                },
+                "drop": {
+                  "summary": "DROP a version",
+                  "value": "DROP /payments/charge@2026-12-10T14:00:00Z IN LIVE;"
+                },
+                "meta": {
+                  "summary": "META metrics",
+                  "value": "META HISTORY, THROUGHPUT, LATENCY(p50, p95, p99), FLOW\n  FOR /payments/charge IN LIVE WINDOW 1h;"
+                },
+                "metaCapabilities": {
+                  "summary": "META CAPABILITIES",
+                  "value": "META CAPABILITIES;"
+                },
+                "subscribe": {
+                  "summary": "SUBSCRIBE lifecycle",
+                  "value": "SUBSCRIBE PROMOTED, ROLLED_BACK, GUARD_BREACHED\n  FOR /payments/* IN LIVE\n  TO \"https://hooks.company.com/sdep-events\"\n  SECRET vault://sdep/webhook-hmac-key;"
+                },
+                "subscribeHeartbeat": {
+                  "summary": "SUBSCRIBE HEARTBEAT",
+                  "value": "SUBSCRIBE HEARTBEAT INTERVAL 30s METRICS THROUGHPUT, LATENCY(p95, p99), FLOW\n  FOR /payments/charge IN LIVE\n  TO \"https://metrics.company.com/sdep/heartbeat\"\n  SECRET vault://sdep/metrics-hmac;"
+                },
+                "subscribeAlert": {
+                  "summary": "SUBSCRIBE ALERT",
+                  "value": "SUBSCRIBE ALERT (GUARD_THREAT, GUARD_TRIGGERED, POLICY_VIOLATION)\n  FOR /payments/* IN LIVE\n  TO \"https://alerts.company.com/sdep/incidents\"\n  SECRET vault://sdep/alerts-hmac;"
+                },
+                "unsubscribe": {
+                  "summary": "UNSUBSCRIBE",
+                  "value": "UNSUBSCRIBE sub_01JFC9X2K8M4Q;"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Statement executed (or idempotent replay).",
+            "headers": {
+              "ETag": {
+                "description": "Flow generation for the affected (service, environment); returned on META FLOW and mutating commands.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Idempotent-Replay": {
+                "description": "true when serving a cached idempotent response.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CapabilitiesEnvelope"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed SDEP statement or invalid EBNF token (also: wrong Content-Type, missing Idempotency-Key on a mutating verb).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "SYNTAX_ERROR",
+                    "message": "Malformed SDEP statement or invalid EBNF token (also: wrong Content-Type, missing Idempotency-Key on a mutating verb).",
+                    "retryable": false,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, expired, or invalid bearer token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing, expired, or invalid bearer token.",
+                    "retryable": false,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Actor lacks permission for verb, service, or LIVE env.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "FORBIDDEN",
+                    "message": "Actor lacks permission for verb, service, or LIVE env.",
+                    "retryable": false,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Referenced service_path or @timestamp does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "VERSION_NOT_FOUND",
+                    "message": "Referenced service_path or @timestamp does not exist.",
+                    "retryable": false,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "CONFLICT_ACTIVE_ROLLOUT (another ROLLED/DELAYED transition active; retryable: false) or REQUEST_IN_FLIGHT (same Idempotency-Key still executing; retryable: true).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "If-Match ETag did not match current flow controller state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "STALE_FLOW_STATE",
+                    "message": "If-Match ETag did not match current flow controller state.",
+                    "retryable": false,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "UNSUPPORTED_CAPABILITY (RUNTIME/SIGNATURE/SHAPE), IDEMPOTENCY_MISMATCH, or ARTIFACT_INVALID (checksum mismatch, unreachable/unbound SOURCE, failed health probe, invalid weights).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Control-plane rate limit exceeded (see Retry-After).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "RATE_LIMITED",
+                    "message": "Control-plane rate limit exceeded (see Retry-After).",
+                    "retryable": true,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected runtime or control-plane failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "Unexpected runtime or control-plane failure.",
+                    "retryable": true,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Data plane or telemetry store temporarily unreachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                },
+                "example": {
+                  "status": "ERROR",
+                  "command": "DEPLOY",
+                  "service": "/payments/charge",
+                  "environment": "LIVE",
+                  "timestamp": "2026-12-12T09:20:00Z",
+                  "error": {
+                    "code": "BACKEND_UNAVAILABLE",
+                    "message": "Data plane or telemetry store temporarily unreachable.",
+                    "retryable": true,
+                    "details": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{servicePath}": {
+      "parameters": [
+        {
+          "name": "servicePath",
+          "in": "path",
+          "required": true,
+          "description": "SDEP service path without the leading slash, e.g. payments/charge. Resolution: exact service, then lifecycle hook ($message/$connect/$disconnect), then nearest parent wildcard (/chat/*). Environment defaults to LIVE; X-SDEP-Environment: STAGE selects STAGE (implementation extension).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "tags": [
+          "data-plane"
+        ],
+        "operationId": "dispatch_get",
+        "summary": "Dispatch GET to the flow-selected @timestamp version of the service",
+        "description": "The selected version's handler is invoked per its SIGNATURE: REQ_RES (Request), REQ_CTX_RES (Request, ServerContext), ACTOR_PAY_SRV (actor, payload, server), ACTOR_EVT_SRV (actor, unified Event, ctx) -> Effect[] (first reply effect is the HTTP response), ACTOR_STREAM_BIDI (actor, stream, ctx) -> stream. ROUTE splits select deterministically BY REQUESTOR/HEADER, or RANDOM. Response carries X-SDEP-Version and X-SDEP-Environment.",
+        "parameters": [
+          {
+            "name": "X-SDEP-Environment",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "STAGE",
+                "LIVE"
+              ],
+              "default": "LIVE"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler response (status/headers/body are handler-defined).",
+            "headers": {
+              "X-SDEP-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Environment": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No service/version routes this path in the environment (VERSION_NOT_FOUND envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Selected version has no bound handler (BACKEND_UNAVAILABLE envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "data-plane"
+        ],
+        "operationId": "dispatch_post",
+        "summary": "Dispatch POST to the flow-selected @timestamp version of the service",
+        "description": "The selected version's handler is invoked per its SIGNATURE: REQ_RES (Request), REQ_CTX_RES (Request, ServerContext), ACTOR_PAY_SRV (actor, payload, server), ACTOR_EVT_SRV (actor, unified Event, ctx) -> Effect[] (first reply effect is the HTTP response), ACTOR_STREAM_BIDI (actor, stream, ctx) -> stream. ROUTE splits select deterministically BY REQUESTOR/HEADER, or RANDOM. Response carries X-SDEP-Version and X-SDEP-Environment.",
+        "parameters": [
+          {
+            "name": "X-SDEP-Environment",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "STAGE",
+                "LIVE"
+              ],
+              "default": "LIVE"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler response (status/headers/body are handler-defined).",
+            "headers": {
+              "X-SDEP-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Environment": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No service/version routes this path in the environment (VERSION_NOT_FOUND envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Selected version has no bound handler (BACKEND_UNAVAILABLE envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "data-plane"
+        ],
+        "operationId": "dispatch_put",
+        "summary": "Dispatch PUT to the flow-selected @timestamp version of the service",
+        "description": "The selected version's handler is invoked per its SIGNATURE: REQ_RES (Request), REQ_CTX_RES (Request, ServerContext), ACTOR_PAY_SRV (actor, payload, server), ACTOR_EVT_SRV (actor, unified Event, ctx) -> Effect[] (first reply effect is the HTTP response), ACTOR_STREAM_BIDI (actor, stream, ctx) -> stream. ROUTE splits select deterministically BY REQUESTOR/HEADER, or RANDOM. Response carries X-SDEP-Version and X-SDEP-Environment.",
+        "parameters": [
+          {
+            "name": "X-SDEP-Environment",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "STAGE",
+                "LIVE"
+              ],
+              "default": "LIVE"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler response (status/headers/body are handler-defined).",
+            "headers": {
+              "X-SDEP-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Environment": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No service/version routes this path in the environment (VERSION_NOT_FOUND envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Selected version has no bound handler (BACKEND_UNAVAILABLE envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "data-plane"
+        ],
+        "operationId": "dispatch_patch",
+        "summary": "Dispatch PATCH to the flow-selected @timestamp version of the service",
+        "description": "The selected version's handler is invoked per its SIGNATURE: REQ_RES (Request), REQ_CTX_RES (Request, ServerContext), ACTOR_PAY_SRV (actor, payload, server), ACTOR_EVT_SRV (actor, unified Event, ctx) -> Effect[] (first reply effect is the HTTP response), ACTOR_STREAM_BIDI (actor, stream, ctx) -> stream. ROUTE splits select deterministically BY REQUESTOR/HEADER, or RANDOM. Response carries X-SDEP-Version and X-SDEP-Environment.",
+        "parameters": [
+          {
+            "name": "X-SDEP-Environment",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "STAGE",
+                "LIVE"
+              ],
+              "default": "LIVE"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler response (status/headers/body are handler-defined).",
+            "headers": {
+              "X-SDEP-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Environment": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No service/version routes this path in the environment (VERSION_NOT_FOUND envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Selected version has no bound handler (BACKEND_UNAVAILABLE envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "data-plane"
+        ],
+        "operationId": "dispatch_delete",
+        "summary": "Dispatch DELETE to the flow-selected @timestamp version of the service",
+        "description": "The selected version's handler is invoked per its SIGNATURE: REQ_RES (Request), REQ_CTX_RES (Request, ServerContext), ACTOR_PAY_SRV (actor, payload, server), ACTOR_EVT_SRV (actor, unified Event, ctx) -> Effect[] (first reply effect is the HTTP response), ACTOR_STREAM_BIDI (actor, stream, ctx) -> stream. ROUTE splits select deterministically BY REQUESTOR/HEADER, or RANDOM. Response carries X-SDEP-Version and X-SDEP-Environment.",
+        "parameters": [
+          {
+            "name": "X-SDEP-Environment",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "STAGE",
+                "LIVE"
+              ],
+              "default": "LIVE"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler response (status/headers/body are handler-defined).",
+            "headers": {
+              "X-SDEP-Version": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SDEP-Environment": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No service/version routes this path in the environment (VERSION_NOT_FOUND envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Selected version has no bound handler (BACKEND_UNAVAILABLE envelope).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Control-plane bearer token, verified by the host's injectable verifier. Actor scopes, when present: sdep:read (META), sdep:write (mutations), sdep:live (LIVE mutations), sdep:admin (all)."
+      }
+    },
+    "schemas": {
+      "Environment": {
+        "type": "string",
+        "enum": [
+          "STAGE",
+          "LIVE"
+        ]
+      },
+      "Version": {
+        "type": "string",
+        "pattern": "^@\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$",
+        "example": "@2026-12-12T08:50:00Z"
+      },
+      "Command": {
+        "type": "string",
+        "enum": [
+          "DEPLOY",
+          "PROMOTE",
+          "ROUTE",
+          "ROLLBACK",
+          "DROP",
+          "META",
+          "SUBSCRIBE",
+          "UNSUBSCRIBE"
+        ]
+      },
+      "Signature": {
+        "type": "string",
+        "enum": [
+          "REQ_RES",
+          "REQ_CTX_RES",
+          "ACTOR_PAY_SRV",
+          "ACTOR_EVT_SRV",
+          "ACTOR_STREAM_BIDI"
+        ],
+        "description": "v0.1 unary signatures plus v0.2 Unified Event Model signatures."
+      },
+      "Affinity": {
+        "type": "string",
+        "enum": [
+          "NONE",
+          "SESSION",
+          "REQUESTOR"
+        ]
+      },
+      "SuccessEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "command",
+          "timestamp",
+          "data"
+        ],
+        "properties": {
+          "status": {
+            "const": "OK"
+          },
+          "command": {
+            "$ref": "#/components/schemas/Command"
+          },
+          "service": {
+            "type": "string",
+            "example": "/payments/charge"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "version": {
+            "$ref": "#/components/schemas/Version"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "data": {
+            "type": "object",
+            "description": "Command-specific payload: flow state, META metrics/history, subscription id, etc.",
+            "additionalProperties": true
+          }
+        }
+      },
+      "CapabilitiesEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "command",
+          "sdep_version",
+          "vendor",
+          "runtimes",
+          "signatures",
+          "shapes"
+        ],
+        "properties": {
+          "status": {
+            "const": "OK"
+          },
+          "command": {
+            "const": "META"
+          },
+          "sdep_version": {
+            "type": "string",
+            "example": "0.2"
+          },
+          "vendor": {
+            "type": "string",
+            "example": "endgo"
+          },
+          "runtimes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "signatures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Signature"
+            }
+          },
+          "context_extensions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "conn",
+                "session",
+                "cache",
+                "side_channel"
+              ]
+            }
+          },
+          "actor_policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "From docs/SDEP extensions.md (execution bindings): supported actor policies."
+          },
+          "payload_encodings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "host_interface_versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shapes": {
+            "type": "object",
+            "required": [
+              "default",
+              "supported"
+            ],
+            "properties": {
+              "default": {
+                "type": "string",
+                "example": "vendor:endgo-v1"
+              },
+              "supported": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "SYNTAX_ERROR",
+          "UNAUTHORIZED",
+          "FORBIDDEN",
+          "VERSION_NOT_FOUND",
+          "CONFLICT_ACTIVE_ROLLOUT",
+          "REQUEST_IN_FLIGHT",
+          "STALE_FLOW_STATE",
+          "UNSUPPORTED_CAPABILITY",
+          "IDEMPOTENCY_MISMATCH",
+          "ARTIFACT_INVALID",
+          "RATE_LIMITED",
+          "INTERNAL_ERROR",
+          "BACKEND_UNAVAILABLE"
+        ]
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "status",
+          "timestamp",
+          "error"
+        ],
+        "properties": {
+          "status": {
+            "const": "ERROR"
+          },
+          "command": {
+            "$ref": "#/components/schemas/Command"
+          },
+          "service": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/ErrorCode"
+              },
+              "message": {
+                "type": "string"
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        }
+      },
+      "FlowState": {
+        "type": "object",
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "IMMEDIATE",
+              "ROLLED",
+              "DELAYED",
+              "SPLIT"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "STABLE",
+              "IN_PROGRESS",
+              "SCHEDULED",
+              "PAUSED"
+            ]
+          },
+          "split_by": {
+            "type": "string",
+            "example": "REQUESTOR"
+          },
+          "progress_pct": {
+            "type": "number"
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "version",
+                "weight"
+              ],
+              "properties": {
+                "version": {
+                  "$ref": "#/components/schemas/Version"
+                },
+                "weight": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        }
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/Version"
+          },
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "shape": {
+            "type": "string"
+          },
+          "affinity": {
+            "$ref": "#/components/schemas/Affinity"
+          },
+          "source": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "MetaData": {
+        "type": "object",
+        "properties": {
+          "flow": {
+            "$ref": "#/components/schemas/FlowState"
+          },
+          "throughput": {
+            "type": "object",
+            "properties": {
+              "window": {
+                "type": "string"
+              },
+              "requests_total": {
+                "type": "integer"
+              },
+              "rps_avg": {
+                "type": "number"
+              },
+              "error_rate_pct": {
+                "type": "number"
+              }
+            }
+          },
+          "latency_ms": {
+            "type": "object",
+            "properties": {
+              "window": {
+                "type": "string"
+              },
+              "p50": {
+                "type": "number"
+              },
+              "p95": {
+                "type": "number"
+              },
+              "p99": {
+                "type": "number"
+              }
+            }
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryEntry"
+            }
+          }
+        }
+      },
+      "LifecycleEventType": {
+        "type": "string",
+        "enum": [
+          "DEPLOYED",
+          "PROMOTED",
+          "ROUTED",
+          "ROLLED_BACK",
+          "GUARD_BREACHED",
+          "DROPPED"
+        ],
+        "description": "GUARD_BREACHED is the Spec \u00a73 lifecycle name; alert subscribers receive the same breach as GUARD_TRIGGERED (RCF \u00a76)."
+      },
+      "AlertEventType": {
+        "type": "string",
+        "enum": [
+          "POLICY_VIOLATION",
+          "GUARD_THREAT",
+          "GUARD_TRIGGERED",
+          "HEALTH_DEGRADED"
+        ]
+      },
+      "SdepEvent": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "event_type",
+          "occurred_at",
+          "channel"
+        ],
+        "description": "Webhook/sink delivery envelope (lifecycle, heartbeat, alert channels). Deliveries are HMAC-signed (X-SDEP-Signature: sha256=<hmac> over raw body, X-SDEP-Timestamp) with at-least-once retries in the delivery slice; event_id is the consumer idempotency key.",
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "example": "evt_01JFC9X2K8M4Q"
+          },
+          "event_type": {
+            "type": "string",
+            "example": "GUARD_TRIGGERED"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "lifecycle",
+              "heartbeat",
+              "alert"
+            ]
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "service": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "version": {
+            "$ref": "#/components/schemas/Version"
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "UnifiedEvent": {
+        "type": "object",
+        "description": "ACTOR_EVT_SRV normalized event envelope (Unified Event Model \u00a72.1).",
+        "required": [
+          "id",
+          "kind",
+          "transport",
+          "route_key",
+          "headers",
+          "payload"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "http.request",
+              "conn.open",
+              "msg.received",
+              "conn.close"
+            ]
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "http1",
+              "ws",
+              "grpc",
+              "http3",
+              "stdio",
+              "internal"
+            ]
+          },
+          "shape": {
+            "type": "string",
+            "example": "vendor:endgo-v1"
+          },
+          "route_key": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false
+            }
+          },
+          "payload": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Complete reassembled logical message body (bytes in-process)."
+          }
+        }
+      },
+      "Effect": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "payload"
+            ],
+            "properties": {
+              "kind": {
+                "const": "reply"
+              },
+              "payload": {},
+              "status": {
+                "type": "integer"
+              },
+              "headers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "target",
+              "payload"
+            ],
+            "properties": {
+              "kind": {
+                "const": "emit"
+              },
+              "target": {
+                "$ref": "#/components/schemas/EmitTarget"
+              },
+              "payload": {}
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "patch"
+            ],
+            "properties": {
+              "kind": {
+                "const": "setSession"
+              },
+              "patch": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "code"
+            ],
+            "properties": {
+              "kind": {
+                "const": "close"
+              },
+              "code": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "EmitTarget": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "connection"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "id"
+            ],
+            "properties": {
+              "type": {
+                "const": "session"
+              },
+              "id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "name"
+            ],
+            "properties": {
+              "type": {
+                "const": "topic"
+              },
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "Subscription": {
+        "type": "object",
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "lifecycle",
+              "heartbeat",
+              "alert"
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "service": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "webhook_url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "interval": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -23,6 +23,10 @@
       "types": "./dist/cloudC.d.ts",
       "import": "./dist/cloudC.js"
     },
+    "./sdep": {
+      "types": "./dist/sdep.d.ts",
+      "import": "./dist/sdep.js"
+    },
     "./adapters/bun": {
       "types": "./dist/adapters/bun.d.ts",
       "import": "./dist/adapters/bun.js"
