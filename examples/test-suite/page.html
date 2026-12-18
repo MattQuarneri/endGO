@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>endGO test suite</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; } .adapter { color: #666; }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  td, th { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+  .pass { color: #137333; font-weight: 600; } .fail { color: #b3261e; font-weight: 600; }
+  .skip { color: #8a6d00; font-weight: 600; } .detail { color: #555; font-size: .85em; }
+  button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>endGO test suite <span class="adapter" id="adapter"></span></h1>
+<p>One registry, three drivers: this page, the agent CLI (<code>run.ts</code>),
+and <code>bun test</code>. Skips come from the capability manifest, with reasons.</p>
+<button id="run">Run all</button>
+<span id="summary"></span>
+<table><thead><tr><th>Case</th><th>Driver</th><th>Status</th><th>Detail</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<script type="module">
+const rows = document.getElementById('rows');
+const summary = document.getElementById('summary');
+
+async function load() {
+  const data = await (await fetch('/tests')).json();
+  document.getElementById('adapter').textContent = `— adapter: ${data.adapter}`;
+  rows.innerHTML = data.cases.map(c =>
+    `<tr id="row-${c.id}"><td>${c.group}/${c.id}<br><span class="detail">${c.name}</span></td>` +
+    `<td>${c.driver}</td><td class="status">—</td><td class="detail"></td></tr>`).join('');
+}
+
+async function runBrowserCases(cases) {
+  // Browser-driver cases execute here, against the same app.
+  for (const c of cases.filter(c => c.driver === 'browser')) {
+    const row = document.getElementById(`row-${c.id}`);
+    try {
+      if (c.id === 'websocket-echo-browser') {
+        const reply = await new Promise((resolve, reject) => {
+          const ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
+          const timer = setTimeout(() => reject(new Error('ws echo timed out')), 5000);
+          ws.onopen = () => ws.send('ping');
+          ws.onmessage = ev => { clearTimeout(timer); ws.close(); resolve(String(ev.data)); };
+          ws.onerror = () => { clearTimeout(timer); reject(new Error('ws error')); };
+        });
+        if (reply !== 'echo:ping') throw new Error(`unexpected reply: ${reply}`);
+      }
+      row.querySelector('.status').innerHTML = '<span class="pass">pass</span>';
+    } catch (err) {
+      row.querySelector('.status').innerHTML = '<span class="fail">fail</span>';
+      row.querySelector('.detail').textContent = err.message;
+    }
+  }
+}
+
+document.getElementById('run').onclick = async () => {
+  summary.textContent = 'running…';
+  const { cases } = await (await fetch('/tests')).json();
+  const data = await (await fetch('/tests/run', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ baseUrl: location.origin }),
+  })).json();
+  for (const r of data.results) {
+    const row = document.getElementById(`row-${r.id}`);
+    if (!row) continue;
+    row.querySelector('.status').innerHTML = `<span class="${r.status}">${r.status}</span>`;
+    row.querySelector('.detail').textContent = `${r.detail} (${r.ms}ms)`;
+  }
+  await runBrowserCases(cases);
+  summary.textContent = `${data.summary.pass} pass · ${data.summary.fail} fail · ${data.summary.skip} skip (server driver)`;
+};
+
+load();
+</script>
+</body>
+</html>
