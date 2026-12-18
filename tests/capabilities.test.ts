@@ -126,6 +126,64 @@ describe('reconcileCapabilities', () => {
   });
 });
 
+describe('fail-closed holes found in review (2026-12-18)', () => {
+  test('camelCase capabilities narrow via SCREAMING_SNAKE env names', () => {
+    const op = operatorConfigFromEnv({ ENDGO_CAPABILITY_REQUEST_BODY_STREAMING: 'off' });
+    expect(op.capabilities).toEqual({ requestBodyStreaming: 'off' });
+    expect(() => reconcileCapabilities(
+      [{ endpoint: '/upload', require: ['requestBodyStreaming'] }],
+      declaredManifest('node'),
+      op,
+    )).toThrow(/narrowed it off/);
+  });
+
+  test('typo capability env name is a boot error, not silently ignored', () => {
+    expect(() => operatorConfigFromEnv({ ENDGO_CAPABILITY_WEBSOKET: 'off' }))
+      .toThrow(/unknown capability/);
+    expect(() => operatorConfigFromEnv({ ENDGO_CAPABILITY_GRPC: 'yes' }))
+      .toThrow(/use "on" or "off"/);
+    expect(() => operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1,grpcs' }))
+      .toThrow(/unknown transport/);
+  });
+
+  test('unknown operator names fail closed however config was built', () => {
+    expect(() => reconcileCapabilities([], declaredManifest('node'),
+      { capabilities: { websoket: 'off' } })).toThrow(/unknown capability/);
+  });
+
+  test('grpc requirement respects ENDGO_TRANSPORTS', () => {
+    const op = operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1' });
+    expect(() => reconcileCapabilities(
+      [{ endpoint: '/billing', grpc: { require: 'native' } }],
+      declaredManifest('node'),
+      op,
+    )).toThrow(/ENDGO_TRANSPORTS/);
+  });
+
+  test('unknown runtime fails closed instead of inheriting the node profile', () => {
+    expect(() => probeRuntime({})).toThrow(/could not identify this runtime/);
+  });
+
+  test('per-endpoint grpc modes are recorded; disagreement nulls grpcMode', () => {
+    const r = reconcileCapabilities([
+      { endpoint: '/a', grpc: { require: 'native' } },
+      { endpoint: '/b', grpc: { require: 'grpc-web' } },
+    ], declaredManifest('node'));
+    expect(r.grpcModes).toEqual({ '/a': 'native', '/b': 'grpc-web' });
+    expect(r.grpcMode).toBeNull();
+    expect(r.decisions.join(' ')).toContain('disagree on mode');
+  });
+
+  test('beta capability satisfying a requirement is recorded as a decision', () => {
+    const r = reconcileCapabilities(
+      [{ endpoint: '/x', require: ['http3'] }],
+      declaredManifest('bun'),
+    );
+    expect(r.enabled).toContain('http3');
+    expect(r.decisions.join(' ')).toContain('beta');
+  });
+});
+
 describe('SDEP META CAPABILITIES surfacing', () => {
   test('deployment block appears when reconciled capabilities are supplied', async () => {
     const deployment = reconcileCapabilities(

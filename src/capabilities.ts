@@ -74,9 +74,28 @@ export interface OperatorConfig {
 export interface ReconciledCapabilities {
   readonly manifest: CapabilityManifest;
   readonly enabled: readonly CapabilityName[];
+  /** The grpc mode when every grpc endpoint agrees on one; null when none
+   *  use grpc or endpoints disagree (see grpcModes for the per-endpoint truth). */
   readonly grpcMode: GrpcMode | null;
+  readonly grpcModes: Readonly<Record<string, GrpcMode>>;
   readonly decisions: readonly string[];
 }
+
+export const KNOWN_CAPABILITIES: readonly CapabilityName[] = [
+  'http1', 'http2', 'http3', 'websocket', 'grpc',
+  'trailers', 'requestBodyStreaming', 'responseStreaming',
+  'fullDuplex', 'earlyHints', 'backgroundAfterResponse',
+];
+
+export const KNOWN_TRANSPORTS = ['http1', 'http2', 'http3', 'websocket', 'grpc'] as const;
+
+/** ENDGO_CAPABILITY_REQUEST_BODY_STREAMING -> requestBodyStreaming. */
+const ENV_CAPABILITY_NAMES: Readonly<Record<string, CapabilityName>> = Object.fromEntries(
+  KNOWN_CAPABILITIES.map((cap) => [
+    cap.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase(),
+    cap,
+  ]),
+);
 
 export class CapabilityError extends Error {
   readonly capability: string;
@@ -218,7 +237,17 @@ export function probeRuntime(env: Record<string, unknown> = globalThis as Record
   const proc = env.process as { versions?: Record<string, string> } | undefined;
   const isNode = !isBun && typeof proc?.versions?.node === 'string';
 
-  const adapter = isWorkers ? 'cloudflare-workers' : isBun ? 'bun' : isDeno ? 'deno' : isNode ? 'node' : 'node';
+  // Fail closed: an unrecognized runtime (Fastly, a new edge isolate, ...)
+  // must not silently inherit Node's profile, which claims native gRPC and
+  // trailers. Declare the adapter explicitly instead.
+  if (!isWorkers && !isBun && !isDeno && !isNode) {
+    throw new CapabilityError(
+      'runtime', null, 'manifest',
+      'probeRuntime could not identify this runtime as Workers, Bun, Deno, or Node; ' +
+      'pass declaredManifest(adapter) for the actual target instead of guessing',
+    );
+  }
+  const adapter = isWorkers ? 'cloudflare-workers' : isBun ? 'bun' : isDeno ? 'deno' : 'node';
   const m = declaredManifest(adapter) as Mutable<CapabilityManifest>;
   m.probedAt = new Date().toISOString();
 
@@ -251,18 +280,45 @@ export function probeRuntime(env: Record<string, unknown> = globalThis as Record
   return m;
 }
 
-/** Parse ENDGO_* operator config. Unknown keys are ignored, never widening. */
+/**
+ * Parse ENDGO_* operator config. Fail closed on names we do not know: a
+ * typo'd ENDGO_CAPABILITY_WEBSOKET=off must be a boot error, not a silently
+ * ignored narrowing. Capability names are SCREAMING_SNAKE in env and
+ * camelCase in the manifest (REQUEST_BODY_STREAMING -> requestBodyStreaming).
+ */
 export function operatorConfigFromEnv(env: Record<string, string | undefined>): OperatorConfig {
   const transports = env.ENDGO_TRANSPORTS
     ? env.ENDGO_TRANSPORTS.split(',').map((s) => s.trim()).filter(Boolean)
     : undefined;
+  for (const t of transports ?? []) {
+    if (!(KNOWN_TRANSPORTS as readonly string[]).includes(t)) {
+      throw new CapabilityError(
+        t, null, 'operator',
+        `ENDGO_TRANSPORTS names unknown transport "${t}"; known transports: ${KNOWN_TRANSPORTS.join(', ')}`,
+      );
+    }
+  }
   const capabilities: Record<string, 'off' | 'on'> = {};
   const bindings: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
     const cap = /^ENDGO_CAPABILITY_([A-Z0-9_]+)$/.exec(key);
-    if (cap && (value === 'off' || value === 'on')) {
-      capabilities[cap[1].toLowerCase()] = value;
+    if (cap) {
+      const name = ENV_CAPABILITY_NAMES[cap[1]];
+      if (!name) {
+        throw new CapabilityError(
+          cap[1].toLowerCase(), null, 'operator',
+          `${key} names an unknown capability; known capabilities: ` +
+          Object.keys(ENV_CAPABILITY_NAMES).join(', '),
+        );
+      }
+      if (value !== 'off' && value !== 'on') {
+        throw new CapabilityError(
+          name, null, 'operator',
+          `${key}=${value} is not a capability setting; use "on" or "off"`,
+        );
+      }
+      capabilities[name] = value;
       continue;
     }
     const bind = /^ENDGO_BIND_([A-Z0-9_]+)$/.exec(key);
@@ -301,6 +357,25 @@ export function reconcileCapabilities(
 ): ReconciledCapabilities {
   const decisions: string[] = [];
 
+  // Unknown operator names fail closed however the config was built; a
+  // typo must not read as "no narrowing requested".
+  for (const cap of Object.keys(operator.capabilities ?? {})) {
+    if (!KNOWN_CAPABILITIES.includes(cap as CapabilityName)) {
+      throw new CapabilityError(
+        cap, null, 'operator',
+        `operator config names unknown capability "${cap}"; known capabilities: ${KNOWN_CAPABILITIES.join(', ')}`,
+      );
+    }
+  }
+  for (const t of operator.transports ?? []) {
+    if (!(KNOWN_TRANSPORTS as readonly string[]).includes(t)) {
+      throw new CapabilityError(
+        t, null, 'operator',
+        `operator config names unknown transport "${t}"; known transports: ${KNOWN_TRANSPORTS.join(', ')}`,
+      );
+    }
+  }
+
   // Operator 'on' for something the manifest does not have is a boot error,
   // not a runtime 501.
   for (const [cap, value] of Object.entries(operator.capabilities ?? {})) {
@@ -319,7 +394,7 @@ export function reconcileCapabilities(
   const transportAllow = operator.transports ? new Set(operator.transports) : null;
 
   const enabled = new Set<CapabilityName>();
-  let grpcMode: GrpcMode | null = null;
+  const grpcModes: Record<string, GrpcMode> = {};
 
   for (const req of requirements) {
     for (const cap of req.require ?? []) {
@@ -341,6 +416,11 @@ export function reconcileCapabilities(
           `endpoint ${req.endpoint} requires ${cap}, but ENDGO_TRANSPORTS does not enable it`,
         );
       }
+      if (supportOf(manifest, cap) === 'beta') {
+        decisions.push(
+          `endpoint ${req.endpoint}: ${cap} is beta on ${manifest.adapter}; requirement satisfied by a beta capability`,
+        );
+      }
       enabled.add(cap);
     }
 
@@ -354,11 +434,11 @@ export function reconcileCapabilities(
             `but adapter ${manifest.adapter} offers [${modes.join(', ') || 'none'}]`,
           );
         }
-        grpcMode = req.grpc.require;
+        grpcModes[req.endpoint] = req.grpc.require;
       } else if (modes.includes(req.grpc.prefer)) {
-        grpcMode = req.grpc.prefer;
+        grpcModes[req.endpoint] = req.grpc.prefer;
       } else if (modes.includes(req.grpc.fallback)) {
-        grpcMode = req.grpc.fallback;
+        grpcModes[req.endpoint] = req.grpc.fallback;
         decisions.push(
           `endpoint ${req.endpoint}: grpc prefer ${req.grpc.prefer} unavailable on ${manifest.adapter}, using fallback ${req.grpc.fallback}`,
         );
@@ -373,6 +453,17 @@ export function reconcileCapabilities(
         throw new CapabilityError(
           'grpc', req.endpoint, 'operator',
           `endpoint ${req.endpoint} requires grpc, but operator config narrowed it off`,
+        );
+      }
+      if (transportAllow && !transportAllow.has('grpc')) {
+        throw new CapabilityError(
+          'grpc', req.endpoint, 'operator',
+          `endpoint ${req.endpoint} requires grpc, but ENDGO_TRANSPORTS does not enable it`,
+        );
+      }
+      if (manifest.transports.grpc.support === 'beta') {
+        decisions.push(
+          `endpoint ${req.endpoint}: grpc is beta on ${manifest.adapter}; requirement satisfied by a beta capability`,
         );
       }
       enabled.add('grpc');
@@ -395,7 +486,15 @@ export function reconcileCapabilities(
   }
   const reconciledManifest: CapabilityManifest = { ...manifest, bindings, provenance };
 
-  return { manifest: reconciledManifest, enabled: [...enabled], grpcMode, decisions };
+  const distinctModes = [...new Set(Object.values(grpcModes))];
+  const grpcMode = distinctModes.length === 1 ? distinctModes[0] : null;
+  if (distinctModes.length > 1) {
+    decisions.push(
+      `grpc endpoints disagree on mode (${Object.entries(grpcModes).map(([e, m]) => `${e}=${m}`).join(', ')}); ` +
+      'grpcMode is null, per-endpoint modes are in grpcModes',
+    );
+  }
+  return { manifest: reconciledManifest, enabled: [...enabled], grpcMode, grpcModes, decisions };
 }
 
 /** The deployment block SDEP META CAPABILITIES surfaces. */
@@ -413,6 +512,7 @@ export function capabilitySummary(reconciled: ReconciledCapabilities): Record<st
     provenance: m.provenance,
     enabled: reconciled.enabled,
     grpc_mode: reconciled.grpcMode,
+    grpc_modes: reconciled.grpcModes,
     decisions: reconciled.decisions,
   };
 }
