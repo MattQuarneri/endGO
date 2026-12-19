@@ -18,6 +18,17 @@
 <h1>endGO test suite <span class="adapter" id="adapter"></span></h1>
 <p>One registry, three drivers: this page, the agent CLI (<code>run.ts</code>),
 and <code>bun test</code>. Skips come from the capability manifest, with reasons.</p>
+<h2>Demo bindings — same notes domain, four protocols</h2>
+<p>Each button calls the live endpoint and shows the response. The handler
+logic is identical; only the binding differs.</p>
+<div>
+  <button data-demo="rest">REST GET /api/notes</button>
+  <button data-demo="mcp">MCP tools/list</button>
+  <button data-demo="grpc">gRPC demo.Notes/ListNotes</button>
+  <button data-demo="graphql">GraphQL { notes { id title } }</button>
+</div>
+<pre id="demo-out" style="background:#f6f6f6;padding:1rem;overflow:auto;min-height:4rem"></pre>
+<h2>Test cases</h2>
 <button id="run">Run all</button>
 <span id="summary"></span>
 <table><thead><tr><th>Case</th><th>Driver</th><th>Status</th><th>Detail</th></tr></thead>
@@ -74,6 +85,25 @@ document.getElementById('run').onclick = async () => {
   await runBrowserCases(cases);
   summary.textContent = `${data.summary.pass} pass · ${data.summary.fail} fail · ${data.summary.skip} skip (server driver)`;
 };
+
+const demoCalls = {
+  rest: () => fetch('/api/notes'),
+  mcp: () => fetch('/mcp', { method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'}) }),
+  grpc: () => fetch('/grpc/demo.Notes/ListNotes', { method: 'POST',
+    headers: {'content-type':'application/json'}, body: '{}' }),
+  graphql: () => fetch('/graphql', { method: 'POST', headers: {'content-type':'application/json'},
+    body: JSON.stringify({query:'{ notes { id title } }'}) }),
+};
+document.querySelectorAll('[data-demo]').forEach(btn => {
+  btn.onclick = async () => {
+    const out = document.getElementById('demo-out');
+    out.textContent = 'calling…';
+    const res = await demoCalls[btn.dataset.demo]();
+    out.textContent = `${res.status} ${[...res.headers.entries()].filter(([k])=>k.startsWith('grpc')||k.startsWith('x-')).map(([k,v])=>k+': '+v).join('  ')}\n` +
+      JSON.stringify(await res.json(), null, 2);
+  };
+});
 
 load();
 </script>

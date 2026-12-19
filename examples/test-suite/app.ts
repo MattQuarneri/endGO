@@ -19,6 +19,11 @@ import {
 import { createSdep } from '../../src/sdep.js';
 import { listCases, runCases, summarize, type CaseContext } from './harness.js';
 import './cases.js';
+import { seedDemo } from './demo/domain.js';
+import { mountRestDemo } from './demo/rest.js';
+import { mountMcpDemo } from './demo/mcp.js';
+import { mountGrpcDemo } from './demo/grpc.js';
+import { mountGraphQLDemo } from './demo/graphql.js';
 
 export const SUITE_TOKEN = 'suite-token';
 const EXAMPLE_DIR = fileURLToPath(new URL('.', import.meta.url));
@@ -28,7 +33,7 @@ export interface SuiteApp {
   context: (baseUrl: string | null) => CaseContext;
 }
 
-export function createSuiteApp(env: Record<string, string | undefined> = {}): SuiteApp {
+export async function createSuiteApp(env: Record<string, string | undefined> = {}): Promise<SuiteApp> {
   const manifest = probeRuntime();
   const deployment = reconcileCapabilities(
     [{ endpoint: '/echo', require: ['http1'] }],
@@ -42,7 +47,12 @@ export function createSuiteApp(env: Record<string, string | undefined> = {}): Su
     handler: () => new Response('hello from sdep'),
   });
 
+  seedDemo();
   const app = new endGO();
+  mountRestDemo(app);
+  await mountMcpDemo(app);
+  mountGrpcDemo(app, manifest);
+  mountGraphQLDemo(app);
 
   app.end('/', () => new Response(
     readFileSync(join(EXAMPLE_DIR, 'page.html'), 'utf8'),

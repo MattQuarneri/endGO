@@ -4,7 +4,7 @@ import { runCases, summarize } from '../examples/test-suite/harness.js';
 
 describe('test-suite app (endGO testing endGO)', () => {
   test('all server-driver cases pass or skip with a manifest reason', async () => {
-    const suite = createSuiteApp();
+    const suite = await createSuiteApp();
     const results = await runCases(suite.context(null));
     const failures = results.filter((r) => r.status === 'fail');
     expect(failures).toEqual([]);
@@ -16,7 +16,7 @@ describe('test-suite app (endGO testing endGO)', () => {
   });
 
   test('registry endpoint lists cases with drivers', async () => {
-    const suite = createSuiteApp();
+    const suite = await createSuiteApp();
     const res = await suite.fetch(new Request('http://suite.internal/tests'));
     expect(res.status).toBe(200);
     const body = await res.json() as { cases: { id: string; driver: string }[] };

@@ -7,7 +7,7 @@
 import { createSuiteApp } from './app.js';
 
 const port = Number(process.env.ENDGO_PORT ?? '3100');
-const suite = createSuiteApp(process.env as Record<string, string | undefined>);
+const suite = await createSuiteApp(process.env as Record<string, string | undefined>);
 
 const server = Bun.serve({
   hostname: '127.0.0.1',

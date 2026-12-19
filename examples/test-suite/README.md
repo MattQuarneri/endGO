@@ -24,3 +24,26 @@ else runs server-side where Bun/Node can force transports.
 The SDEP control plane under test is mounted at `/v1/sdep` with bearer
 token `suite-token`; `/protected` uses the same token. This is a test
 fixture, not a deployment pattern.
+
+## Educational demo bindings
+
+The suite doubles as a demo: one notes domain (`demo/domain.ts`) behind
+four protocol bindings, each with a test case in the registry and a
+try-it button on the page:
+
+- **REST** (`demo/rest.ts`) — `/api/notes` CRUD with builtin middleware
+  composed on the route group: `cors`, `secureHeaders`, `requestId`,
+  and `validate` (Standard Schema) on create.
+- **MCP** (`demo/mcp.ts`) — JSON-RPC `initialize` / `tools/list` /
+  `tools/call` at `/mcp`, built on the `endgo/mcp` seam
+  (`inlineMcpProvider`, catalog, per-caller discovery filtering,
+  `invokeMcpOperation` through the unified dispatcher). Hidden tools
+  are unlisted and uncallable.
+- **gRPC** (`demo/grpc.ts`) — connect-style JSON transcoding at
+  `/grpc/:service/:method`, reporting `grpc-status` and the mode the
+  capability manifest allows on this target. Native binding is step
+  (c) of the capability design, behind this same surface.
+- **GraphQL** (`demo/graphql.ts` + `demo/graphql-adapter.ts`) — endGO
+  has no GraphQL builtin, so the adapter maps GraphQL fields onto the
+  same handler functions. Small on purpose: fields, args, $variables,
+  nested selection sets, aliases; no fragments/directives/introspection.

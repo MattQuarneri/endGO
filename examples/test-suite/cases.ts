@@ -197,3 +197,111 @@ defineCase({
     assert.eq(a.msg, b.msg, 'identical echo semantics');
   },
 });
+
+// --- demo bindings: same domain, four protocols ---------------------------
+
+defineCase({
+  id: 'demo-rest-crud',
+  group: 'demo',
+  name: 'REST: create, list, get, delete a note; validation rejects empty title',
+  driver: 'server',
+  async run(ctx, assert) {
+    const created = await ctx.fetch(req('/api/notes', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'rest note', body: 'via REST' }),
+    }));
+    assert.eq(created.status, 201, 'create 201');
+    assert.ok(created.headers.get('x-request-id'), 'requestId middleware header present');
+    const { note } = await created.json() as { note: { id: string } };
+    const got = await ctx.fetch(req(`/api/notes/${note.id}`));
+    assert.eq(got.status, 200, 'get 200');
+    const bad = await ctx.fetch(req('/api/notes', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '' }),
+    }));
+    assert.ok(bad.status >= 400, `validation rejects empty title (${bad.status})`);
+    const del = await ctx.fetch(req(`/api/notes/${note.id}`, { method: 'DELETE' }));
+    assert.eq(del.status, 200, 'delete 200');
+  },
+});
+
+defineCase({
+  id: 'demo-mcp-tools',
+  group: 'demo',
+  name: 'MCP: initialize, tools/list hides secret, tools/call creates a note',
+  driver: 'server',
+  async run(ctx, assert) {
+    const rpc = async (method: string, params?: Record<string, unknown>) => {
+      const res = await ctx.fetch(req('/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      }));
+      return res.json() as Promise<any>;
+    };
+    const init = await rpc('initialize');
+    assert.eq(init.result.serverInfo.name, 'endgo-demo', 'initialize names server');
+    const list = await rpc('tools/list');
+    const names = list.result.tools.map((t: any) => t.name);
+    assert.ok(names.includes('list_notes') && names.includes('create_note'), 'tools listed');
+    assert.ok(!names.includes('secret_tool'), 'hidden tool unlisted');
+    const call = await rpc('tools/call', { name: 'create_note', arguments: { title: 'mcp note' } });
+    assert.ok(call.result.content[0].text.includes('mcp note'), 'tools/call creates note');
+    const secret = await rpc('tools/call', { name: 'secret_tool', arguments: {} });
+    assert.ok(secret.error, 'hidden tool uncallable');
+  },
+});
+
+defineCase({
+  id: 'demo-grpc-connect',
+  group: 'demo',
+  name: 'gRPC (connect transcoding): ListNotes/CreateNote, grpc-status reported',
+  driver: 'server',
+  requires: ['grpc'],
+  async run(ctx, assert) {
+    const res = await ctx.fetch(req('/grpc/demo.Notes/CreateNote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'grpc note' }),
+    }));
+    assert.eq(res.status, 200, 'CreateNote 200');
+    assert.eq(res.headers.get('grpc-status'), '0', 'grpc-status OK');
+    assert.ok(res.headers.get('x-grpc-mode'), 'mode reported honestly');
+    const missing = await ctx.fetch(req('/grpc/demo.Notes/GetNote', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'nope' }),
+    }));
+    assert.eq(missing.headers.get('grpc-status'), '5', 'NOT_FOUND status');
+  },
+});
+
+defineCase({
+  id: 'demo-graphql',
+  group: 'demo',
+  name: 'GraphQL adapter: query with selection set, mutation with variables',
+  driver: 'server',
+  async run(ctx, assert) {
+    const gql = async (query: string, variables?: Record<string, unknown>) => {
+      const res = await ctx.fetch(req('/graphql', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query, variables }),
+      }));
+      return res.json() as Promise<any>;
+    };
+    const mut = await gql(
+      'mutation ($t: String) { createNote(title: $t, body: "via GraphQL") { id title } }',
+      { t: 'graphql note' },
+    );
+    assert.eq(mut.data.createNote.title, 'graphql note', 'mutation creates');
+    assert.ok(mut.data.createNote.id, 'selection projection includes id');
+    assert.eq(mut.data.createNote.body, undefined, 'unselected field projected out');
+    const q = await gql('{ notes { title } }');
+    assert.ok(q.data.notes.some((n: any) => n.title === 'graphql note'), 'query sees mutation');
+    const bad = await gql('{ nope }');
+    assert.ok(bad.errors?.length, 'unknown field errors');
+  },
+});
