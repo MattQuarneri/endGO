@@ -305,3 +305,61 @@ defineCase({
     assert.ok(bad.errors?.length, 'unknown field errors');
   },
 });
+
+defineCase({
+  id: 'demo-validation-parity',
+  group: 'demo',
+  name: 'Validation parity: no binding can create a title-less note',
+  driver: 'server',
+  async run(ctx, assert) {
+    const post = (path: string, body: unknown) => ctx.fetch(req(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }));
+    const rest = await post('/api/notes', { title: '' });
+    assert.ok(rest.status >= 400, 'REST rejects empty title');
+    const mcp = await (await post('/mcp', {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'create_note', arguments: {} },
+    })).json() as any;
+    assert.ok(mcp.error, 'MCP rejects missing title');
+    const grpc = await post('/grpc/demo.Notes/CreateNote', {});
+    assert.eq(grpc.headers.get('grpc-status'), '3', 'gRPC INVALID_ARGUMENT on missing title');
+    const gql = await (await post('/graphql', {
+      query: 'mutation { createNote { id } }',
+    })).json() as any;
+    assert.ok(gql.errors?.length, 'GraphQL rejects missing title');
+  },
+});
+
+defineCase({
+  id: 'demo-protocol-edges',
+  group: 'demo',
+  name: 'Protocol edges: MCP notification/ping, GraphQL __typename and escaped strings',
+  driver: 'server',
+  async run(ctx, assert) {
+    const post = (path: string, body: unknown) => ctx.fetch(req(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }));
+    const notif = await post('/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' });
+    assert.eq(notif.status, 202, 'MCP notification accepted with 202, no body');
+    const ping = await (await post('/mcp', { jsonrpc: '2.0', id: 9, method: 'ping' })).json() as any;
+    assert.ok(ping.result && !ping.error, 'MCP ping answers');
+    const gql = await (await post('/graphql', {
+      query: 'mutation { createNote(title: "say \\"hi\\"") { title } }',
+    })).json() as any;
+    assert.eq(gql.data.createNote.title, 'say "hi"', 'GraphQL escaped string round-trips');
+    const type = await (await post('/graphql', { query: '{ __typename }' })).json() as any;
+    assert.eq(type.data.__typename, 'Query', 'GraphQL __typename at root');
+    const partial = await (await post('/graphql', {
+      query: 'mutation { createNote(title: "must-not-persist") { id } nope }',
+    })).json() as any;
+    assert.ok(partial.errors?.length, 'unknown field errors');
+    const notes = await (await post('/graphql', { query: '{ notes { title } }' })).json() as any;
+    assert.ok(!notes.data.notes.some((n: any) => n.title === 'must-not-persist'),
+      'failed mutation did not half-apply');
+  },
+});

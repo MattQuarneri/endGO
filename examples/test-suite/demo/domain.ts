@@ -26,6 +26,15 @@ export function getNote(id: string): Note | undefined {
 }
 
 export function createNote(input: { title: string; body?: string }): Note {
+  // Validation lives in the domain handler, not in one binding: REST's
+  // validate middleware is a nicer error, but MCP/gRPC/GraphQL callers
+  // must not be able to create a title-less note by choosing a protocol.
+  if (!input || typeof input.title !== 'string' || input.title.trim() === '') {
+    throw Object.assign(new Error('title is required'), { grpcStatus: 3 }); // INVALID_ARGUMENT
+  }
+  if (input.body !== undefined && typeof input.body !== 'string') {
+    throw Object.assign(new Error('body must be a string'), { grpcStatus: 3 });
+  }
   const note: Note = {
     id: `note-${++seq}`,
     title: input.title,

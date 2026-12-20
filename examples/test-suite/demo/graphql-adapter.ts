@@ -55,11 +55,34 @@ class Parser {
     this.skip();
     const ch = this.src[this.pos];
     if (ch === '"') {
-      const end = this.src.indexOf('"', this.pos + 1);
-      if (end < 0) throw new Error('GraphQL parse: unterminated string');
-      const s = this.src.slice(this.pos + 1, end);
-      this.pos = end + 1;
-      return s;
+      // Scan honoring backslash escapes, then let JSON.parse unescape.
+      let i = this.pos + 1;
+      while (i < this.src.length && this.src[i] !== '"') {
+        if (this.src[i] === '\\') i++;
+        i++;
+      }
+      if (i >= this.src.length) throw new Error('GraphQL parse: unterminated string');
+      const raw = this.src.slice(this.pos, i + 1);
+      this.pos = i + 1;
+      try { return JSON.parse(raw); } catch { throw new Error('GraphQL parse: invalid string escape'); }
+    }
+    if (ch === '[') {
+      this.expect('[');
+      const out: unknown[] = [];
+      while (this.peek() !== ']') out.push(this.value());
+      this.expect(']');
+      return out;
+    }
+    if (ch === '{') {
+      this.expect('{');
+      const out: Record<string, unknown> = {};
+      while (this.peek() !== '}') {
+        const key = this.name();
+        this.expect(':');
+        out[key] = this.value();
+      }
+      this.expect('}');
+      return out;
     }
     if (ch === '$') {
       this.pos++;
@@ -148,11 +171,25 @@ export async function executeGraphQL(
   try {
     const { operation, fields } = new Parser(document, variables).document();
     const resolvers = operation === 'mutation' ? (schema.mutation ?? {}) : schema.query;
+    // Validate the whole document before executing anything: a mutation
+    // must not half-apply because a later field was unknown, and two
+    // fields must not silently overwrite one response key.
+    const seen = new Set<string>();
+    for (const field of fields) {
+      const key = field.alias ?? field.name;
+      if (seen.has(key)) throw new Error(`GraphQL validation: duplicate response key "${key}"`);
+      seen.add(key);
+      if (field.name !== '__typename' && !resolvers[field.name]) {
+        throw new Error(`Cannot query field "${field.name}" on ${operation} root`);
+      }
+    }
     const data: Record<string, unknown> = {};
     for (const field of fields) {
-      const resolver = resolvers[field.name];
-      if (!resolver) throw new Error(`Cannot query field "${field.name}" on ${operation} root`);
-      data[field.alias ?? field.name] = project(await resolver(field.args), field.selection);
+      if (field.name === '__typename') {
+        data[field.alias ?? field.name] = operation === 'mutation' ? 'Mutation' : 'Query';
+        continue;
+      }
+      data[field.alias ?? field.name] = project(await resolvers[field.name](field.args), field.selection);
     }
     return { data };
   } catch (err) {

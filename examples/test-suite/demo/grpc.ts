@@ -31,25 +31,30 @@ export function mountGrpcDemo(app: endGO, manifest: CapabilityManifest): void {
     POST: async ({ request, server }) => {
       const { service, method } = request.resolved.params;
       const fn = services[service]?.[method];
-      const mode = manifest.transports.grpc.modes.includes('native') ? 'native-available' : 'connect-transcoding';
+      // This endpoint always serves connect transcoding; whether the
+      // target could also do native is a separate fact, not the mode.
+      const mode = 'connect-transcoding';
+      const nativeAvailable = String(manifest.transports.grpc.modes.includes('native'));
       if (!fn) {
-        return new Response(JSON.stringify({ error: `unknown method ${service}/${method}` }), {
+        return new Response(JSON.stringify({ code: 'unimplemented', message: `unknown method ${service}/${method}` }), {
           status: 404,
-          headers: { 'content-type': 'application/json', 'grpc-status': '12', 'x-grpc-mode': mode },
+          headers: { 'content-type': 'application/json', 'grpc-status': '12', 'x-grpc-mode': mode, 'x-grpc-native-available': nativeAvailable },
         });
       }
       try {
-        const input = await request.resolved.body?.json<Record<string, unknown>>() ?? {};
+        const input = await request.resolved.body?.json<Record<string, unknown>>()
+          .catch(() => { throw Object.assign(new Error('malformed JSON body'), { grpcStatus: 3 }); }) ?? {};
         const result = fn(input);
         return new Response(JSON.stringify(result), {
           status: 200,
-          headers: { 'content-type': 'application/json', 'grpc-status': '0', 'x-grpc-mode': mode },
+          headers: { 'content-type': 'application/json', 'grpc-status': '0', 'x-grpc-mode': mode, 'x-grpc-native-available': nativeAvailable },
         });
       } catch (err) {
         const status = (err as { grpcStatus?: number }).grpcStatus ?? 13; // INTERNAL
-        return new Response(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }), {
-          status: status === 5 ? 404 : 500,
-          headers: { 'content-type': 'application/json', 'grpc-status': String(status), 'x-grpc-mode': mode },
+        const code = status === 5 ? 'not_found' : status === 3 ? 'invalid_argument' : 'internal';
+        return new Response(JSON.stringify({ code, message: err instanceof Error ? err.message : String(err) }), {
+          status: status === 5 ? 404 : status === 3 ? 400 : 500,
+          headers: { 'content-type': 'application/json', 'grpc-status': String(status), 'x-grpc-mode': mode, 'x-grpc-native-available': nativeAvailable },
         });
       }
     },

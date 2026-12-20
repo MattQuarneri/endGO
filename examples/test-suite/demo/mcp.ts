@@ -42,14 +42,23 @@ export async function mountMcpDemo(app: endGO): Promise<void> {
       const rpc = await request.resolved.body?.json<{
         jsonrpc?: string; id?: string | number | null;
         method?: string; params?: Record<string, unknown>;
-      }>();
+      }>().catch(() => undefined);
+      if (!rpc) {
+        return server.reply(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      }
       if (!rpc || rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
         return server.reply(400, { jsonrpc: '2.0', id: rpc?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' } });
       }
       const actor = createInitialRequestor(new Request(request.resolved.url));
       const ok = (result: unknown) => server.reply(200, { jsonrpc: '2.0', id: rpc.id ?? null, result });
 
+      // Notifications carry no id and get no response body: a real MCP
+      // client sends notifications/initialized right after initialize.
+      if (rpc.method.startsWith('notifications/')) return new Response(null, { status: 202 });
+
       switch (rpc.method) {
+        case 'ping':
+          return ok({});
         case 'initialize':
           return ok({
             protocolVersion: '2025-03-26',
@@ -61,7 +70,9 @@ export async function mountMcpDemo(app: endGO): Promise<void> {
             tools: filterMcpCatalogForCaller(catalog, undefined, actor).map((d) => ({
               name: d.name,
               description: d.description ?? '',
-              inputSchema: { type: 'object' },
+              inputSchema: d.name === 'create_note'
+                ? { type: 'object', properties: { title: { type: 'string' }, body: { type: 'string' } }, required: ['title'] }
+                : { type: 'object', properties: {} },
             })),
           });
         case 'tools/call': {

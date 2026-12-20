@@ -24,7 +24,7 @@ export function mountGraphQLDemo(app: endGO): void {
       const body = await request.resolved.body?.json<{
         query?: string;
         variables?: Record<string, unknown>;
-      }>();
+      }>().catch(() => undefined);
       if (!body?.query) return server.reply(400, { errors: [{ message: 'query is required' }] });
       const result = await executeGraphQL(schema, body.query, body.variables ?? {});
       return server.reply(result.errors ? 400 : 200, result);
