@@ -37,11 +37,11 @@ These files currently expose different generations of the design. Their similarl
 | [`cloudC-model.ts`](./cloudC-model.ts) | Earlier standalone ontology, normalization, composition catalog, and generic service interfaces. |
 | [`cloudC.ts`](./cloudC.ts) | Executable compiler and runtime, public `CloudC` API, IR, plan validation, codecs, service ports, and abstract `CloudProvider`. |
 | [`cloudflare.ts`](./adapters/cloudflare.ts) | Cloudflare provider for the executable runtime, with D1 and other Worker bindings. |
-| [`landcloud.ts`](./adapters/landcloud.ts) | Bun SQLite provider for CloudC's structured records and SQL search. |
+| [`cloudland.ts`](./adapters/cloudland.ts) | Bun SQLite provider for CloudC's structured records and SQL search. |
 | [`cloudflare-provider.ts`](./adapters/cloudflare-provider.ts) | Earlier provider implementation using the standalone model's service interfaces. |
 | [`worker.example.ts`](../examples/worker.example.ts) | Worker example that wires CloudC to Cloudflare bindings. |
 
-**Import the executable API from `endgo/cloudC` in a package consumer.** Import providers from `endgo/adapters/landcloud` and `endgo/adapters/cloudflare` at the runtime entry points. The [portable storage example](../examples/portable-storage/README.md) runs one app on Bun SQLite and Wrangler's local D1.
+**Import the executable API from `endgo/cloudC` in a package consumer.** Import providers from `endgo/adapters/cloudland` and `endgo/adapters/cloudflare` at the runtime entry points. The [portable storage example](../examples/portable-storage/README.md) runs one app on Bun SQLite and Wrangler's local D1.
 
 The brainstorm established several principles that remain central:
 

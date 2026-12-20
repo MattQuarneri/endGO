@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Database } from 'bun:sqlite';
-import { createLandCloudProvider } from '../../src/adapters/landcloud.js';
+import { createCloudlandProvider } from '../../src/adapters/cloudland.js';
 import { createStorageApp } from './app.js';
 
 const filename = process.env.ENDGO_DB_PATH
@@ -14,7 +14,7 @@ if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
 const database = new Database(filename);
 database.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
 
-const app = createStorageApp(createLandCloudProvider(database), 'sqlite', token);
+const app = createStorageApp(createCloudlandProvider(database), 'sqlite', token);
 const server = Bun.serve({ hostname: '127.0.0.1', port, fetch: app.fetch });
 console.log(`endGO storage demo at ${server.url} using SQLite at ${filename}`);
 

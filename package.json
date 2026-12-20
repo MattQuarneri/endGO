@@ -35,9 +35,9 @@
       "types": "./dist/adapters/cloudflare.d.ts",
       "import": "./dist/adapters/cloudflare.js"
     },
-    "./adapters/landcloud": {
-      "types": "./dist/adapters/landcloud.d.ts",
-      "import": "./dist/adapters/landcloud.js"
+    "./adapters/cloudland": {
+      "types": "./dist/adapters/cloudland.d.ts",
+      "import": "./dist/adapters/cloudland.js"
     },
     "./adapters/node": {
       "types": "./dist/adapters/node.d.ts",

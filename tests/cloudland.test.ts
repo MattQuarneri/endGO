@@ -4,10 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import CloudC from '../src/cloudC.js';
-import { createLandCloudProvider } from '../src/adapters/landcloud.js';
+import { createCloudlandProvider } from '../src/adapters/cloudland.js';
 
-test('LandCloud keeps CloudC records and expiry across database reopen', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'endgo-landcloud-'));
+test('Cloudland keeps CloudC records and expiry across database reopen', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'endgo-cloudland-'));
   const path = join(directory, 'storage.sqlite');
   const value = { name: 'portable', updated: new Date(0), count: 12n };
   let now = 1000;
@@ -15,15 +15,15 @@ test('LandCloud keeps CloudC records and expiry across database reopen', async (
   try {
     {
       using first = new Database(path);
-      const provider = createLandCloudProvider(first, { now: () => now });
-      expect(provider.id).toBe('landcloud');
+      const provider = createCloudlandProvider(first, { now: () => now });
+      expect(provider.id).toBe('cloudland');
       const cloud = new CloudC({ provider });
       await cloud.Write('record:one', value, { ttl: 10 });
       await cloud.Write('record:two', value);
     }
 
     using reopened = new Database(path);
-    const resumed = new CloudC({ provider: createLandCloudProvider(reopened, { now: () => now }) });
+    const resumed = new CloudC({ provider: createCloudlandProvider(reopened, { now: () => now }) });
     expect(await resumed.Read('record:one')).toEqual(value);
     now += 11;
     expect(await resumed.Read('record:one')).toBeUndefined();

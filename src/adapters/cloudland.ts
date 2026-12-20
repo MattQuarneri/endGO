@@ -18,11 +18,11 @@ export interface BunSQLiteDatabase {
   };
 }
 
-export type LandCloudOptions = Pick<CloudflareAdapterOptions,
+export type CloudlandOptions = Pick<CloudflareAdapterOptions,
   'autoMigrate' | 'now' | 'subjectFromRef'>;
 
-class LandCloudProvider extends CloudflareProvider {
-  override readonly id = 'landcloud';
+class CloudlandProvider extends CloudflareProvider {
+  override readonly id = 'cloudland';
 
   override capabilities(): CapabilityCatalog {
     const { database, index } = super.capabilities();
@@ -34,9 +34,9 @@ class LandCloudProvider extends CloudflareProvider {
 }
 
 /** Reuse the D1 provider's SQLite schema, queries, and CloudC value codec on Bun. */
-export function createLandCloudProvider(
+export function createCloudlandProvider(
   database: BunSQLiteDatabase,
-  options: LandCloudOptions = {},
+  options: CloudlandOptions = {},
 ): CloudProvider {
   const sql: D1DatabaseLike = {
     async exec(statement) {
@@ -68,5 +68,5 @@ export function createLandCloudProvider(
     },
   };
 
-  return new LandCloudProvider({ ...options, database: sql });
+  return new CloudlandProvider({ ...options, database: sql });
 }
