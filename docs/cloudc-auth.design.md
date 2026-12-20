@@ -207,3 +207,94 @@ Fifth binding in the educational demo, same notes domain:
 3. Demo binding + `demo-auth-cloudc` registry case on LandCloud.
 4. Capability declaration + boot fail-closed check.
 5. Cloudflare provider run of the same demo (the multi-cloud proof).
+
+## 11. Generalized identity layer (visitor / user / service, JWT)
+
+Better Auth is one provider behind a general identity layer, so every
+auth flow — account or not — resolves into the same `Requestor`.
+
+### Principal kinds
+
+- **Visitor** — no account, but a stable identity: a server-issued
+  visitor id (`auth:visitor:<id>` CloudC subject, ttl-refreshed) so
+  carts, drafts, rate limits, and preferences attach to someone.
+  Recognized but unregistered, not anonymous.
+- **User** — has an account. Better Auth today; any provider tomorrow.
+- **Service/agent** — API keys, MCP actors, SDEP scopes.
+
+All three resolve into one `Requestor` snapshot with a `kind`
+discriminator. Handlers and `accessControl` reason about kind + roles +
+permissions, never about which provider authenticated.
+
+### Credential transports
+
+JWT is a transport, not an identity system:
+
+- **Session cookie** — browser, Better Auth native.
+- **JWT bearer** — mobile, agents, cross-service. One claims mapping:
+  `sub` -> principal id, `kind`, `roles`, `permissions`,
+  `iss` -> `authProvider`, `exp`. Visitor JWTs are short-lived and
+  refreshable; user JWTs are minted from a session (Better Auth JWT
+  plugin) or by endGO itself. Verification is one `bearerAuth` verify
+  callback; issuance policy (who may mint which kind) is the security
+  decision.
+- **API key / opaque token** — services.
+
+### Provider interface
+
+```ts
+interface IdentityProvider {
+  resolve(request: Request): Promise<AuthIdentity | null>;
+  mount?(app: endGO): void; // provider routes, e.g. Better Auth /api/auth/*
+}
+```
+
+Better Auth is one provider (session cookie + JWT plugin). A built-in
+visitor provider issues/recognizes visitor tokens over CloudC state.
+OIDC, passkey-only, or wallet providers slot in without handler changes.
+
+### Visitor -> user upgrade (claim)
+
+The flow every app re-invents badly, specified once: visitor state
+accumulates under `visitor:<id>`; on sign-up/sign-in an explicit,
+idempotent **claim** step merges visitor state into the user and
+retires the visitor token. Sign-out returns to a *fresh* visitor, never
+the old one, so shared-device leakage cannot resurrect account-linked
+state.
+
+## 12. Corrections from feasibility check (2026-12-20)
+
+Checked against main `33486fd6` and Better Auth 1.7 adapter docs; these
+correct §§3-5 above:
+
+1. **Search is narrower than sketched.** No Search verb; search is
+   `Read(subject, { query: { where, text, limit } })`, equality-only
+   AND `where`, limit 1-100, no offset, no sort option (fixed
+   updated_at DESC), no count. Better Auth requires count, sortBy,
+   offset, and ne/in/range operators. Adapter must either hydrate-and-
+   evaluate beyond eq/AND/100 (documented limit) or CloudC grows query
+   extensions (count/offset/sort/in/ne) — §9 call.
+2. **Secondary storage on land.** The land provider advertises
+   database+index only, so `{ fast: true, ttl }` fails capability
+   validation locally. Better Auth 1.7 secondary storage also requires
+   atomic `getAndDelete` and `increment`, which CloudC lacks. Options:
+   database-backed secondary storage on land, or CloudC atomic
+   primitives.
+3. **Searchable secrets trap.** `searchable: true` without a shape
+   indexes every scalar, duplicating password hashes and session tokens
+   into the search index in plaintext. Shapes must be generated from
+   Better Auth's runtime schema (core + plugins + additionalFields),
+   only lookup fields searchable, everything else optional. Strict
+   shape validation also means plugin schema evolution needs a
+   migration path beyond Init.Delete + re-Init.
+4. **Already exists:** `examples/better-auth/` on main mounts
+   `auth.handler(request.raw)` + getSession middleware over
+   `node:sqlite` — mount/session proof done; the CloudC adapter is the
+   only new piece. Pin an exact better-auth version (adapter interface
+   moved in 1.4/1.5/1.7).
+5. **Prerequisite:** land import is broken on main (`cloudland.ts` vs
+   `landcloud` export/imports — the pre-existing suite fail/error). A
+   rename either direction precedes any land demo.
+6. **No uniqueness/insert-only.** Write always upserts; check-then-write
+   races without coordination, and `coordinated: true` is
+   Cloudflare-only, breaking land parity if relied on.
