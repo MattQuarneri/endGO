@@ -208,61 +208,13 @@ Fifth binding in the educational demo, same notes domain:
 4. Capability declaration + boot fail-closed check.
 5. Cloudflare provider run of the same demo (the multi-cloud proof).
 
-## 11. Generalized identity layer (visitor / user / service, JWT)
+## 11. Identity layer
 
-Better Auth is one provider behind a general identity layer, so every
-auth flow — account or not — resolves into the same `Requestor`.
+Specified separately in `docs/identity.design.md` (visitor/user/service
+principals, JWT as transport, provider interface, claim upgrade), since
+other auth systems may be used. Better Auth is one provider behind it.
 
-### Principal kinds
-
-- **Visitor** — no account, but a stable identity: a server-issued
-  visitor id (`auth:visitor:<id>` CloudC subject, ttl-refreshed) so
-  carts, drafts, rate limits, and preferences attach to someone.
-  Recognized but unregistered, not anonymous.
-- **User** — has an account. Better Auth today; any provider tomorrow.
-- **Service/agent** — API keys, MCP actors, SDEP scopes.
-
-All three resolve into one `Requestor` snapshot with a `kind`
-discriminator. Handlers and `accessControl` reason about kind + roles +
-permissions, never about which provider authenticated.
-
-### Credential transports
-
-JWT is a transport, not an identity system:
-
-- **Session cookie** — browser, Better Auth native.
-- **JWT bearer** — mobile, agents, cross-service. One claims mapping:
-  `sub` -> principal id, `kind`, `roles`, `permissions`,
-  `iss` -> `authProvider`, `exp`. Visitor JWTs are short-lived and
-  refreshable; user JWTs are minted from a session (Better Auth JWT
-  plugin) or by endGO itself. Verification is one `bearerAuth` verify
-  callback; issuance policy (who may mint which kind) is the security
-  decision.
-- **API key / opaque token** — services.
-
-### Provider interface
-
-```ts
-interface IdentityProvider {
-  resolve(request: Request): Promise<AuthIdentity | null>;
-  mount?(app: endGO): void; // provider routes, e.g. Better Auth /api/auth/*
-}
-```
-
-Better Auth is one provider (session cookie + JWT plugin). A built-in
-visitor provider issues/recognizes visitor tokens over CloudC state.
-OIDC, passkey-only, or wallet providers slot in without handler changes.
-
-### Visitor -> user upgrade (claim)
-
-The flow every app re-invents badly, specified once: visitor state
-accumulates under `visitor:<id>`; on sign-up/sign-in an explicit,
-idempotent **claim** step merges visitor state into the user and
-retires the visitor token. Sign-out returns to a *fresh* visitor, never
-the old one, so shared-device leakage cannot resurrect account-linked
-state.
-
-## 12. Corrections from feasibility check (2026-12-20)
+## 11.1 Corrections from feasibility check (2026-12-20)
 
 Checked against main `33486fd6` and Better Auth 1.7 adapter docs; these
 correct §§3-5 above:
@@ -298,3 +250,51 @@ correct §§3-5 above:
 6. **No uniqueness/insert-only.** Write always upserts; check-then-write
    races without coordination, and `coordinated: true` is
    Cloudflare-only, breaking land parity if relied on.
+
+## 12. Provider mappings: Database -> SQLite, Cache -> memory + S3 hooks
+
+Two mappings answer the §11.1 search and secondary-storage gaps without
+new CloudC verbs:
+
+### Database -> SQLite (search, count, sort, operators)
+
+The land provider already maps CloudC database+index onto SQLite (Bun
+SQLite locally, D1 on Cloudflare — same schema/codec). SQLite gives the
+adapter everything Better Auth requires, if the adapter may query the
+subject table directly for the shapes CloudC search cannot express:
+
+- `count`, `sortBy`, `offset`, `ne`/`in`/range operators, OR connectors:
+  SQL over the indexed fields, hydration from the same rows.
+- Uniqueness: unique indexes created by the Init plan (email, token,
+  providerId+accountId) — insert-only semantics from the store, closing
+  the check-then-write race on SQLite/D1 targets.
+- Transactions: SQLite transactions where the target offers them
+  (Bun SQLite yes; D1 batch), declared per-provider in the manifest.
+
+Design rule: this is a *provider capability*, not an adapter hack. The
+manifest declares `database.query: 'sql'` vs `'equality'`; the adapter
+uses SQL shapes only where declared, hydrate-and-evaluate elsewhere, and
+boot fails closed if a required shape is unavailable. Same intent,
+honest per-target capability — the capability-manifest pattern applied
+to storage.
+
+### Cache -> in-memory object with S3 persistence hooks
+
+Cache capability maps to an in-memory store (Map with ttl) in-process,
+with optional persistence hooks to an S3-compatible bucket:
+
+- `get`/`set`/`delete` served from memory; ttl enforced on read and by
+  sweep.
+- Atomic `getAndDelete` and `increment` are trivially correct
+  in-process (single-threaded critical section) — exactly what Better
+  Auth 1.7 secondary storage requires.
+- Persistence hooks: `onWrite`/`onSnapshot` flush dirty entries (or a
+  periodic snapshot) to S3; `onBoot` hydrates from the last snapshot.
+  Hooks are options, not defaults: cache stays ephemeral unless the
+  deployment declares persistence, and the manifest records which.
+- Honest limits, declared in the manifest: in-memory cache is
+  per-instance (multi-instance deployments need KV/Redis-class cache or
+  accept per-instance rate limiting); S3 snapshot restore is
+  last-snapshot, not transactional — fine for rate-limit counters and
+  session cache, not for authoritative state. Authoritative state stays
+  in Database.
