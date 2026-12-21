@@ -181,3 +181,38 @@ bun run check   # TypeScript typecheck (tsc --noEmit)
 bun run build   # Compile dist/
 bun test        # Run test suite
 ```
+
+## What we're building, and why
+
+endGO's bet: **declare intent, manifest it on any platform, prove it
+with tests.** One endpoint definition serves HTTP/1.1/2/3, WebSocket,
+gRPC-style, MCP, and REST bindings over a unified event core — the
+transport is a shell, the operation is the product.
+
+- **Capability manifest** (`docs/capability-manifest.design.md`):
+  reflect to discover, declare to decide, reconcile at boot, fail
+  closed. The manifest declares intent; boot must deliver it or error
+  with guidance on what went wrong manifesting the intention. Env
+  enables, links, and narrows — never widens.
+- **CloudC platform model**: stateful services declared as intent
+  (`persistent: true, fast: true`, searchable, ttl) compile per
+  platform — Database→SQLite on cloudland, D1 on Cloudflare; Cache as
+  a composable in-memory object with pluggable persistence backing
+  (append-log, SQLite, S3 snapshot, KV, Durable Object). Lego for the
+  platform, intent for the developer; multi-cloud is a parity test,
+  not a rewrite.
+- **Identity & zero-trust** (`docs/identity.design.md`,
+  `docs/zero-trust.design.md`, `docs/cloudc-auth.design.md`):
+  visitor/user/service principals, WebAuthn-native passkey-first auth
+  (Better Auth as optional binding, root stays dependency-free),
+  JWT and SSC (Secret Signed Cookie) accepted per-endpoint via
+  accessControl, AuthAuthority issuing Ed25519 credentials with
+  policy + audit, hybrid revocation. No operator inside the trust
+  path; identity resolved per request, never ambient.
+- **TDD as the clarifier** (`docs/test-plan.design.md`): endGO testing
+  endGO — the suite is code, the webpage is a view, agents and humans
+  run the same registry. The manifest is the oracle (skip-with-reason,
+  never silent pass), negative cases are the zero-trust proof, and
+  feature spec ↔ test case traceability means "matches the docs" is
+  checkable. Design decisions are walked, recorded, then proven by
+  cases before codegen treats them as settled.
