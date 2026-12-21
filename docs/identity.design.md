@@ -122,3 +122,12 @@ without fail-open edges:
    state, refresh ttl only past half-life (no write per request),
    and never use visitor id as the sole rate-limit key — pair it
    with IP/device signals.
+
+## Decisions
+
+See `docs/zero-trust.design.md` §7. Identity-specific: AuthAuthority
+in core; hybrid revocation; Ed25519 issuance, ES256 verify; both JWT
+and SSC per-endpoint via accessControl; WebAuthn-native, passkey-first.
+Reference implementation precedent: taskimatic `srv/auth/`
+(strategies, IIdentityService visitor->user linking, VisitorsCache) —
+ceremony/state shape ported, verification rebuilt to these rules.

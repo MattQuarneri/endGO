@@ -298,3 +298,13 @@ with optional persistence hooks to an S3-compatible bucket:
   last-snapshot, not transactional — fine for rate-limit counters and
   session cache, not for authoritative state. Authoritative state stays
   in Database.
+
+## 13. Decisions
+
+See `docs/zero-trust.design.md` §7 for the nine decided calls
+(2026-12-20/21). Binding-specific: optional export with structural
+types (root dependency-free); cloudland/SQLite first, Cloudflare
+parity second; passkey-first via plugin + email/password fallback,
+UV required; session `persistent + fast` via platform model with
+composable Cache object + persistence backing; manifest declares
+intent, boot delivers or errors with guidance.
