@@ -12,11 +12,17 @@ export type CacheOp =
 export interface CacheBacking {
   readonly kind: string;
   readonly persistent: boolean;
+  /** Whether reads can be served fast (memory tier). Default true. */
+  readonly fast?: boolean;
   /** Declared durability, surfaced to the manifest. */
   readonly durability: string;
+  /** Snapshot-hook presence, for manifest validation of hook × policy. */
+  readonly hooks?: { onBoot: boolean; onWrite: boolean; onSnapshot: boolean };
   load(): Promise<Map<string, CacheEntry>>;
   /** Point read for second-instance coherence (read-through on miss). */
   read?(key: string): Promise<CacheEntry | null>;
+  /** Atomic cross-instance get-and-delete, where the backing offers it. */
+  take?(key: string): Promise<CacheEntry | null>;
   apply(ops: CacheOp[]): Promise<void>;
   snapshot?(entries: Map<string, CacheEntry>): Promise<void>;
   close?(): Promise<void>;
@@ -31,7 +37,7 @@ export class CacheManifestError extends Error {
 
 export function noneBacking(): CacheBacking {
   return {
-    kind: 'none', persistent: false, durability: 'ephemeral (per-instance memory only)',
+    kind: 'none', persistent: false, fast: true, durability: 'ephemeral (per-instance memory only)',
     async load() { return new Map(); },
     async apply() {},
   };
@@ -43,19 +49,39 @@ export function appendLogBacking(path: string): CacheBacking {
     throw new CacheManifestError('append-log persistence', 'node:fs is unavailable on this runtime; use KV/Durable Object/snapshot backing.');
   });
   return {
-    kind: 'append-log', persistent: true,
+    kind: 'append-log', persistent: true, fast: true,
     durability: 'append-log replay on boot; torn final record discarded',
     async load() {
       const f = await getFs();
+      // Validate the path at boot: a bad directory must fail closed here,
+      // not boot serving memory and throw on first write.
+      try {
+        const h = await f.open(path, 'a');
+        await h.close();
+      } catch (e: any) {
+        throw new CacheManifestError('append-log persistence',
+          `Path '${path}' is not appendable (${e?.code ?? e}). Declare a writable path (existing directory, write permission) or another backing.`);
+      }
       const map = new Map<string, CacheEntry>();
       let text: string;
-      try { text = await f.readFile(path, 'utf8'); } catch { return map; }
+      try { text = await f.readFile(path, 'utf8'); }
+      catch (e: any) {
+        if (e?.code === 'ENOENT') return map;
+        throw new CacheManifestError('append-log persistence',
+          `Path '${path}' exists but is not readable (${e?.code ?? e}); refusing to boot empty over existing data.`);
+      }
       for (const line of text.split('\n')) {
         if (!line.trim()) continue;
-        let op: CacheOp;
+        let op: any;
         try { op = JSON.parse(line); } catch { break; } // torn tail: stop, keep prior
-        if (op.op === 'set') map.set(op.key, { value: op.value, expiresAt: op.expiresAt });
-        else if (op.op === 'delete') map.delete(op.key);
+        // Shape-invalid record: treat as torn/corrupt tail, never accept or crash.
+        if (!op || typeof op !== 'object' || typeof op.key !== 'string') break;
+        if (op.op === 'set') {
+          if (typeof op.value !== 'string') break;
+          if (op.expiresAt !== null && !Number.isFinite(op.expiresAt)) break;
+          map.set(op.key, { value: op.value, expiresAt: op.expiresAt });
+        } else if (op.op === 'delete') map.delete(op.key);
+        else break;
       }
       return map;
     },
@@ -77,11 +103,13 @@ export function sqliteBacking(path: string): CacheBacking {
       throw new CacheManifestError('SQLite persistence', 'bun:sqlite is unavailable on this runtime; run on Bun/cloudland or declare KV/D1/snapshot backing.');
     }
     db = new Database(path);
+    db.run('PRAGMA journal_mode = WAL');
+    db.run('PRAGMA busy_timeout = 5000');
     db.run('CREATE TABLE IF NOT EXISTS endgo_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)');
     return db;
   };
   return {
-    kind: 'sqlite', persistent: true, durability: 'SQLite row per entry; write-through is transactional',
+    kind: 'sqlite', persistent: true, fast: true, durability: 'SQLite row per entry; write-through is transactional',
     async load() {
       const d = await open();
       const map = new Map<string, CacheEntry>();
@@ -92,6 +120,11 @@ export function sqliteBacking(path: string): CacheBacking {
     async read(key) {
       const d = await open();
       const r = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
+      return r ? { value: r.value, expiresAt: r.expires_at } : null;
+    },
+    async take(key) {
+      const d = await open();
+      const r = d.query('DELETE FROM endgo_cache WHERE key = ? RETURNING value, expires_at').get(key);
       return r ? { value: r.value, expiresAt: r.expires_at } : null;
     },
     async apply(ops) {
@@ -115,9 +148,15 @@ export interface SnapshotHooks {
 }
 
 export function snapshotHooksBacking(hooks: SnapshotHooks): CacheBacking {
-  return {
-    kind: 'snapshot-hooks', persistent: !!(hooks.onSnapshot || hooks.onWrite),
-    durability: 'last-snapshot restore (S3-class); not transactional',
+  // Persistent only if data can both come back (onBoot) and go out
+  // (onWrite or onSnapshot); createCache validates hook × write policy.
+  const persistent = !!(hooks.onBoot && (hooks.onWrite || hooks.onSnapshot));
+  const backing: CacheBacking = {
+    kind: 'snapshot-hooks', persistent, fast: true,
+    durability: persistent
+      ? 'last-snapshot restore (S3-class); not transactional'
+      : 'ephemeral (snapshot hooks incomplete: persistence requires onBoot plus onWrite or onSnapshot)',
+    hooks: { onBoot: !!hooks.onBoot, onWrite: !!hooks.onWrite, onSnapshot: !!hooks.onSnapshot },
     async load() {
       const map = new Map<string, CacheEntry>();
       const raw = await hooks.onBoot?.();
@@ -126,10 +165,15 @@ export function snapshotHooksBacking(hooks: SnapshotHooks): CacheBacking {
       return map;
     },
     async apply(ops) { await hooks.onWrite?.(ops); },
-    async snapshot(entries) {
-      await hooks.onSnapshot?.(JSON.stringify(Object.fromEntries(entries)));
-    },
   };
+  // Only offer snapshot when a hook actually persists it; a no-op snapshot
+  // would let 'behind' boot and silently lose data.
+  if (hooks.onSnapshot) {
+    backing.snapshot = async (entries) => {
+      await hooks.onSnapshot!(JSON.stringify(Object.fromEntries(entries)));
+    };
+  }
+  return backing;
 }
 
 export interface CacheOptions {
@@ -137,7 +181,24 @@ export interface CacheOptions {
   writePolicy?: WritePolicy; // default 'through'
   flushMs?: number;          // 'back'/'behind' window, default 1000
   require?: { persistent?: boolean; fast?: boolean };
+  /**
+   * Point-read the backing on every get (requires backing.read), so
+   * second-instance updates/deletes of cached keys are seen. Default
+   * false: miss-only read-through, with the stale window declared in
+   * manifest().coherence.
+   */
+  coherentReads?: boolean;
   now?: () => number;
+}
+
+export interface CacheManifest {
+  backing: string;
+  persistent: boolean;
+  fast: boolean;
+  writePolicy: WritePolicy;
+  durability: string;
+  /** Honest second-instance coherence declaration, incl. stale window. */
+  coherence: string;
 }
 
 export interface Cache {
@@ -148,22 +209,61 @@ export interface Cache {
   increment(key: string, by?: number, ttlSeconds?: number): Promise<number>;
   flush(): Promise<void>;
   close(): Promise<void>;
+  manifest(): CacheManifest;
   readonly backing: CacheBacking;
   readonly writePolicy: WritePolicy;
+  readonly coherence: string;
 }
 
 export async function createCache(opts: CacheOptions): Promise<Cache> {
   const backing = opts.backing;
   const writePolicy = opts.writePolicy ?? 'through';
   const now = opts.now ?? Date.now;
-  if (opts.require?.persistent && !backing.persistent)
+  const flushMs = opts.flushMs ?? 1000;
+  if (!['through', 'back', 'behind'].includes(writePolicy))
+    throw new CacheManifestError(`writePolicy '${writePolicy}'`, "Declare 'through', 'back', or 'behind'.");
+  if (!Number.isFinite(flushMs) || flushMs < 0)
+    throw new CacheManifestError(`flushMs ${flushMs}`, 'Declare a finite, non-negative flush window in milliseconds.');
+  if (opts.require?.fast && backing.fast === false)
+    throw new CacheManifestError('fast: true', `Backing '${backing.kind}' declares fast: false (no memory-tier reads). Declare a backing with an in-memory tier, or drop the fast requirement.`);
+  if (opts.coherentReads && !backing.read)
+    throw new CacheManifestError('coherentReads: true', `Backing '${backing.kind}' offers no point read, so coherent reads cannot be delivered. Declare SQLite/KV/Durable Object backing, or accept miss-only coherence (declared in manifest).`);
+  if (writePolicy === 'behind' && !backing.snapshot)
+    throw new CacheManifestError("writePolicy 'behind'", `Backing '${backing.kind}' offers no snapshot; use 'through'/'back' or snapshot-hooks backing with onSnapshot.`);
+  if (backing.hooks) {
+    const h = backing.hooks;
+    // Hook combination × write policy must actually persist when required.
+    if (opts.require?.persistent) {
+      if (!h.onBoot)
+        throw new CacheManifestError('persistent: true', 'Snapshot hooks have no onBoot, so nothing is restored on restart. Declare onBoot plus onWrite (through/back) or onSnapshot (behind).');
+      if (writePolicy === 'behind' && !h.onSnapshot)
+        throw new CacheManifestError('persistent: true with writePolicy \'behind\'', 'Snapshot hooks have no onSnapshot, so behind-flush persists nothing. Declare onSnapshot, or use through/back with onWrite.');
+      if (writePolicy !== 'behind' && !h.onWrite)
+        throw new CacheManifestError(`persistent: true with writePolicy '${writePolicy}'`, 'Snapshot hooks have no onWrite, so writes persist nothing. Declare onWrite, or use behind with onSnapshot.');
+    }
+  } else if (opts.require?.persistent && !backing.persistent) {
     throw new CacheManifestError('persistent: true', `Backing '${backing.kind}' is ${backing.durability}. Declare append-log, SQLite, snapshot-hooks, KV, or Durable Object backing.`);
-  if (writePolicy === 'behind' && !backing.snapshot && backing.kind !== 'snapshot-hooks')
-    throw new CacheManifestError("writePolicy 'behind'", `Backing '${backing.kind}' offers no snapshot; use 'through'/'back' or snapshot-hooks backing.`);
+  }
+
+  const coherence = opts.coherentReads
+    ? 'coherent point-read on every get; staleness bounded by backing visibility; pending local writes take precedence until flushed'
+    : backing.read
+      ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
+      : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence';
 
   const mem = await backing.load();
   let pending: CacheOp[] = [];
+  // Latest unflushed op per key: pending-aware reads must never resurrect
+  // a locally deleted/redeemed key from the backing (review hole 1).
+  const pendingByKey = new Map<string, CacheOp>();
   let timer: any = null;
+  let closed = false;
+  let chain: Promise<unknown> = Promise.resolve();
+  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = chain.then(fn, fn);
+    chain = run.catch(() => {});
+    return run;
+  };
 
   const live = (key: string): CacheEntry | null => {
     const e = mem.get(key);
@@ -171,63 +271,149 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
     if (e.expiresAt !== null && e.expiresAt <= now()) { mem.delete(key); return null; }
     return e;
   };
-  const flush = async () => {
+  const checkTtl = (ttlSeconds?: number) => {
+    if (ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0))
+      throw new RangeError(`ttlSeconds must be finite and > 0, got ${ttlSeconds}`);
+  };
+  const expiry = (ttlSeconds?: number) => ttlSeconds ? now() + ttlSeconds * 1000 : null;
+
+  const doFlush = async (): Promise<void> => {
     if (timer) { clearTimeout(timer); timer = null; }
     if (writePolicy === 'behind' && backing.snapshot) {
       for (const k of [...mem.keys()]) live(k);
-      await backing.snapshot(mem);
-      pending = [];
+      const ops = pending;
+      await backing.snapshot(new Map(mem)); // throws -> pending retained
+      pending = pending.slice(ops.length); // ops added during snapshot survive
+      for (const op of ops)
+        if (pendingByKey.get(op.key) === op && !pending.some(o => o.key === op.key))
+          pendingByKey.delete(op.key);
       return;
     }
     if (!pending.length) return;
-    const ops = pending; pending = [];
+    const ops = pending;
+    // Apply BEFORE clearing: a failed flush retains every op for retry,
+    // never silently drops (review hole 4).
     await backing.apply(ops);
+    pending = pending.slice(ops.length);
+    for (const op of ops)
+      if (pendingByKey.get(op.key) === op && !pending.some(o => o.key === op.key))
+        pendingByKey.delete(op.key);
   };
-  const record = async (op: CacheOp) => {
-    if (writePolicy === 'through') { await backing.apply([op]); return; }
-    pending.push(op);
-    if (!timer) {
-      timer = setTimeout(() => { void flush(); }, opts.flushMs ?? 1000);
-      timer.unref?.();
+  const scheduleFlush = () => {
+    if (timer || closed) return;
+    timer = setTimeout(() => {
+      timer = null;
+      // Timer flush failure: retain ops and retry next window; the error
+      // also surfaces on the next explicit flush()/close(). No unhandled
+      // rejection, no silent drop.
+      void enqueue(doFlush).catch(() => scheduleFlush());
+    }, flushMs);
+    timer.unref?.();
+  };
+  const record = async (op: CacheOp, applyToMem: () => void): Promise<void> => {
+    if (closed) throw new Error('cache is closed');
+    if (writePolicy === 'through') {
+      // Backing first: if apply throws, memory is untouched and the error
+      // propagates — memory and backing never silently diverge.
+      await backing.apply([op]);
+      applyToMem();
+      return;
     }
+    applyToMem();
+    pending.push(op);
+    pendingByKey.set(op.key, op);
+    scheduleFlush();
   };
 
-  return {
-    backing, writePolicy,
+  const cache: Cache = {
+    backing, writePolicy, coherence,
+    manifest: () => ({
+      backing: backing.kind,
+      persistent: backing.persistent,
+      fast: backing.fast !== false,
+      writePolicy,
+      durability: backing.durability,
+      coherence,
+    }),
     async get(key) {
+      if (closed) throw new Error('cache is closed');
+      const pend = pendingByKey.get(key);
+      if (pend?.op === 'delete') return null; // tombstone: never resurrect
+      if (pend?.op === 'set') return live(key)?.value ?? null;
+      if (opts.coherentReads && backing.read) {
+        const r = await backing.read(key);
+        // A local write may have landed while reading; it wins.
+        if (pendingByKey.has(key)) return cache.get(key);
+        if (r && (r.expiresAt === null || r.expiresAt > now())) { mem.set(key, r); return r.value; }
+        mem.delete(key);
+        return null;
+      }
       const e = live(key);
       if (e) return e.value;
-      if (backing.read) { // second-instance coherence within window
+      if (backing.read) { // miss-only read-through (declared in coherence)
         const r = await backing.read(key);
+        if (pendingByKey.has(key) || mem.has(key)) return cache.get(key);
         if (r && (r.expiresAt === null || r.expiresAt > now())) { mem.set(key, r); return r.value; }
       }
       return null;
     },
-    async set(key, value, ttlSeconds) {
-      const expiresAt = ttlSeconds ? now() + ttlSeconds * 1000 : null;
-      mem.set(key, { value, expiresAt });
-      await record({ op: 'set', key, value, expiresAt });
-    },
-    async delete(key) {
-      mem.delete(key);
-      await record({ op: 'delete', key });
-    },
-    async getAndDelete(key) { // single-threaded critical section: atomic in-process
+    set: (key, value, ttlSeconds) => enqueue(async () => {
+      checkTtl(ttlSeconds);
+      const expiresAt = expiry(ttlSeconds);
+      await record({ op: 'set', key, value, expiresAt }, () => mem.set(key, { value, expiresAt }));
+    }),
+    delete: (key) => enqueue(async () => {
+      await record({ op: 'delete', key }, () => mem.delete(key));
+    }),
+    getAndDelete: (key) => enqueue(async () => {
+      const pend = pendingByKey.get(key);
+      if (pend?.op === 'delete') return null;
       const e = live(key);
-      if (!e) return null;
-      mem.delete(key);
-      await record({ op: 'delete', key });
-      return e.value;
-    },
-    async increment(key, by = 1, ttlSeconds) {
-      const cur = live(key);
-      const next = (cur ? Number(cur.value) || 0 : 0) + by;
-      const expiresAt = cur?.expiresAt ?? (ttlSeconds ? now() + ttlSeconds * 1000 : null);
-      mem.set(key, { value: String(next), expiresAt });
-      await record({ op: 'set', key, value: String(next), expiresAt });
+      if (e) {
+        await record({ op: 'delete', key }, () => mem.delete(key));
+        return e.value;
+      }
+      if (pend) return null; // pending set already expired locally
+      // Backing-only key (written by another instance): redeem from backing.
+      if (backing.take) {
+        const r = await backing.take(key); // atomic where offered
+        if (r && (r.expiresAt === null || r.expiresAt > now())) return r.value;
+        return null;
+      }
+      if (backing.read) {
+        const r = await backing.read(key);
+        if (!r || (r.expiresAt !== null && r.expiresAt <= now())) return null;
+        // Non-atomic cross-instance (declared): delete via normal record.
+        await record({ op: 'delete', key }, () => mem.delete(key));
+        return r.value;
+      }
+      return null;
+    }),
+    increment: (key, by = 1, ttlSeconds) => enqueue(async () => {
+      checkTtl(ttlSeconds);
+      if (!Number.isFinite(by)) throw new RangeError(`increment by must be finite, got ${by}`);
+      let cur = live(key);
+      if (!cur && !pendingByKey.has(key) && backing.read) {
+        const r = await backing.read(key);
+        if (r && (r.expiresAt === null || r.expiresAt > now())) { mem.set(key, r); cur = r; }
+      }
+      const base = cur ? Number(cur.value) : 0;
+      if (!Number.isFinite(base)) throw new RangeError(`cannot increment non-numeric value at '${key}'`);
+      const next = base + by;
+      if (!Number.isFinite(next)) throw new RangeError(`increment overflow at '${key}'`);
+      const expiresAt = cur?.expiresAt ?? expiry(ttlSeconds);
+      await record({ op: 'set', key, value: String(next), expiresAt },
+        () => mem.set(key, { value: String(next), expiresAt }));
       return next;
-    },
-    flush,
-    async close() { await flush(); await backing.close?.(); },
+    }),
+    flush: () => enqueue(doFlush),
+    close: () => enqueue(async () => {
+      if (closed) return;
+      await doFlush(); // throws -> stays open, ops retained for retry
+      closed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      await backing.close?.();
+    }),
   };
+  return cache;
 }

@@ -59,6 +59,10 @@ export interface AuditRecord {
   at: string; // ISO timestamp
   reason?: string;
   expiresAt?: string;
+  /** The grant, recorded at issuance so audit shows what was given. */
+  roles?: string[];
+  permissions?: string[];
+  audience?: string;
 }
 
 /**
@@ -88,5 +92,13 @@ export class IssuanceError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'IssuanceError';
+  }
+}
+
+/** Boot-time config validation failure: fail closed, with guidance (Call 9). */
+export class AuthConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthConfigError';
   }
 }
