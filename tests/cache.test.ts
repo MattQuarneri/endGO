@@ -444,3 +444,57 @@ describe('review C2: snapshot load validates entry shape', () => {
     await c.close();
   });
 });
+
+describe('re-review: atomic increment + coherence honesty', () => {
+  test('coherent sqlite increment is atomic across instances: no lost update', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    const b = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    await Promise.all([
+      ...Array.from({ length: 25 }, () => a.increment('n')),
+      ...Array.from({ length: 25 }, () => b.increment('n')),
+    ]);
+    expect(await a.get('n')).toBe('50');
+    expect(a.manifest().coherence).toContain('atomic backing increment');
+    await a.close(); await b.close();
+  });
+
+  test('coherent increment on non-numeric backing value rejects, value unchanged', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    await a.set('n', 'abc');
+    await expect(a.increment('n')).rejects.toThrow(/non-numeric/);
+    expect(await a.get('n')).toBe('abc');
+    await a.close();
+  });
+
+  test('back-policy coherence declares pending double-redeem window', async () => {
+    const path = join(tmp(), 'c.db');
+    const back = await createCache({
+      backing: sqliteBacking(path), writePolicy: 'back', flushMs: 60_000, coherentReads: true, now: clock,
+    });
+    expect(back.manifest().coherence).toContain('double-redeem');
+    expect(back.manifest().coherence).toContain('pending');
+    const through = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    expect(through.manifest().coherence).not.toContain('double-redeem');
+    await back.close(); await through.close();
+  });
+
+  test('coherent increment without atomic backing declares lost-update window', async () => {
+    const store = new Map<string, { value: string; expiresAt: number | null }>();
+    const backing = {
+      kind: 'point-read-only', persistent: true, durability: 'test',
+      async load() { return new Map(store); },
+      async read(key: string) { return store.get(key) ?? null; },
+      async apply(ops: { op: string; key: string; value?: string; expiresAt?: number | null }[]) {
+        for (const op of ops) {
+          if (op.op === 'set') store.set(op.key, { value: op.value!, expiresAt: op.expiresAt ?? null });
+          else store.delete(op.key);
+        }
+      },
+    };
+    const c = await createCache({ backing: backing as never, coherentReads: true, now: clock });
+    expect(c.manifest().coherence).toContain('lost-update');
+    await c.close();
+  });
+});

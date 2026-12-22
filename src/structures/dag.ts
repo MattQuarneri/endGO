@@ -23,7 +23,7 @@ export class Dag<T = unknown> implements Structure<DagSnapshot<T>> {
       n = { id, data, state: 'pending' };
       this.nodes.set(id, n); this.out.set(id, new Set()); this.into.set(id, new Set());
     }
-    return n;
+    return { ...n }; // copy out: caller mutation must not rewrite graph state
   }
 
   /** Idempotent edge add; rejects unknown nodes and cycles. */
@@ -50,6 +50,10 @@ export class Dag<T = unknown> implements Structure<DagSnapshot<T>> {
   /** Idempotent step-state apply: setting the same state twice is a no-op.
    *  done/failed are terminal — replaying an older state cannot rewind. */
   applyState(id: string, state: StepState): StepState {
+    // Runtime-validate: untyped callers / restored JSON must not be
+    // able to park a node in a state ready()/complete don't understand.
+    if (state !== 'pending' && state !== 'running' && state !== 'done' && state !== 'failed')
+      throw new StructureError(`DAG applyState: invalid state '${state}'; expected pending|running|done|failed.`);
     const n = this.nodes.get(id);
     if (!n) throw new StructureError(`DAG applyState: unknown node '${id}'.`);
     if (n.state === state) return n.state;
@@ -58,7 +62,10 @@ export class Dag<T = unknown> implements Structure<DagSnapshot<T>> {
     return n.state;
   }
 
-  node(id: string): DagNode<T> | undefined { return this.nodes.get(id); }
+  node(id: string): DagNode<T> | undefined {
+    const n = this.nodes.get(id);
+    return n ? { ...n } : undefined;
+  }
   get size(): number { return this.nodes.size; }
 
   /** Kahn topological order (deterministic: insertion order tie-break). */
@@ -94,10 +101,31 @@ export class Dag<T = unknown> implements Structure<DagSnapshot<T>> {
     };
   }
   restore(state: DagSnapshot<T>): void {
-    if (!state || !Array.isArray(state.nodes) || !Array.isArray(state.edges))
+    if (!state || typeof state !== 'object' || !Array.isArray(state.nodes) || !Array.isArray(state.edges))
       throw new StructureError('DAG snapshot malformed: nodes/edges arrays required.');
-    this.nodes.clear(); this.out.clear(); this.into.clear();
-    for (const n of state.nodes) { const node = this.addNode(n.id, n.data); node.state = n.state; }
-    for (const [f, t] of state.edges) this.addEdge(f, t); // cycle in snapshot fails closed
+    // Validate the whole snapshot and build the replacement graph
+    // first (cycle check included); swap only on success so a failed
+    // restore preserves the prior graph.
+    const seen = new Set<string>();
+    const nodes: DagNode<T>[] = state.nodes.map((n, i) => {
+      if (!n || typeof n !== 'object' || Array.isArray(n) || typeof n.id !== 'string')
+        throw new StructureError(`DAG snapshot malformed: node ${i} must be {id: string, state}.`);
+      if (seen.has(n.id)) throw new StructureError(`DAG snapshot malformed: duplicate node id '${n.id}'.`);
+      seen.add(n.id);
+      if (n.state !== 'pending' && n.state !== 'running' && n.state !== 'done' && n.state !== 'failed')
+        throw new StructureError(`DAG snapshot malformed: node '${n.id}' has invalid state '${n.state}'.`);
+      return { id: n.id, data: n.data, state: n.state };
+    });
+    const edges: [string, string][] = state.edges.map((e, i) => {
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'string')
+        throw new StructureError(`DAG snapshot malformed: edge ${i} must be a [from, to] string pair.`);
+      if (!seen.has(e[0]) || !seen.has(e[1]))
+        throw new StructureError(`DAG snapshot malformed: edge ${e[0]} -> ${e[1]} references an unknown node.`);
+      return [e[0], e[1]];
+    });
+    const next = new Dag<T>();
+    for (const n of nodes) { next.addNode(n.id, n.data); next.nodes.get(n.id)!.state = n.state; }
+    for (const [f, t] of edges) next.addEdge(f, t); // cycle in snapshot fails closed, prior graph intact
+    this.nodes = next.nodes; this.out = next.out; this.into = next.into;
   }
 }

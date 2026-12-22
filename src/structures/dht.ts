@@ -85,10 +85,29 @@ export class RingDht implements Dht, Structure<DhtSnapshot> {
     return { nodes: this.nodes(), entries: [...this.data.entries()], virtualNodes: this.vnodes };
   }
   restore(state: DhtSnapshot): void {
-    if (!state || !Array.isArray(state.nodes) || !Array.isArray(state.entries))
+    if (!state || typeof state !== 'object' || !Array.isArray(state.nodes) || !Array.isArray(state.entries))
       throw new StructureError('DHT snapshot malformed: nodes/entries arrays required.');
-    this.members.clear(); this.ring = []; this.data = new Map(state.entries);
-    this.vnodes = requireFinite('virtualNodes', state.virtualNodes ?? this.vnodes, { min: 1, integer: true });
-    for (const n of state.nodes) this.join(n);
+    // Validate everything and build the replacement ring first; swap
+    // only on success so a failed restore preserves prior membership/data.
+    const vnodes = requireFinite('virtualNodes', state.virtualNodes ?? this.vnodes, { min: 1, integer: true });
+    const members = new Set<string>();
+    for (const [i, n] of state.nodes.entries()) {
+      if (typeof n !== 'string')
+        throw new StructureError(`DHT snapshot malformed: node ${i} must be a string id.`);
+      if (members.has(n)) throw new StructureError(`DHT snapshot malformed: duplicate node '${n}'.`);
+      members.add(n);
+    }
+    const data = new Map<string, string>();
+    for (const [i, pair] of state.entries.entries()) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'string')
+        throw new StructureError(`DHT snapshot malformed: entry ${i} must be a [key, value] string pair.`);
+      if (data.has(pair[0])) throw new StructureError(`DHT snapshot malformed: duplicate key '${pair[0]}'.`);
+      data.set(pair[0], pair[1]);
+    }
+    const ring: { hash: number; nodeId: string }[] = [];
+    for (const n of members)
+      for (let i = 0; i < vnodes; i++) ring.push({ hash: hashKey(`${n}#${i}`), nodeId: n });
+    ring.sort((a, b) => a.hash - b.hash);
+    this.members = members; this.ring = ring; this.data = data; this.vnodes = vnodes;
   }
 }

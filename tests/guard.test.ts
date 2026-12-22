@@ -366,16 +366,116 @@ describe('guard adversarial review 2026-12-22 fixes', () => {
     expect(cop.calls.length).toBe(2);
   });
 
-  test('visitor-tracked unauthenticated incidents count toward the cop', async () => {
+  test('visitor incidents with valid credential presented count toward the cop', async () => {
     const cop = new RecordingCop();
     const { guard } = makeGuard({ cop, copThreshold: 3 });
     const visitor: Principal = { kind: 'visitor', id: 'v9' };
-    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, UNAUTH);
-    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, UNAUTH);
-    const r = await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, UNAUTH);
+    const CRED = { authorized: false, credentialPresented: true };
+    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
+    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
+    const r = await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
     expect(r.copCalled).toBe(true);
     expect(r.suspended).toBe(false);
     expect(cop.calls.length).toBe(1);
+  });
+
+  test('visitor-seed cop burn: unauthenticated visitor naming never counts/calls/exhausts cop', async () => {
+    const cop = new RecordingCop();
+    const { guard } = makeGuard({ cop, copThreshold: 3 });
+    const visitor: Principal = { kind: 'visitor', id: 'v10' };
+    for (let i = 0; i < 5; i++) {
+      const r = await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, UNAUTH);
+      expect(r.copCalled).toBe(false);
+    }
+    expect(cop.calls.length).toBe(0);
+    expect((await guard.status('v10'))?.copEligibleCount).toBe(0);
+    // Real credential-presented escalation still gets the cop.
+    const CRED = { authorized: false, credentialPresented: true };
+    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
+    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
+    const r = await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, CRED);
+    expect(r.copCalled).toBe(true);
+    expect(cop.calls.length).toBe(1);
+  });
+
+  test('cop re-arms on authorized kind escalation (visitor -> user)', async () => {
+    const cop = new RecordingCop();
+    const { guard } = makeGuard({ cop, copThreshold: 2 });
+    const visitor: Principal = { kind: 'visitor', id: 'v11' };
+    await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, AUTH);
+    const r1 = await guard.reportSuspicious(visitor, 'ceremony-abuse', undefined, AUTH);
+    expect(r1.copCalled).toBe(true);
+    expect(cop.calls.length).toBe(1);
+    // Same id now authorized as user: cop re-arms, count resets.
+    const asUser: Principal = { kind: 'user', id: 'v11' };
+    const r2 = await guard.reportSuspicious(asUser, 'role-escalation', undefined, AUTH);
+    expect(r2.copCalled).toBe(false); // 1 of 2 at new kind
+    expect(r2.case?.copCalledAt).toBeUndefined();
+    const r3 = await guard.reportSuspicious(asUser, 'role-escalation', undefined, AUTH);
+    expect(r3.copCalled).toBe(true);
+    expect(cop.calls.length).toBe(2);
+  });
+
+  test('geo skipped for unauthenticated non-visitor: locator never called, no head-of-line block', async () => {
+    let locateCalls = 0;
+    const geoLocator = {
+      locate: async () => { locateCalls++; await new Promise((res) => setTimeout(res, 50)); return { country: 'US' }; },
+    };
+    const { guard, suspended } = makeGuard({ geoLocator, geoTimeoutMs: 5000 });
+    const started = Date.now();
+    // Attacker floods unauthenticated sensitive reports naming victim.
+    await Promise.all([1, 2, 3].map(() =>
+      guard.reportSuspicious(user, 'forged-token', undefined,
+        { authorized: false, ip: '203.0.113.9', sensitive: true })));
+    expect(locateCalls).toBe(0);
+    expect(Date.now() - started).toBeLessThan(50);
+    expect((await guard.status('u1'))?.geoPicture.length).toBe(0);
+    // Victim's own authorized report is not queued behind geo.
+    const r = await guard.reportSuspicious(user, 'forged-token', undefined, AUTH);
+    expect(r.suspended).toBe(true);
+    expect(suspended.length).toBe(1);
+  });
+
+  test('authorized flood is bounded: rollup cap, counters/audit bounded, still suspended', async () => {
+    const { guard, mailer, suspended } = makeGuard({ authorizedIncidentCap: 10 });
+    for (let i = 0; i < 300; i++) {
+      await guard.reportSuspicious(user, 'forged-token', { i }, AUTH);
+    }
+    const c = await guard.status('u1');
+    expect(c?.flags.suspended).toBe(true);
+    expect(suspended.length).toBe(1);
+    expect(mailer.sent.length).toBe(1);
+    expect(c?.incidents.length).toBeLessThanOrEqual(10);
+    expect(c?.totalIncidents).toBe(300);
+    expect(c?.authorizedIncidentCount).toBe(300);
+    expect(c?.authRollup?.count).toBe(290);
+    expect(c?.authRollup?.actionCounts['forged-token']).toBe(290);
+    expect((c?.authRollup?.sampledEvidence.length ?? 99)).toBeLessThanOrEqual(3);
+    expect((await guard.auditFor('u1')).length).toBeLessThan(40);
+  });
+
+  test('explanation does not delete pending operator page (service sus)', async () => {
+    let pageAttempts = 0;
+    const operatorPager = {
+      pages: [] as unknown[],
+      async page(msg: unknown) {
+        pageAttempts++;
+        if (pageAttempts === 1) throw new Error('pager down');
+        this.pages.push(msg);
+      },
+    };
+    const { guard } = makeGuard({ operatorPager });
+    const svc: Principal = { kind: 'service', id: 'svc9' };
+    const r = await guard.reportSuspicious(svc, 'role-escalation', undefined, AUTH);
+    expect(r.suspended).toBe(true);
+    expect(r.case?.pendingNotify?.kind).toBe('pager-error');
+    const explained = await guard.submitExplanation('svc9', 'deploy script misfired');
+    expect(explained.state).toBe('under-review');
+    expect(explained.pendingNotify?.kind).toBe('pager-error'); // page obligation survives
+    const retried = await guard.retryPending('svc9');
+    expect(pageAttempts).toBe(2);
+    expect(operatorPager.pages.length).toBe(1);
+    expect(retried.pendingNotify).toBeUndefined();
   });
 
   test('geo locator throws: still flagged/suspended/notified, geo absent', async () => {

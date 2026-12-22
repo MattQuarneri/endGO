@@ -71,11 +71,34 @@ export class LruTable<V = unknown> implements Structure<LruSnapshot<V>> {
     for (const [k, e] of this.map) if (e.expiresAt !== null && e.expiresAt <= t) this.map.delete(k);
   }
 
-  snapshot(): LruSnapshot<V> { this.sweep(); return { entries: [...this.map.entries()] }; }
-  restore(state: LruSnapshot<V>): void {
-    if (!state || !Array.isArray(state.entries)) throw new StructureError('LRU snapshot malformed: entries array required.');
-    this.map = new Map(state.entries.slice(-this.capacity));
+  snapshot(): LruSnapshot<V> {
     this.sweep();
+    // Copy tuples and entry records on the way out: mutating a snapshot
+    // must not reach back into live expiry/order state.
+    return { entries: [...this.map.entries()].map(([k, e]) => [k, { ...e }] as [string, Entry<V>]) };
+  }
+  restore(state: LruSnapshot<V>): void {
+    if (!state || typeof state !== 'object' || !Array.isArray(state.entries))
+      throw new StructureError('LRU snapshot malformed: entries array required.');
+    // Validate the whole snapshot and build the replacement first;
+    // only swap once nothing can throw, so a failed restore preserves
+    // the prior table exactly.
+    const seen = new Set<string>();
+    const validated: [string, Entry<V>][] = state.entries.map((pair, i) => {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string')
+        throw new StructureError(`LRU snapshot malformed: entry ${i} must be a [key, entry] pair with a string key.`);
+      const [key, entry] = pair;
+      if (seen.has(key)) throw new StructureError(`LRU snapshot malformed: duplicate key '${key}'.`);
+      seen.add(key);
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !('value' in entry) ||
+          !(entry.expiresAt === null || Number.isFinite(entry.expiresAt)))
+        throw new StructureError(`LRU snapshot malformed: entry '${key}' must be {value, expiresAt: number|null}.`);
+      return [key, { value: entry.value, expiresAt: entry.expiresAt }];
+    });
+    const next = new Map(validated.slice(-this.capacity));
+    const t = this.now();
+    for (const [k, e] of next) if (e.expiresAt !== null && e.expiresAt <= t) next.delete(k);
+    this.map = next;
   }
 
   /** Persist state via declared Cache backing. */

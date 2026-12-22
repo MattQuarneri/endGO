@@ -83,6 +83,62 @@ export type IdentityResolution =
 
 const ANONYMOUS: Principal = { kind: 'anonymous', id: null };
 
+const PRINCIPAL_KINDS: ReadonlySet<string> = new Set(['anonymous', 'visitor', 'user', 'service']);
+/** Cap on principal id length accepted from credentials / reported to Guard. */
+export const MAX_PRINCIPAL_ID_LENGTH = 256;
+
+function isValidPrincipal(p: unknown): p is Principal {
+  if (!p || typeof p !== 'object') return false;
+  const { kind, id } = p as Principal;
+  if (typeof kind !== 'string' || !PRINCIPAL_KINDS.has(kind)) return false;
+  if (kind === 'anonymous') return id === null || id === undefined;
+  return typeof id === 'string' && id.length > 0 && id.length <= MAX_PRINCIPAL_ID_LENGTH;
+}
+
+/**
+ * Identities actually produced by IdentityResolver.resolve(). The
+ * SSC->JWT exchange binds to this brand: a caller-fabricated
+ * ResolvedIdentity object (e.g. visitor kind with admin roles) is
+ * refused, and resolver identities are frozen copies so post-hoc
+ * mutation cannot escalate the exchange.
+ */
+const resolverProducedIdentities = new WeakSet<object>();
+
+function validateCookieName(cookieName: string, what: string): string {
+  if (
+    typeof cookieName !== 'string' ||
+    !cookieName.startsWith('__Host-') ||
+    cookieName.length <= '__Host-'.length ||
+    /[=;\s\x00-\x1f\x7f]/.test(cookieName)
+  ) {
+    throw new AuthConfigError(
+      `${what} cookieName '${String(cookieName)}' is invalid. Manifesting the intention failed at boot — ` +
+      'declare a __Host- prefixed cookie name with no "=", ";", whitespace, or control characters',
+    );
+  }
+  return cookieName;
+}
+
+function validatePositiveFinite(value: number, what: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new AuthConfigError(
+      `${what} must be a positive finite number, got ${String(value)}. Manifesting the intention failed at boot — ` +
+      `declare a valid ${what}; NaN/Infinity/non-positive values fail closed`,
+    );
+  }
+  return value;
+}
+
+/** JSON.parse that never throws: corrupt records are data, not exceptions. */
+function parseJsonRecord<T>(raw: string): T | null {
+  try {
+    const v = JSON.parse(raw) as T;
+    return v && typeof v === 'object' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseCookies(request: Request): Map<string, string> {
   const out = new Map<string, string>();
   const header = request.headers.get('cookie');
@@ -131,10 +187,14 @@ export function createJwtProvider(opts: { authority: AuthAuthority; audience: st
       if (!m) return { state: 'invalid', reason: 'malformed authorization header', action: 'malformed-credential' };
       const token = m[1];
       const parsed = parseJwt(token);
-      const claimed: Principal | undefined =
+      // Validate kind + cap id length before this unverified claim can
+      // reach the Guard: arbitrary kinds / megabyte ids are not
+      // principals and must not create Guard cases.
+      const claimedCandidate: Principal | undefined =
         parsed && typeof parsed.payload.sub === 'string' && typeof parsed.payload.kind === 'string'
           ? { kind: parsed.payload.kind as PrincipalKind, id: parsed.payload.sub }
           : undefined;
+      const claimed = claimedCandidate && isValidPrincipal(claimedCandidate) ? claimedCandidate : undefined;
       if (parsed && parsed.header.alg !== 'EdDSA' && parsed.header.alg !== 'ES256') {
         return { state: 'invalid', reason: `alg ${parsed.header.alg} not allowed`, action: 'alg-confusion', claimedPrincipal: claimed };
       }
@@ -181,7 +241,7 @@ export function createSessionProvider(opts: {
   cookieName?: string;
   resolveSession: (token: string, request: Request) => Promise<SessionIdentity | null | 'invalid'>;
 }): IdentityProvider {
-  const cookieName = opts.cookieName ?? '__Host-endgo_session';
+  const cookieName = validateCookieName(opts.cookieName ?? '__Host-endgo_session', 'session');
   return {
     name: 'session',
     credential: 'session',
@@ -230,6 +290,9 @@ interface ClaimRecord {
   status: 'merging' | 'done';
   mergedFamilies: string[];
   at: string;
+  /** Kept so CSRF can be verified before claim state is revealed,
+   *  even after the visitor record is retired (claim oracle). */
+  csrfHash?: string;
 }
 
 export interface VisitorSscOptions {
@@ -241,6 +304,8 @@ export interface VisitorSscOptions {
   now?: () => number;
   /** Lazy-mint throttle: max visitors minted per window per key (amendment 6). */
   mintLimit?: { max: number; windowSeconds: number };
+  /** Cap on serialized visitor state bytes (amendment 6). Default 16384. */
+  maxStateBytes?: number;
 }
 
 export class VisitorSscProvider implements IdentityProvider {
@@ -252,7 +317,11 @@ export class VisitorSscProvider implements IdentityProvider {
   private ttlSeconds: number;
   private now: () => number;
   private mintLimit?: { max: number; windowSeconds: number };
+  private maxStateBytes: number;
   private claimLocks = new Map<string, Promise<unknown>>();
+
+  /** True when a mint throttle is configured (callers must supply mintKey). */
+  get hasMintLimit(): boolean { return this.mintLimit !== undefined; }
 
   constructor(opts: VisitorSscOptions) {
     if (!opts.secret || opts.secret.length < 32) {
@@ -263,10 +332,30 @@ export class VisitorSscProvider implements IdentityProvider {
     }
     this.cache = opts.cache;
     this.secret = opts.secret;
-    this.cookieName = opts.cookieName ?? '__Host-endgo_ssc';
-    this.ttlSeconds = opts.ttlSeconds ?? 30 * 24 * 3600;
+    this.cookieName = validateCookieName(opts.cookieName ?? '__Host-endgo_ssc', 'SSC');
+    this.ttlSeconds = validatePositiveFinite(opts.ttlSeconds ?? 30 * 24 * 3600, 'SSC ttlSeconds');
     this.now = opts.now ?? (() => Date.now());
+    if (opts.mintLimit !== undefined) {
+      validatePositiveFinite(opts.mintLimit.max, 'mintLimit.max');
+      validatePositiveFinite(opts.mintLimit.windowSeconds, 'mintLimit.windowSeconds');
+      if (!Number.isInteger(opts.mintLimit.max)) {
+        throw new AuthConfigError('mintLimit.max must be an integer. Manifesting the intention failed at boot — declare a whole-number mint cap');
+      }
+    }
     this.mintLimit = opts.mintLimit;
+    this.maxStateBytes = validatePositiveFinite(opts.maxStateBytes ?? 16384, 'maxStateBytes');
+  }
+
+  private assertStateSize(state: Record<string, unknown>): void {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(state);
+    } catch {
+      throw new ClaimError('visitor state is not serializable');
+    }
+    if (new TextEncoder().encode(serialized).length > this.maxStateBytes) {
+      throw new ClaimError(`visitor state exceeds ${this.maxStateBytes}-byte cap`);
+    }
   }
 
   private cookieHeader(value: string, maxAge: number): string {
@@ -286,7 +375,16 @@ export class VisitorSscProvider implements IdentityProvider {
     state: Record<string, unknown> = {},
     mintKey?: string,
   ): Promise<{ visitorId: string; setCookie: string; csrfToken: string }> {
-    if (this.mintLimit && mintKey) {
+    this.assertStateSize(state);
+    if (this.mintLimit) {
+      // A configured throttle with no mint key must fail closed, not
+      // silently mint unthrottled (Sybil surface, amendment 6).
+      if (!mintKey) {
+        throw new AuthConfigError(
+          'visitor mintLimit is configured but no mintKey was supplied. Manifesting the intention failed — ' +
+          'pass a caller signal (IP/device) as mintKey, or remove mintLimit; unthrottled minting is not a fallback',
+        );
+      }
       const key = `auth:visitor-mint:${await sha256Hex(mintKey)}`;
       const count = await this.cache.increment(key, 1, this.mintLimit.windowSeconds);
       if (count > this.mintLimit.max) throw new ClaimError('visitor minting throttled');
@@ -319,9 +417,17 @@ export class VisitorSscProvider implements IdentityProvider {
     if (!timingSafeEqual(sig, await this.sign(visitorId, secret))) {
       return { ok: false, reason: 'bad SSC signature', claimedVisitorId: visitorId };
     }
-    const stored = await this.cache.get(`auth:ssc:${await sha256Hex(secret)}`);
+    let stored: string | null;
+    try {
+      stored = await this.cache.get(`auth:ssc:${await sha256Hex(secret)}`);
+    } catch {
+      return { ok: false, reason: 'SSC record unreadable', claimedVisitorId: visitorId };
+    }
     if (!stored) return { ok: false, reason: 'SSC retired or unknown', claimedVisitorId: visitorId };
-    const rec = JSON.parse(stored) as SscRecord;
+    const rec = parseJsonRecord<SscRecord>(stored);
+    if (!rec || typeof rec.visitorId !== 'string' || !Number.isFinite(rec.expiresAt)) {
+      return { ok: false, reason: 'SSC record corrupt', claimedVisitorId: visitorId };
+    }
     if (rec.visitorId !== visitorId) return { ok: false, reason: 'SSC visitor mismatch', claimedVisitorId: visitorId };
     if (this.now() > rec.expiresAt) return { ok: false, reason: 'SSC expired', claimedVisitorId: visitorId };
     return { ok: true, visitorId, secret };
@@ -339,9 +445,23 @@ export class VisitorSscProvider implements IdentityProvider {
     }
     // ttl refresh only past half-life (amendment 6): no write per request.
     const headers: Record<string, string> = {};
-    const visitorRaw = await this.cache.get(`auth:visitor:${parsed.visitorId}`);
+    let visitorRaw: string | null = null;
+    try {
+      visitorRaw = await this.cache.get(`auth:visitor:${parsed.visitorId}`);
+    } catch {
+      return {
+        state: 'invalid', reason: 'visitor record unreadable', action: 'forged-token',
+        claimedPrincipal: { kind: 'visitor', id: parsed.visitorId },
+      };
+    }
     if (visitorRaw) {
-      const v = JSON.parse(visitorRaw) as VisitorRecord;
+      const v = parseJsonRecord<VisitorRecord>(visitorRaw);
+      if (!v || typeof v.createdAt !== 'number' || !v.state || typeof v.state !== 'object') {
+        return {
+          state: 'invalid', reason: 'visitor record corrupt', action: 'forged-token',
+          claimedPrincipal: { kind: 'visitor', id: parsed.visitorId },
+        };
+      }
       if (this.now() > v.createdAt + (this.ttlSeconds * 1000) / 2) {
         v.createdAt = this.now();
         v.expiresAt = this.now() + this.ttlSeconds * 1000;
@@ -376,14 +496,19 @@ export class VisitorSscProvider implements IdentityProvider {
 
   async getVisitorState(visitorId: string): Promise<Record<string, unknown>> {
     const raw = await this.cache.get(`auth:visitor:${visitorId}`);
-    return raw ? (JSON.parse(raw) as VisitorRecord).state : {};
+    if (!raw) return {};
+    const v = parseJsonRecord<VisitorRecord>(raw);
+    if (!v || !v.state || typeof v.state !== 'object') throw new ClaimError('visitor record corrupt');
+    return v.state;
   }
 
   async setVisitorState(visitorId: string, family: string, value: unknown): Promise<void> {
     const raw = await this.cache.get(`auth:visitor:${visitorId}`);
     if (!raw) throw new ClaimError(`unknown visitor '${visitorId}'`);
-    const v = JSON.parse(raw) as VisitorRecord;
+    const v = parseJsonRecord<VisitorRecord>(raw);
+    if (!v || !v.state || typeof v.state !== 'object') throw new ClaimError('visitor record corrupt');
     v.state[family] = value;
+    this.assertStateSize(v.state);
     await this.cache.set(`auth:visitor:${visitorId}`, JSON.stringify(v), this.ttlSeconds);
   }
 
@@ -424,23 +549,33 @@ export class VisitorSscProvider implements IdentityProvider {
     const run = async () => {
       const claimKey = `auth:claim:${visitorId}`;
       const existingRaw = await this.cache.get(claimKey);
-      let record: ClaimRecord | null = existingRaw ? JSON.parse(existingRaw) : null;
+      let record: ClaimRecord | null = existingRaw ? parseJsonRecord<ClaimRecord>(existingRaw) : null;
+      if (existingRaw && !record) throw new ClaimError('claim refused');
+      const visitorRaw = await this.cache.get(`auth:visitor:${visitorId}`);
+      const visitor = visitorRaw ? parseJsonRecord<VisitorRecord>(visitorRaw) : null;
+      if (visitorRaw && (!visitor || typeof visitor.csrfHash !== 'string')) {
+        throw new ClaimError('claim refused');
+      }
+      // CSRF first, claim state second: revealing done/different-account
+      // before the proof turns claim() into an oracle for anyone
+      // holding (or guessing) a visitor id. The hash survives on the
+      // claim record after the visitor record is retired.
+      const csrfHash = visitor?.csrfHash ?? record?.csrfHash;
+      if (!csrfHash || !timingSafeEqual(await sha256Hex(opts.csrfToken ?? ''), csrfHash)) {
+        throw new ClaimError('claim refused: CSRF proof missing or invalid');
+      }
       if (record && record.userId !== opts.user.id) {
         throw new ClaimError('visitor already claimed by a different account');
       }
       if (record?.status === 'done') {
         return { status: 'done' as const, visitorId, userId: opts.user.id!, alreadyClaimed: true };
       }
-      const visitorRaw = await this.cache.get(`auth:visitor:${visitorId}`);
-      if (!visitorRaw) throw new ClaimError('visitor state gone; claim cannot proceed');
-      const visitor = JSON.parse(visitorRaw) as VisitorRecord;
-      if (!timingSafeEqual(await sha256Hex(opts.csrfToken ?? ''), visitor.csrfHash)) {
-        throw new ClaimError('claim refused: CSRF proof missing or invalid');
-      }
+      if (!visitor) throw new ClaimError('visitor state gone; claim cannot proceed');
       if (!record) {
         record = {
           visitorId, userId: opts.user.id!, status: 'merging',
           mergedFamilies: [], at: new Date(this.now()).toISOString(),
+          csrfHash: visitor.csrfHash,
         };
         await this.cache.set(claimKey, JSON.stringify(record));
       }
@@ -467,7 +602,13 @@ export class VisitorSscProvider implements IdentityProvider {
 
     const prior = this.claimLocks.get(visitorId) ?? Promise.resolve();
     const next = prior.then(run, run);
-    this.claimLocks.set(visitorId, next.catch(() => undefined));
+    const tracked = next.catch(() => undefined);
+    this.claimLocks.set(visitorId, tracked);
+    // Lock cleanup: a settled lock must not accumulate one map entry
+    // per visitor forever. Only delete if no newer claim queued.
+    void tracked.then(() => {
+      if (this.claimLocks.get(visitorId) === tracked) this.claimLocks.delete(visitorId);
+    });
     return next;
   }
 }
@@ -499,7 +640,22 @@ export class IdentityResolver {
 
   async resolve(request: Request, ctx: ResolveContext = {}): Promise<IdentityResolution> {
     const results: ProviderResolution[] = [];
-    for (const p of this.providers) results.push(await p.resolve(request, ctx));
+    for (const p of this.providers) {
+      try {
+        const r = await p.resolve(request, ctx);
+        // A provider authenticating a malformed principal (unknown
+        // kind, oversized id) is invalid, never trusted downstream.
+        if (r.state === 'authenticated' && !isValidPrincipal(r.identity.principal)) {
+          results.push({ state: 'invalid', reason: `provider '${p.name}' returned a malformed principal`, action: 'malformed-credential' });
+        } else {
+          results.push(r);
+        }
+      } catch {
+        // Corrupt records / backing failures resolve invalid with a
+        // Guard signal; resolution never throws into the handler.
+        results.push({ state: 'invalid', reason: `provider '${p.name}' failed to resolve`, action: 'malformed-credential' });
+      }
+    }
 
     const authenticated = results.filter(
       (r): r is Extract<ProviderResolution, { state: 'authenticated' }> => r.state === 'authenticated',
@@ -515,7 +671,10 @@ export class IdentityResolver {
     // authenticated as that principal.
     if (this.guard) {
       for (const inv of invalids) {
-        if (!inv.action || !inv.claimedPrincipal?.id) continue;
+        // Validate kind + cap id length before Guard report, whoever
+        // the provider was: unverified claims must not mint Guard
+        // cases for arbitrary kinds or unbounded ids.
+        if (!inv.action || !inv.claimedPrincipal || !isValidPrincipal(inv.claimedPrincipal) || !inv.claimedPrincipal.id) continue;
         const authorized = authenticated.some(
           (a) => a.identity.principal.id === inv.claimedPrincipal!.id &&
                  a.identity.principal.kind === inv.claimedPrincipal!.kind,
@@ -546,7 +705,15 @@ export class IdentityResolver {
     const sorted = [...authenticated].sort(
       (a, b) => this.precedence.indexOf(a.identity.credential) - this.precedence.indexOf(b.identity.credential),
     );
-    const identity = sorted[0].identity;
+    // Frozen copy, branded as resolver-produced: downstream mutation
+    // cannot escalate roles/permissions before exchange/policy use.
+    const identity: ResolvedIdentity = Object.freeze({
+      ...sorted[0].identity,
+      principal: Object.freeze({ ...sorted[0].identity.principal }),
+      roles: Object.freeze([...sorted[0].identity.roles]) as unknown as string[],
+      permissions: Object.freeze([...sorted[0].identity.permissions]) as unknown as string[],
+    });
+    resolverProducedIdentities.add(identity);
     let extraGuarding = false;
     if (this.guard && identity.principal.id) {
       const access = await this.guard.checkAccess(identity.principal);
@@ -592,17 +759,127 @@ export interface CredentialDecision {
   policy?: EndpointCredentialPolicy;
 }
 
-function matchRoute(routes: Record<string, EndpointCredentialPolicy>, path: string): EndpointCredentialPolicy | undefined {
-  if (routes[path]) return routes[path];
-  for (const [pattern, policy] of Object.entries(routes)) {
-    if (pattern.endsWith('/*') && path.startsWith(pattern.slice(0, -1))) return policy;
-    if (pattern.includes(':')) {
-      const pp = pattern.split('/');
-      const xp = path.split('/');
-      if (pp.length === xp.length && pp.every((seg, i) => seg.startsWith(':') || seg === xp[i])) return policy;
+/**
+ * Canonicalize a request path before policy matching: percent-decode
+ * (repeatedly, bounded), backslashes to slashes, collapse duplicate
+ * slashes, resolve dot-segments (clamped at root), strip trailing
+ * slash. Without this, `/api//notes`, `/api/./notes`,
+ * `/api/x/../notes`, `/api%2fnotes`, and `/api/notes/` each dodge an
+ * exact `/api/notes` rule and fall through to a looser wildcard.
+ */
+export function canonicalizePath(rawPath: string): string {
+  let path = typeof rawPath === 'string' && rawPath.length > 0 ? rawPath : '/';
+  // Query/fragment never reach pathname, but direct callers may pass them.
+  path = path.split(/[?#]/)[0] || '/';
+  for (let i = 0; i < 3; i++) {
+    try {
+      const decoded = decodeURIComponent(path);
+      if (decoded === path) break;
+      path = decoded;
+    } catch {
+      break; // malformed escape: match on the literal, fail closed downstream
     }
   }
-  return undefined;
+  path = path.replace(/\\/g, '/');
+  const segments: string[] = [];
+  for (const seg of path.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') { segments.pop(); continue; }
+    segments.push(seg);
+  }
+  return '/' + segments.join('/');
+}
+
+function canonicalizePattern(pattern: string): string {
+  const wildcard = pattern.endsWith('/*');
+  const base = wildcard ? pattern.slice(0, -2) : pattern;
+  const canonical = canonicalizePath(base === '' ? '/' : base);
+  return wildcard ? (canonical === '/' ? '/*' : `${canonical}/*`) : canonical;
+}
+
+/** Specificity: exact > :param > wildcard; more literal text wins. */
+function patternSpecificity(pattern: string): [number, number, number] {
+  const segments = pattern.split('/').filter(Boolean);
+  const wildcard = segments[segments.length - 1] === '*';
+  const params = segments.filter((s) => s.startsWith(':')).length;
+  const literalChars = segments.filter((s) => s !== '*' && !s.startsWith(':')).join('').length;
+  const cls = wildcard ? 0 : params > 0 ? 1 : 2;
+  return [cls, literalChars, segments.length];
+}
+
+function patternShape(pattern: string): string {
+  return pattern.split('/').map((s) => (s.startsWith(':') ? ':' : s)).join('/');
+}
+
+/**
+ * Boot validation (Call 9): shadowing/ambiguous declarations fail at
+ * startup with guidance instead of silently depending on declaration
+ * order. Two patterns that canonicalize to the same route, or share
+ * a shape at equal specificity (e.g. `/a/:x` vs `/a/:y`), are errors.
+ */
+export function validateCredentialPolicy(config: CredentialPolicyConfig): CredentialPolicyConfig {
+  if (!config || typeof config !== 'object' || !config.routes || typeof config.routes !== 'object') {
+    throw new AuthConfigError('credential policy needs a routes object. Manifesting the intention failed at boot — declare routes with kinds/credentials per endpoint');
+  }
+  const seen = new Map<string, string>();
+  const shapes = new Map<string, string>();
+  for (const pattern of Object.keys(config.routes)) {
+    if (!pattern.startsWith('/')) {
+      throw new AuthConfigError(`credential policy route '${pattern}' must start with '/'. Manifesting the intention failed at boot — declare absolute endpoint paths`);
+    }
+    if (pattern.includes('*') && !pattern.endsWith('/*')) {
+      throw new AuthConfigError(`credential policy route '${pattern}': wildcard is only allowed as a trailing '/*'. Manifesting the intention failed at boot`);
+    }
+    const canonical = canonicalizePattern(pattern);
+    const prior = seen.get(canonical);
+    if (prior !== undefined) {
+      throw new AuthConfigError(
+        `credential policy routes '${prior}' and '${pattern}' both canonicalize to '${canonical}' — one shadows the other. ` +
+        'Manifesting the intention failed at boot — declare each endpoint once, in canonical form',
+      );
+    }
+    seen.set(canonical, pattern);
+    const shape = patternShape(canonical);
+    const priorShape = shapes.get(shape);
+    if (priorShape !== undefined) {
+      throw new AuthConfigError(
+        `credential policy routes '${priorShape}' and '${pattern}' have the same shape '${shape}' at equal specificity — matching would be ambiguous. ` +
+        'Manifesting the intention failed at boot — keep one pattern per shape',
+      );
+    }
+    shapes.set(shape, pattern);
+  }
+  return config;
+}
+
+function matchRoute(routes: Record<string, EndpointCredentialPolicy>, rawPath: string): EndpointCredentialPolicy | undefined {
+  const path = canonicalizePath(rawPath);
+  let best: { policy: EndpointCredentialPolicy; score: [number, number, number] } | undefined;
+  for (const [rawPattern, policy] of Object.entries(routes)) {
+    const pattern = canonicalizePattern(rawPattern);
+    let matches = false;
+    if (pattern.endsWith('/*')) {
+      const prefix = pattern.slice(0, -1); // keeps trailing '/'
+      matches = path.startsWith(prefix) || path === prefix.slice(0, -1);
+    } else if (pattern.includes(':')) {
+      const pp = pattern.split('/');
+      const xp = path.split('/');
+      matches = pp.length === xp.length && pp.every((seg, i) => seg.startsWith(':') || seg === xp[i]);
+    } else {
+      matches = pattern === path;
+    }
+    if (!matches) continue;
+    // Most-specific match wins regardless of declaration order: an
+    // exact user-only rule beats a broad visitor wildcard even when
+    // the wildcard is declared first.
+    const score = patternSpecificity(pattern);
+    if (!best || score[0] > best.score[0] ||
+        (score[0] === best.score[0] && (score[1] > best.score[1] ||
+          (score[1] === best.score[1] && score[2] > best.score[2])))) {
+      best = { policy, score };
+    }
+  }
+  return best?.policy;
 }
 
 /**
@@ -659,20 +936,36 @@ export async function exchangeSscForJwt(opts: {
   ttlSeconds?: number;
 }): Promise<{ token: string; jti: string; expiresAt: string }> {
   if (opts.identity.credential !== 'ssc') throw new ClaimError('exchange requires an SSC-authenticated identity');
+  // Bind to a resolver-produced identity: a fabricated object with
+  // escalated kind/roles/permissions must not mint a JWT.
+  if (!resolverProducedIdentities.has(opts.identity)) {
+    throw new ClaimError('exchange requires an identity produced by IdentityResolver.resolve(); fabricated identities are refused');
+  }
+  validateCredentialPolicy(opts.policy);
   const policy = matchRoute(opts.policy.routes, opts.path);
   if (!policy) throw new ClaimError(`no credential policy declared for '${opts.path}'; undeclared = deny`);
   if (policy.credentials && policy.credentials.jwt !== true) {
     throw new ClaimError(`jwt credential not accepted on '${opts.path}'; SSC->JWT exchange refused`);
   }
+  if (policy.credentials && policy.credentials.ssc !== true) {
+    throw new ClaimError(`ssc credential not accepted on '${opts.path}'; SSC->JWT exchange refused`);
+  }
   const kind = opts.identity.principal.kind;
   if (kind === 'anonymous' || !opts.identity.principal.id) throw new ClaimError('cannot exchange anonymous identity');
+  // Policy kinds gate the exchange too: a visitor SSC must not mint a
+  // JWT for a user-only endpoint merely because jwt:true there.
+  const kinds: PrincipalKind[] = policy.kinds ?? (policy.auth ? ['user'] : ['visitor', 'user', 'service']);
+  if ((policy.auth && kind !== 'user') || !kinds.includes(kind)) {
+    throw new ClaimError(`kind '${kind}' not allowed on '${opts.path}'; SSC->JWT exchange refused`);
+  }
   return opts.authority.issue({
     kind: kind as CredentialKind,
     principalId: opts.identity.principal.id,
     audience: opts.audience,
     ttlSeconds: opts.ttlSeconds ?? 900,
-    claims: { roles: opts.identity.roles, permissions: opts.identity.permissions },
-    heldRoles: opts.identity.roles,
+    claims: { roles: [...opts.identity.roles], permissions: [...opts.identity.permissions] },
+    heldRoles: [...opts.identity.roles],
+    heldPermissions: [...opts.identity.permissions],
   });
 }
 
@@ -696,6 +989,15 @@ export interface IdentityMiddlewareOptions {
  * account-only checks downstream.
  */
 export function createIdentityMiddleware(opts: IdentityMiddlewareOptions) {
+  // Boot validation: shadowed/ambiguous policy and a mint throttle
+  // with no mintKey source fail at startup, not per-request.
+  validateCredentialPolicy(opts.policy);
+  if (opts.ensureVisitor?.provider.hasMintLimit && !opts.ensureVisitor.mintKey) {
+    throw new AuthConfigError(
+      'ensureVisitor provider has mintLimit configured but middleware declares no mintKey source. ' +
+      'Manifesting the intention failed at boot — supply mintKey(request) (IP/device signal) or remove mintLimit',
+    );
+  }
   return async (
     ctx: { request: Request & { url: string }; requestor?: Record<string, unknown> },
     next: () => Promise<Response>,

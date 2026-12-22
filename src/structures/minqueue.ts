@@ -52,8 +52,15 @@ export class MinQueue implements Structure<MinQueueSnapshot> {
     return { values: [...this.outbox.items.map(i => i.value).reverse(), ...this.inbox.items.map(i => i.value)] };
   }
   restore(state: MinQueueSnapshot): void {
-    if (!state || !Array.isArray(state.values)) throw new StructureError('MinQueue snapshot malformed: values array required.');
-    this.inbox = new MinStack(); this.outbox = new MinStack();
-    for (const v of state.values) this.enqueue(v);
+    if (!state || typeof state !== 'object' || !Array.isArray(state.values))
+      throw new StructureError('MinQueue snapshot malformed: values array required.');
+    // Validate all values and build the replacement first; a failed
+    // restore preserves the prior queue.
+    for (const [i, v] of state.values.entries())
+      if (!Number.isFinite(v))
+        throw new StructureError(`MinQueue snapshot malformed: value ${i} must be finite, got ${v}.`);
+    const inbox = new MinStack();
+    for (const v of state.values) inbox.push(v);
+    this.inbox = inbox; this.outbox = new MinStack();
   }
 }

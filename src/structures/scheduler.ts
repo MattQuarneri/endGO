@@ -27,7 +27,7 @@ export class Scheduler<T = unknown> implements Structure<SchedulerSnapshot<T>> {
       data: opts.data,
     };
     this.heap.push(item); this.bubbleUp(this.heap.length - 1);
-    return item;
+    return { ...item }; // copy out: caller mutation must not corrupt the heap
   }
 
   private before(a: Scheduled<T>, b: Scheduled<T>): boolean {
@@ -52,7 +52,7 @@ export class Scheduler<T = unknown> implements Structure<SchedulerSnapshot<T>> {
     }
   }
 
-  peek(): Scheduled<T> | undefined { return this.heap[0]; }
+  peek(): Scheduled<T> | undefined { return this.heap[0] ? { ...this.heap[0] } : undefined; }
 
   /** Pop highest-priority item regardless of due time. */
   pop(): Scheduled<T> | undefined {
@@ -60,7 +60,7 @@ export class Scheduler<T = unknown> implements Structure<SchedulerSnapshot<T>> {
     const top = this.heap[0];
     const last = this.heap.pop()!;
     if (this.heap.length) { this.heap[0] = last; this.sink(0); }
-    return top;
+    return { ...top };
   }
 
   /** Pop all items due at `now` (default: clock), in schedule order.
@@ -75,7 +75,7 @@ export class Scheduler<T = unknown> implements Structure<SchedulerSnapshot<T>> {
     const readySet = new Set(ready);
     this.heap = this.heap.filter(i => !readySet.has(i));
     for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) this.sink(i); // re-heapify
-    return ready;
+    return ready.map(i => ({ ...i }));
   }
 
   /** Cancel by id; returns whether anything was removed. */
@@ -91,9 +91,27 @@ export class Scheduler<T = unknown> implements Structure<SchedulerSnapshot<T>> {
     return { items: this.heap.map(i => ({ ...i })), nextSeq: this.nextSeq };
   }
   restore(state: SchedulerSnapshot<T>): void {
-    if (!state || !Array.isArray(state.items)) throw new StructureError('Scheduler snapshot malformed: items array required.');
-    this.heap = state.items.map(i => ({ ...i }));
-    this.nextSeq = requireFinite('nextSeq', state.nextSeq ?? this.heap.length, { min: 0, integer: true });
+    if (!state || typeof state !== 'object' || !Array.isArray(state.items))
+      throw new StructureError('Scheduler snapshot malformed: items array required.');
+    // Validate everything and build the replacement heap before
+    // swapping, so a failed restore preserves prior state.
+    const seenSeq = new Set<number>();
+    let maxSeq = -1;
+    const items: Scheduled<T>[] = state.items.map((item, i) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.id !== 'string' ||
+          !Number.isFinite(item.priority) || !Number.isFinite(item.dueAt) ||
+          !Number.isInteger(item.seq) || item.seq < 0)
+        throw new StructureError(`Scheduler snapshot malformed: item ${i} must be {id: string, priority/dueAt: finite, seq: integer >= 0}.`);
+      if (seenSeq.has(item.seq)) throw new StructureError(`Scheduler snapshot malformed: duplicate seq ${item.seq}.`);
+      seenSeq.add(item.seq);
+      if (item.seq > maxSeq) maxSeq = item.seq;
+      return { id: item.id, priority: item.priority, dueAt: item.dueAt, seq: item.seq, data: item.data };
+    });
+    const nextSeq = requireFinite('nextSeq', state.nextSeq ?? items.length, { min: 0, integer: true });
+    if (nextSeq <= maxSeq)
+      throw new StructureError(`Scheduler snapshot malformed: nextSeq ${nextSeq} must exceed max item seq ${maxSeq}, or FIFO order would collide.`);
+    this.heap = items;
+    this.nextSeq = nextSeq;
     for (let i = (this.heap.length >> 1) - 1; i >= 0; i--) this.sink(i);
   }
 }

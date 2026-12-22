@@ -45,8 +45,9 @@ export class Cursor<T> implements Structure<CursorSnapshot<T>> {
 
   snapshot(): CursorSnapshot<T> { return { left: [...this.left], right: [...this.right] }; }
   restore(state: CursorSnapshot<T>): void {
-    if (!state || !Array.isArray(state.left) || !Array.isArray(state.right))
+    if (!state || typeof state !== 'object' || !Array.isArray(state.left) || !Array.isArray(state.right))
       throw new StructureError('Cursor snapshot malformed: left/right arrays required.');
-    this.left = [...state.left]; this.right = [...state.right];
+    const left = [...state.left]; const right = [...state.right];
+    this.left = left; this.right = right;
   }
 }

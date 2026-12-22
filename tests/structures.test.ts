@@ -230,3 +230,172 @@ describe('composition via Cache', () => {
     expect(await restoreFromCache(new Dag(), cache, 'absent')).toBe(false);
   });
 });
+
+describe('review gated holes: restore validation, copy-out, BST robustness', () => {
+  test('failed LRU restore preserves prior table; snapshot entries are copies', () => {
+    const l = new LruTable<string>({ capacity: 3 });
+    l.set('a', '1'); l.set('b', '2');
+    const snap = l.snapshot();
+    snap.entries[0][1].expiresAt = 0; // mutating snapshot must not expire live entry
+    snap.entries[0][0] = 'zzz';
+    expect(l.get('a')).toBe('1');
+    for (const bad of [
+      { entries: [['x']] },
+      { entries: [[42, { value: 'v', expiresAt: null }]] },
+      { entries: [['x', null]] },
+      { entries: [['x', { expiresAt: null }]] },
+      { entries: [['x', { value: 'v', expiresAt: NaN }]] },
+      { entries: [['x', { value: 'v', expiresAt: 'soon' }]] },
+      { entries: [['x', { value: 'v', expiresAt: null }], ['x', { value: 'w', expiresAt: null }]] },
+    ]) expect(() => l.restore(bad as any)).toThrow(StructureError);
+    expect(l.keys()).toEqual(['b', 'a']); // untouched by every failed restore
+    expect(l.peek('a')).toBe('1');
+  });
+
+  test('failed Scheduler restore preserves prior heap; nextSeq must exceed max seq', () => {
+    const s = new Scheduler({ now: () => 0 });
+    s.schedule('a', { priority: 1 }); s.schedule('b', { priority: 2 });
+    for (const bad of [
+      { items: [{ id: 'x', priority: NaN, dueAt: 0, seq: 5 }], nextSeq: 6 },
+      { items: [{ id: 'x', priority: 1, dueAt: Infinity, seq: 5 }], nextSeq: 6 },
+      { items: [{ id: 'x', priority: 1, dueAt: 0, seq: 1.5 }], nextSeq: 6 },
+      { items: [{ id: 7, priority: 1, dueAt: 0, seq: 5 }], nextSeq: 6 },
+      { items: [{ id: 'x', priority: 1, dueAt: 0, seq: 5 }, { id: 'y', priority: 1, dueAt: 0, seq: 5 }], nextSeq: 6 },
+      { items: [{ id: 'x', priority: 1, dueAt: 0, seq: 5 }], nextSeq: 5 }, // collides with max seq
+      { items: [{ id: 'x', priority: 1, dueAt: 0, seq: 5 }], nextSeq: NaN },
+    ]) expect(() => s.restore(bad as any)).toThrow(StructureError);
+    expect(s.size).toBe(2);
+    expect(s.peek()!.id).toBe('a');
+    expect(s.schedule('c', { priority: 3 }).seq).toBe(2); // nextSeq untouched
+  });
+
+  test('Scheduler copies on the way out (schedule/peek/pop/due)', () => {
+    const s = new Scheduler({ now: () => 0 });
+    const scheduled = s.schedule('a', { priority: 5, dueAt: 0 });
+    scheduled.priority = -999; scheduled.id = 'hacked';
+    s.schedule('b', { priority: 1, dueAt: 0 });
+    const peeked = s.peek()!;
+    peeked.priority = 999; peeked.id = 'hacked';
+    expect(s.peek()!.id).toBe('b'); // heap order/id unaffected
+    const popped = s.pop()!;
+    popped.id = 'hacked';
+    const due = s.due(0);
+    expect(due.map(i => i.id)).toEqual(['a']);
+    due[0].id = 'hacked';
+    expect(s.size).toBe(0);
+  });
+
+  test('failed DAG restore preserves prior graph; dup ids and bad states rejected', () => {
+    const d = new Dag();
+    d.addNode('a'); d.addNode('b'); d.addEdge('a', 'b'); d.applyState('a', 'done');
+    for (const bad of [
+      { nodes: [{ id: 'x', state: 'bogus' }], edges: [] },
+      { nodes: [{ id: 'x', state: 'pending' }, { id: 'x', state: 'done' }], edges: [] },
+      { nodes: [{ id: 9, state: 'pending' }], edges: [] },
+      { nodes: [{ id: 'x', state: 'pending' }], edges: [['x', 'ghost']] },
+      { nodes: [{ id: 'x', state: 'pending' }, { id: 'y', state: 'pending' }], edges: [['x', 'y'], ['y', 'x']] },
+      { nodes: [{ id: 'x', state: 'pending' }], edges: [['x']] },
+    ]) expect(() => d.restore(bad as any)).toThrow(StructureError);
+    expect(d.topoOrder()).toEqual(['a', 'b']);
+    expect(d.node('a')!.state).toBe('done');
+    expect(d.ready()).toEqual(['b']);
+  });
+
+  test('DAG copies on the way out; applyState runtime-validates', () => {
+    const d = new Dag();
+    const added = d.addNode('a');
+    added.state = 'done'; added.id = 'hacked';
+    expect(d.node('a')!.state).toBe('pending');
+    const fetched = d.node('a')!;
+    fetched.state = 'done';
+    expect(d.node('a')!.state).toBe('pending');
+    expect(d.complete).toBe(false);
+    expect(() => d.applyState('a', 'bogus' as any)).toThrow(StructureError);
+    expect(() => d.applyState('a', undefined as any)).toThrow(StructureError);
+    expect(d.node('a')!.state).toBe('pending');
+  });
+
+  test('failed DHT restore preserves prior membership and data', async () => {
+    const dht = new RingDht({ nodes: ['n1', 'n2'] });
+    await dht.put('k', 'v');
+    const ownerBefore = dht.owner('k');
+    for (const bad of [
+      { nodes: ['x', 'x'], entries: [], virtualNodes: 8 },
+      { nodes: [42], entries: [], virtualNodes: 8 },
+      { nodes: ['x'], entries: [['k']], virtualNodes: 8 },
+      { nodes: ['x'], entries: [['k', 42]], virtualNodes: 8 },
+      { nodes: ['x'], entries: [['k', '1'], ['k', '2']], virtualNodes: 8 },
+      { nodes: ['x'], entries: [], virtualNodes: NaN },
+      { nodes: ['x'], entries: [], virtualNodes: 0 },
+    ]) expect(() => dht.restore(bad as any)).toThrow(StructureError);
+    expect(dht.nodes()).toEqual(['n1', 'n2']);
+    expect(dht.owner('k')).toBe(ownerBefore);
+    expect(await dht.get('k')).toBe('v');
+  });
+
+  test('failed BST/MinQueue/Cursor restore preserves prior state', () => {
+    const b = new BstMap<number, string>();
+    b.set(1, 'a'); b.set(2, 'b');
+    for (const bad of [
+      { entries: [[3]] },
+      { entries: [[NaN, 'x']] },
+      { entries: [[3, 'x'], [3, 'y']] },
+      { entries: [[3, 'x'], [2, 'y']] },
+    ]) expect(() => b.restore(bad as any)).toThrow(StructureError);
+    expect(b.range()).toEqual([[1, 'a'], [2, 'b']]);
+
+    const q = new MinQueue();
+    q.enqueue(3); q.enqueue(1);
+    expect(() => q.restore({ values: [2, NaN] })).toThrow(StructureError);
+    expect(() => q.restore({ values: ['x' as any] })).toThrow(StructureError);
+    expect(q.min()).toBe(1);
+    expect([q.dequeue(), q.dequeue()]).toEqual([3, 1]);
+
+    const c = new Cursor([1, 2, 3], 1);
+    expect(() => c.restore({ left: [9], right: 'nope' as any })).toThrow(StructureError);
+    expect(c.toArray()).toEqual([1, 2, 3]);
+    expect(c.position).toBe(1);
+  });
+
+  test('BST has() walks (stored undefined present); NaN keys rejected everywhere', () => {
+    const b = new BstMap<number, string | undefined>();
+    b.set(1, undefined); b.set(2, 'b');
+    expect(b.has(1)).toBe(true);
+    expect(b.get(1)).toBeUndefined();
+    expect(b.has(3)).toBe(false);
+    expect(() => b.set(NaN, 'x')).toThrow(StructureError);
+    expect(() => b.get(NaN)).toThrow(StructureError);
+    expect(() => b.has(NaN)).toThrow(StructureError);
+    expect(() => b.delete(NaN)).toThrow(StructureError);
+    expect(() => b.range(NaN)).toThrow(StructureError);
+    expect(() => b.range(0, NaN)).toThrow(StructureError);
+    expect(b.keys()).toEqual([1, 2]);
+  });
+
+  test('BST range/delete iterative on degenerate sorted-insert tree', () => {
+    const b = new BstMap<number, number>();
+    const n = 10000;
+    for (let i = 0; i < n; i++) b.set(i, i * 2); // degenerate right spine
+    expect(b.range(9990).map(([k]) => k)).toEqual([9990, 9991, 9992, 9993, 9994, 9995, 9996, 9997, 9998, 9999]);
+    expect(b.range(2, 4).map(([k]) => k)).toEqual([2, 3, 4]);
+    expect(b.delete(0)).toBe(true);
+    expect(b.delete(5000)).toBe(true);
+    expect(b.delete(n - 1)).toBe(true);
+    expect(b.size).toBe(n - 3);
+    expect(b.min()![0]).toBe(1);
+    expect(b.max()![0]).toBe(n - 2);
+    expect(b.has(5000)).toBe(false);
+  });
+
+  test('BST delete two-children successor splice, range bounds exact', () => {
+    const b = new BstMap<number, string>();
+    [5, 3, 8, 1, 4, 7, 9, 6].forEach(k => b.set(k, `v${k}`));
+    expect(b.range(5, 5)).toEqual([[5, 'v5']]);
+    expect(b.range(6, 6)).toEqual([[6, 'v6']]);
+    expect(b.delete(5)).toBe(true); // successor 6 spliced
+    expect(b.keys()).toEqual([1, 3, 4, 6, 7, 8, 9]);
+    expect(b.get(6)).toBe('v6');
+    expect(b.delete(8)).toBe(true);
+    expect(b.keys()).toEqual([1, 3, 4, 6, 7, 9]);
+  });
+});

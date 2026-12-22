@@ -23,6 +23,16 @@ export interface CacheBacking {
   read?(key: string): Promise<CacheEntry | null>;
   /** Atomic cross-instance get-and-delete, where the backing offers it. */
   take?(key: string): Promise<CacheEntry | null>;
+  /**
+   * Atomic cross-instance increment, where the backing offers it
+   * (SQLite: BEGIN IMMEDIATE read-modify-write). Receives the expiry
+   * to use if the key is absent/expired; an existing live entry keeps
+   * its expiry. Throws RangeError on a non-numeric live value.
+   * Without it, coherent increment is point-read + write and a
+   * concurrent cross-instance increment can be lost (declared in
+   * manifest coherence).
+   */
+  increment?(key: string, by: number, expiresAt: number | null, nowMs: number): Promise<CacheEntry>;
   apply(ops: CacheOp[]): Promise<void>;
   snapshot?(entries: Map<string, CacheEntry>): Promise<void>;
   close?(): Promise<void>;
@@ -126,6 +136,29 @@ export function sqliteBacking(path: string): CacheBacking {
       const d = await open();
       const r = d.query('DELETE FROM endgo_cache WHERE key = ? RETURNING value, expires_at').get(key);
       return r ? { value: r.value, expiresAt: r.expires_at } : null;
+    },
+    async increment(key, by, expiresAt, nowMs) {
+      const d = await open();
+      // BEGIN IMMEDIATE takes the write lock up front (busy_timeout
+      // queues contenders), so read-modify-write is atomic across
+      // instances/processes sharing the file: no lost update.
+      d.run('BEGIN IMMEDIATE');
+      try {
+        const r = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
+        const liveEntry = r && (r.expires_at === null || r.expires_at > nowMs) ? r : null;
+        const base = liveEntry ? Number(liveEntry.value) : 0;
+        if (!Number.isFinite(base)) throw new RangeError(`cannot increment non-numeric value at '${key}'`);
+        const next = base + by;
+        if (!Number.isFinite(next)) throw new RangeError(`increment overflow at '${key}'`);
+        const exp = liveEntry ? liveEntry.expires_at : expiresAt;
+        d.run('INSERT INTO endgo_cache(key,value,expires_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at',
+          [key, String(next), exp]);
+        d.run('COMMIT');
+        return { value: String(next), expiresAt: exp };
+      } catch (e) {
+        try { d.run('ROLLBACK'); } catch { /* no transaction active */ }
+        throw e;
+      }
     },
     async apply(ops) {
       const d = await open();
@@ -259,11 +292,18 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
     throw new CacheManifestError('persistent: true', `Backing '${backing.kind}' is ${backing.durability}. Declare append-log, SQLite, snapshot-hooks, KV, or Durable Object backing.`);
   }
 
-  const coherence = opts.coherentReads
-    ? 'coherent point-read on every get, getAndDelete (redeem consults the backing, via atomic take where offered), and increment (counter base point-read from the backing); staleness bounded by backing visibility; pending local writes take precedence until flushed'
+  const pendingWindow = writePolicy === 'through'
+    ? ''
+    : `; writePolicy '${writePolicy}' pending window: a locally redeemed/deleted key remains redeemable by another instance until the pending delete flushes (up to flushMs=${flushMs}ms, longer if flush fails/retries) — double-redeem window; use 'through' for single-winner redeem`;
+  const coherence = (opts.coherentReads
+    ? 'coherent point-read on every get, getAndDelete (redeem consults the backing, via atomic take where offered), and increment (' +
+      (backing.increment
+        ? 'atomic backing increment, no lost update'
+        : 'point-read base + write; backing offers no atomic increment, so a concurrent cross-instance increment may be lost (lost-update window)') +
+      '); staleness bounded by backing visibility; pending local writes take precedence until flushed'
     : backing.read
-      ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values on get/getAndDelete and increment may clobber a newer backing counter, until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
-      : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence';
+      ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values on get/getAndDelete and increment may clobber a newer backing counter (lost update), until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
+      : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence; increment is per-instance read-modify-write (cross-instance lost update)') + pendingWindow;
 
   const mem = await backing.load();
   let pending: CacheOp[] = [];
@@ -428,6 +468,14 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
     increment: (key, by = 1, ttlSeconds) => enqueue(async () => {
       checkTtl(ttlSeconds);
       if (!Number.isFinite(by)) throw new RangeError(`increment by must be finite, got ${by}`);
+      if (!pendingByKey.has(key) && opts.coherentReads && backing.increment) {
+        // Atomic backing increment (SQLite BEGIN IMMEDIATE): concurrent
+        // cross-instance increments cannot lose an update. A pending
+        // local op still wins (skipped above); memory mirrors result.
+        const entry = await backing.increment(key, by, expiry(ttlSeconds), now());
+        mem.set(key, entry);
+        return Number(entry.value);
+      }
       let cur = live(key);
       if (!pendingByKey.has(key) && backing.read && (opts.coherentReads || !cur)) {
         // Coherent counter (review C1): point-read the backing base even

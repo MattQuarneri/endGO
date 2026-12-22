@@ -23,15 +23,21 @@
  *   continues past the configured threshold, the Guard calls a "cop"
  *   via the Cop seam. The cop / honeypot process itself is defined
  *   later; this module only defines the interface and audits the call.
- *   Cop counting includes only authorized incidents plus
- *   visitor-tracked incidents — unauthenticated reports naming a
- *   non-visitor victim never count toward, call, or exhaust the cop.
- *   The cop re-arms on a fresh case after a clear.
+ *   Cop counting includes only authorized incidents plus visitor
+ *   incidents where a valid visitor credential was presented
+ *   (`credentialPresented`) — unauthenticated reports naming a victim
+ *   (visitor or not) never count toward, call, or exhaust the cop:
+ *   seeding a case as 'visitor' must not burn it. The cop re-arms on
+ *   a fresh case after a clear, and on authorized kind escalation
+ *   (e.g. visitor -> user), resetting the eligible count.
  * - Service-principal sus pages an operator (OperatorPager) instead
  *   of emailing a user. The case kind is updated by an authorized
  *   offense, so an unauthenticated seed cannot freeze the kind and
  *   misroute a later authorized service offense to email.
- * - Geo/ISP enrichment: for sensitive actions the Guard may resolve
+ * - Geo/ISP enrichment: skipped for unauthenticated reports (an
+ *   attacker naming a victim must not head-of-line-block the victim's
+ *   queue behind a slow locator); for sensitive authorized /
+ *   credential-presented actions the Guard may resolve
  *   the connection origin through a GeoLocator seam (network service
  *   in deployment; no real network calls here) and stores the result
  *   on the incident and audit record. Geo is best-effort: the case is
@@ -57,12 +63,13 @@
  * Guard mutating methods for the same principal — that would wait on
  * the queue slot the current operation holds.)
  *
- * Bounded unauthenticated growth: unauthenticated incidents are
- * retained individually only up to `unauthIncidentCap`; beyond that
- * they roll up into a count + first/last + per-action counts +
- * sampled evidence, with sampled/rolled audit records. The geo
- * picture is capped (`geoPictureCap`, most recent kept). Authorized
- * incidents are always retained.
+ * Bounded growth: unauthenticated incidents are retained individually
+ * only up to `unauthIncidentCap`, authorized only up to
+ * `authorizedIncidentCap`; beyond that they roll up into a count +
+ * first/last + per-action counts + sampled evidence, with
+ * sampled/rolled audit records. The geo picture is capped
+ * (`geoPictureCap`, most recent kept). Counters always include
+ * rolled-up incidents.
  *
  * Benign failures (expired token, wrong audience, malformed
  * credential) never flag: expiry is not an attack. Unknown actions
@@ -166,6 +173,8 @@ export interface SusIncident {
   at: string; // ISO timestamp
   /** Was the actor authenticated as this principal when acting? */
   authorized: boolean;
+  /** Was a valid credential for this principal presented (visitor tracking)? */
+  credentialPresented?: boolean;
   ip?: string;
   geo?: GeoInfo;
   evidence?: Record<string, unknown>;
@@ -188,7 +197,7 @@ export interface PendingObligation {
   retryable?: boolean;
 }
 
-/** Rolled-up unauthenticated incidents beyond the retention cap. */
+/** Rolled-up incidents beyond a retention cap (unauth or authorized). */
 export interface UnauthRollup {
   /** Incidents rolled up (not present individually in `incidents`). */
   count: number;
@@ -237,6 +246,8 @@ export interface SusCase {
   copEligibleCount?: number;
   unauthIncidentCount?: number;
   unauthRollup?: UnauthRollup;
+  /** Rolled-up authorized incidents beyond authorizedIncidentCap. */
+  authRollup?: UnauthRollup;
   lastAction?: ActiveHackAction;
   pendingSuspend?: PendingObligation;
   pendingNotify?: PendingObligation;
@@ -433,6 +444,8 @@ export interface GuardOptions {
   allowClearWithoutExplanation?: boolean;
   /** Unauthenticated incidents retained individually before rollup. Default 10. */
   unauthIncidentCap?: number;
+  /** Authorized incidents retained individually before rollup. Default 50. */
+  authorizedIncidentCap?: number;
   /** Geo picture entries retained (most recent). Default 50. */
   geoPictureCap?: number;
   messageTemplate?: (ctx: { principal: Principal; action: ActiveHackAction; flaggedAt: string }) => { subject: string; body: string };
@@ -463,6 +476,14 @@ export interface ReportContext {
   ip?: string;
   /** Sensitive action: resolve geo/ISP via the GeoLocator seam. */
   sensitive?: boolean;
+  /**
+   * A valid credential for this principal was presented in the request
+   * (e.g. a verified visitor SSC), even if the questionable action
+   * itself was not authorized. Required (or `authorized`) for visitor
+   * incidents to count toward the cop / geo tracking; merely naming a
+   * visitor id unauthenticated never does.
+   */
+  credentialPresented?: boolean;
 }
 
 export interface ReportResult {
@@ -511,6 +532,7 @@ export class Guard {
   private copThreshold: number;
   private geoTimeoutMs: number;
   private unauthIncidentCap: number;
+  private authorizedIncidentCap: number;
   private geoPictureCap: number;
   /** Per-principal serialization queues for mutating operations. */
   private queues = new Map<string, Promise<void>>();
@@ -519,6 +541,7 @@ export class Guard {
     this.threshold = validatePositiveInt('threshold', opts.threshold, 1, 'never suspending anyone');
     this.copThreshold = validatePositiveInt('copThreshold', opts.copThreshold, 3, 'never calling the cop');
     this.unauthIncidentCap = validatePositiveInt('unauthIncidentCap', opts.unauthIncidentCap, 10, 'growing unauthenticated cases without bound');
+    this.authorizedIncidentCap = validatePositiveInt('authorizedIncidentCap', opts.authorizedIncidentCap, 50, 'growing authorized cases without bound');
     this.geoPictureCap = validatePositiveInt('geoPictureCap', opts.geoPictureCap, 50, 'growing the geo picture without bound');
     if (opts.geoTimeoutMs !== undefined &&
         (typeof opts.geoTimeoutMs !== 'number' || !Number.isFinite(opts.geoTimeoutMs) || opts.geoTimeoutMs <= 0)) {
@@ -571,7 +594,7 @@ export class Guard {
     }
     if (c.copEligibleCount === undefined) {
       c.copEligibleCount = c.incidents.filter(
-        (i) => i.authorized || c.principal.kind === 'visitor',
+        (i) => i.authorized || i.credentialPresented === true,
       ).length;
     }
     if (c.unauthIncidentCount === undefined) {
@@ -688,10 +711,21 @@ export class Guard {
 
     // Kind confusion: an authorized offense is authoritative for kind;
     // an unauthenticated report never changes it.
+    const previousKind = c.principal.kind;
+    const kindEscalated = authorized && principal.kind !== 'anonymous' &&
+      previousKind !== principal.kind && (c.totalIncidents ?? 0) > 0;
     if (authorized && principal.kind !== 'anonymous') {
       c.principal = clone(principal);
     }
+    if (kindEscalated) {
+      // Re-arm the cop: a cop call (or pending obligation) earned at the
+      // old kind must not exhaust escalation response at the new kind.
+      delete c.copCalledAt;
+      delete c.pendingCop;
+      c.copEligibleCount = 0;
+    }
     const isVisitorCase = c.principal.kind === 'visitor';
+    const credentialPresented = authorized || context.credentialPresented === true;
 
     // A new incident invalidates any explanation submitted before it.
     const explanationInvalidated = c.explanation !== undefined;
@@ -703,22 +737,44 @@ export class Guard {
 
     const incident: SusIncident = {
       action: hack, at, authorized,
+      ...(credentialPresented ? { credentialPresented: true } : {}),
       ...(context.ip ? { ip: context.ip } : {}),
       ...(evidence !== undefined ? { evidence: sanitizeEvidence(evidence) } : {}),
     };
 
     c.totalIncidents = (c.totalIncidents ?? 0) + 1;
     if (authorized) c.authorizedIncidentCount = (c.authorizedIncidentCount ?? 0) + 1;
-    const copEligible = authorized || isVisitorCase;
+    // Visitor-seed cop burn: naming a visitor id unauthenticated (no
+    // valid visitor credential presented) never counts toward the cop.
+    const copEligible = authorized || (isVisitorCase && credentialPresented);
     if (copEligible) c.copEligibleCount = (c.copEligibleCount ?? 0) + 1;
     c.lastAction = hack;
     if (!authorized && !isVisitorCase) c.possiblyCompromised = true;
 
-    // Retention: authorized always retained; unauthenticated retained
-    // up to the cap, then rolled up (bounded growth under flood).
+    // Retention: authorized retained up to authorizedIncidentCap,
+    // unauthenticated up to unauthIncidentCap, then rolled up (bounded
+    // growth under either flood; counters include rolled-up).
     let rolledUp = false;
+    let rolledUpAuth = false;
     if (authorized) {
-      c.incidents.push(incident);
+      const retainedAuth = c.incidents.filter((i) => i.authorized).length;
+      if (retainedAuth < this.authorizedIncidentCap) {
+        c.incidents.push(incident);
+      } else {
+        rolledUp = true;
+        rolledUpAuth = true;
+        const rollup: UnauthRollup = c.authRollup ?? {
+          count: 0, firstAt: at, lastAt: at, actionCounts: {}, sampledEvidence: [],
+        };
+        rollup.count += 1;
+        rollup.lastAt = at;
+        rollup.actionCounts[hack] = (rollup.actionCounts[hack] ?? 0) + 1;
+        if (incident.evidence && rollup.sampledEvidence.length < 3) {
+          rollup.sampledEvidence.push(clone(incident.evidence));
+        }
+        if (context.ip) rollup.lastIp = context.ip;
+        c.authRollup = rollup;
+      }
     } else {
       c.unauthIncidentCount = (c.unauthIncidentCount ?? 0) + 1;
       const retainedUnauth = c.incidents.filter((i) => !i.authorized).length;
@@ -784,10 +840,14 @@ export class Guard {
     // can never leave the account unflagged.
     await this.store.putCase(clone(c));
 
-    // Geo/ISP enrichment, best-effort with timeout; sus visitors are
-    // tracked, so their origin is always resolved when available.
+    // Geo/ISP enrichment, best-effort with timeout. Skipped for
+    // unauthenticated reports with no valid credential presented: a
+    // slow locator must not head-of-line-block the named victim's
+    // per-principal queue (authorized reports/suspension behind it),
+    // and unauthenticated geo would only build a picture of whoever
+    // named the victim. Credential-presented sus visitors are tracked.
     let geo: GeoInfo | undefined;
-    if (context.ip && this.opts.geoLocator &&
+    if (context.ip && this.opts.geoLocator && credentialPresented &&
         (context.sensitive || principal.kind === 'visitor' || isVisitorCase)) {
       geo = await this.locateWithTimeout(context.ip);
       if (geo) {
@@ -801,12 +861,12 @@ export class Guard {
 
     // Audit: rolled-up unauth incidents get sampled/rolled records
     // only (first rollup, then every 100), never one per flood report.
-    const rollupCount = c.unauthRollup?.count ?? 0;
+    const rollupCount = (rolledUpAuth ? c.authRollup?.count : c.unauthRollup?.count) ?? 0;
     const auditSuppressed = rolledUp && !(rollupCount === 1 || rollupCount % 100 === 0);
     c = await this.transition(c, auditSuppressed ? undefined : {
       type: auditType, principalId, at: this.iso(), action: hack,
       reason: rolledUp
-        ? `unauthenticated suspicious activity rolled up: ${rollupCount} incidents beyond retention cap`
+        ? `${rolledUpAuth ? 'authorized' : 'unauthenticated'} suspicious activity rolled up: ${rollupCount} incidents beyond retention cap`
         : `suspicious activity: ${hack}${authorized ? ' (authorized)' : ' (unauthenticated)'}`,
       ...(rolledUp ? { count: rollupCount } : {}),
       ...(context.ip ? { ip: context.ip } : {}),
@@ -1067,8 +1127,15 @@ export class Guard {
       c.explanation = explanation.trim();
       c.explanationAt = this.iso();
       c.explanationIncidentCount = c.totalIncidents ?? c.incidents.length;
-      // The user is engaged; a pending "please explain" notice is moot.
-      delete c.pendingNotify;
+      // The user is engaged; a pending "please explain" email is moot.
+      // A pending operator page is NOT: explanation must never delete
+      // it (service sus pages an operator regardless of explanation).
+      if (c.pendingNotify &&
+          c.pendingNotify.kind !== 'no-pager' &&
+          c.pendingNotify.kind !== 'pager-error' &&
+          c.principal.kind !== 'service') {
+        delete c.pendingNotify;
+      }
       return this.transition(c, {
         type: 'sus-explanation', principalId, at: this.iso(), actor: principalId,
         explanation: c.explanation,
