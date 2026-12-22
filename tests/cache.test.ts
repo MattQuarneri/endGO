@@ -296,3 +296,151 @@ describe('review hole 4: write failures never silently drop/diverge', () => {
     expect(state.ops.length).toBe(1);
   });
 });
+
+describe('review C1: coherentReads covers getAndDelete and increment', () => {
+  test('external delete then coherent getAndDelete is null (no double-redeem)', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), now: clock });
+    const b = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    await a.set('otp', '123456');
+    expect(await b.get('otp')).toBe('123456'); // b now caches it
+    await a.delete('otp'); // redeemed/revoked elsewhere
+    expect(await b.getAndDelete('otp')).toBeNull(); // not the stale copy
+    expect(await b.get('otp')).toBeNull();
+    expect(await b.getAndDelete('otp')).toBeNull();
+    expect(b.manifest().coherence).toContain('getAndDelete');
+    expect(b.manifest().coherence).toContain('increment');
+    await a.close(); await b.close();
+  });
+
+  test('external update then coherent getAndDelete returns new value once', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), now: clock });
+    const b = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    await a.set('otp', 'old');
+    expect(await b.get('otp')).toBe('old'); // b caches the old value
+    await a.set('otp', 'new');
+    expect(await b.getAndDelete('otp')).toBe('new'); // backing value, not stale
+    expect(await b.getAndDelete('otp')).toBeNull(); // exactly once
+    const c = await createCache({ backing: sqliteBacking(path), now: clock });
+    expect(await c.get('otp')).toBeNull(); // deleted from backing too
+    await a.close(); await b.close(); await c.close();
+  });
+
+  test('external set 99 then coherent increment is 100; external delete resets base', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), now: clock });
+    const b = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    await a.set('n', '5');
+    expect(await b.get('n')).toBe('5'); // b caches stale base 5
+    await a.set('n', '99');
+    expect(await b.increment('n')).toBe(100); // not 6: no clobber
+    expect(await b.get('n')).toBe('100');
+    await a.delete('n');
+    expect(await b.increment('n')).toBe(1); // backing absent: base 0, stale evicted
+    await a.close(); await b.close();
+  });
+
+  test('non-coherent behavior unchanged: stale redeem and stale counter base', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), now: clock });
+    const b = await createCache({ backing: sqliteBacking(path), now: clock }); // miss-only
+    await a.set('otp', 'old');
+    expect(await b.get('otp')).toBe('old');
+    await a.set('otp', 'new');
+    expect(await b.getAndDelete('otp')).toBe('old'); // declared stale window
+    await a.set('n', '5');
+    expect(await b.get('n')).toBe('5');
+    await a.set('n', '99');
+    expect(await b.increment('n')).toBe(6); // declared stale base
+    await a.close(); await b.close();
+  });
+
+  test('pending local op wins over coherent backing consult', async () => {
+    const path = join(tmp(), 'c.db');
+    const a = await createCache({ backing: sqliteBacking(path), now: clock });
+    const b = await createCache({
+      backing: sqliteBacking(path), coherentReads: true,
+      writePolicy: 'back', flushMs: 60_000, now: clock,
+    });
+    await a.set('otp', 'ext');
+    await b.set('otp', 'local'); // pending, unflushed
+    expect(await b.getAndDelete('otp')).toBe('local');
+    await b.set('n', '5'); // pending
+    await a.set('n', '99');
+    expect(await b.increment('n')).toBe(6); // pending base wins until flush
+    await a.set('t', 'ext');
+    await b.delete('t'); // pending tombstone
+    await a.set('t', 'ext2');
+    expect(await b.getAndDelete('t')).toBeNull();
+    await b.flush();
+    const c = await createCache({ backing: sqliteBacking(path), now: clock });
+    expect(await c.get('otp')).toBeNull();
+    expect(await c.get('n')).toBe('6');
+    expect(await c.get('t')).toBeNull();
+    await a.close(); await b.close(); await c.close();
+  });
+
+  test('coherent redeem via point-read + delete when backing has no take', async () => {
+    const shared = new Map<string, { value: string; expiresAt: number | null }>();
+    const backing = () => ({
+      kind: 'shared-map', persistent: true, fast: true, durability: 'test',
+      load: async () => new Map([...shared].map(([k, e]) => [k, { ...e }])),
+      read: async (key: string) => {
+        const e = shared.get(key);
+        return e ? { ...e } : null;
+      },
+      // deliberately no take(): redeem must point-read, then delete
+      apply: async (ops: any[]) => {
+        for (const op of ops) {
+          if (op.op === 'set') shared.set(op.key, { value: op.value, expiresAt: op.expiresAt });
+          else shared.delete(op.key);
+        }
+      },
+    } as any);
+    const a = await createCache({ backing: backing(), now: clock });
+    const b = await createCache({ backing: backing(), coherentReads: true, now: clock });
+    await a.set('otp', 'old');
+    expect(await b.get('otp')).toBe('old');
+    await a.delete('otp');
+    expect(await b.getAndDelete('otp')).toBeNull(); // externally deleted
+    await a.set('otp', 'new');
+    expect(await b.get('otp')).toBe('new');
+    await a.set('otp', 'newer');
+    expect(await b.getAndDelete('otp')).toBe('newer'); // backing value
+    expect(shared.has('otp')).toBe(false); // and deleted from backing
+    expect(await b.getAndDelete('otp')).toBeNull();
+    await a.close(); await b.close();
+  });
+});
+
+describe('review C2: snapshot load validates entry shape', () => {
+  test('shape-invalid entries are skipped, valid entries load', async () => {
+    now = 1_000_000;
+    const stored = JSON.stringify({
+      good: { value: '1', expiresAt: null },
+      goodTtl: { value: '2', expiresAt: now + 60_000 },
+      badValue: { value: 42, expiresAt: null },
+      noExpiry: { value: 'x' },
+      strExpiry: { value: 'x', expiresAt: 'never' },
+      nullEntry: null,
+      strEntry: 'garbage',
+    });
+    const c = await createCache({
+      backing: snapshotHooksBacking({
+        onBoot: async () => stored,
+        onWrite: async () => {},
+      }),
+      writePolicy: 'through', now: clock,
+    });
+    expect(await c.get('good')).toBe('1');
+    expect(await c.get('goodTtl')).toBe('2');
+    expect(await c.get('badValue')).toBeNull();
+    expect(await c.get('noExpiry')).toBeNull(); // not immortal garbage
+    expect(await c.get('strExpiry')).toBeNull();
+    expect(await c.get('nullEntry')).toBeNull();
+    expect(await c.get('strEntry')).toBeNull();
+    expect(await c.increment('noExpiry')).toBe(1); // skipped, so base 0
+    await c.close();
+  });
+});

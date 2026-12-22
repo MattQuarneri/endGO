@@ -14,6 +14,8 @@
  *   declared grace window.
  * - Boot config validated finite/sane or construction throws (Call 9).
  * - Visitor credentials carry no roles/permissions, at issue or verify.
+ * - Roles/permissions mint only if the requester holds them
+ *   (heldRoles/heldPermissions, both validated string arrays).
  */
 import {
   AuditRecord, AuthAuthority, AuthConfigError, AuthorityStore, Claims,
@@ -235,10 +237,25 @@ export class LocalAuthAuthority implements AuthAuthority {
     if (req.kind === 'visitor' && (roles.length > 0 || permissions.length > 0)) {
       throw new IssuanceError('visitor credentials cannot carry roles/permissions; mint user/service kind for grants');
     }
+    // Held-grant check (zero-trust §2): mint only roles/permissions the
+    // requester itself holds. held* must be string arrays when present —
+    // a bare string would Set-iterate into characters and could
+    // accidentally "hold" single-char grants; fail closed instead.
+    if (req.heldRoles !== undefined && !isStringArray(req.heldRoles)) {
+      throw new IssuanceError('heldRoles must be an array of strings');
+    }
+    if (req.heldPermissions !== undefined && !isStringArray(req.heldPermissions)) {
+      throw new IssuanceError('heldPermissions must be an array of strings');
+    }
     const held = new Set(req.heldRoles ?? []);
     const unheld = roles.filter((r) => !held.has(r));
     if (unheld.length > 0) {
       throw new IssuanceError(`issuance refused: requester does not hold role(s) ${unheld.join(', ')}`);
+    }
+    const heldPerms = new Set(req.heldPermissions ?? []);
+    const unheldPerms = permissions.filter((p) => !heldPerms.has(p));
+    if (unheldPerms.length > 0) {
+      throw new IssuanceError(`issuance refused: requester does not hold permission(s) ${unheldPerms.join(', ')}`);
     }
     const maxTtl = this.maxTtlSeconds[req.kind];
     if (req.ttlSeconds <= 0 || req.ttlSeconds > maxTtl) {

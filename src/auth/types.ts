@@ -42,6 +42,12 @@ export interface IssueRequest {
    * (zero-trust §2). Omit only when minting no roles.
    */
   heldRoles?: string[];
+  /**
+   * Permissions the requesting actor itself holds. Issuance is
+   * policy-checked: issue() refuses to mint permissions the requester
+   * does not hold (zero-trust §2). Omit only when minting no permissions.
+   */
+  heldPermissions?: string[];
   proof?: unknown;
 }
 

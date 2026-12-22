@@ -143,6 +143,64 @@ describe('sec-issuance-policy-audit', () => {
       .rejects.toThrow(/does not hold role/);
   });
 
+  test('issue refuses unheld permissions', async () => {
+    const { auth } = await makeAuthority();
+    // The probe: permissions previously minted unchecked.
+    await expect(auth.issue({ kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60, claims: { permissions: ['admin:all'] }, heldPermissions: ['notes:read'] }))
+      .rejects.toThrow(/does not hold permission\(s\) admin:all/);
+    await expect(auth.issue({ kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60, claims: { permissions: ['admin:all'] } }))
+      .rejects.toThrow(/does not hold permission/);
+    // heldRoles does not substitute for heldPermissions.
+    await expect(auth.issue({ kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60, claims: { permissions: ['notes:read'] }, heldRoles: ['notes:read'] }))
+      .rejects.toThrow(/does not hold permission/);
+  });
+
+  test('held permission mints and verifies', async () => {
+    const { auth, store } = await makeAuthority();
+    const { token } = await auth.issue({
+      kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60,
+      claims: { roles: ['member'], permissions: ['notes:read'] },
+      heldRoles: ['member'], heldPermissions: ['notes:read', 'notes:write'],
+    });
+    const r = await auth.verify(token, AUD);
+    expect(r.state).toBe('authenticated');
+    if (r.state === 'authenticated') expect(r.claims.permissions).toEqual(['notes:read']);
+    const [rec] = await store.auditFor('u1');
+    expect(rec.permissions).toEqual(['notes:read']);
+  });
+
+  test('permission escalation refused even when role + some permissions held', async () => {
+    const { auth } = await makeAuthority();
+    // Analog of the unheld-role test: one extra permission beyond held
+    // refuses the whole issuance, naming the unheld grant.
+    await expect(auth.issue({
+      kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60,
+      claims: { roles: ['member'], permissions: ['notes:read', 'admin:all'] },
+      heldRoles: ['member'], heldPermissions: ['notes:read'],
+    })).rejects.toThrow(/does not hold permission\(s\) admin:all/);
+    // Service kind is gated the same way.
+    await expect(auth.issue({ kind: 'service', principalId: 'svc1', audience: AUD, ttlSeconds: 60, claims: { permissions: ['admin:all'] } }))
+      .rejects.toThrow(/does not hold permission/);
+  });
+
+  test('malformed heldPermissions refused (fail closed)', async () => {
+    const { auth } = await makeAuthority();
+    // A bare string would Set-iterate into characters; non-strings and
+    // non-arrays must refuse with IssuanceError, never mint or throw raw.
+    for (const bad of ['notes:read', [123], [null], null, {}, 42]) {
+      await expect(auth.issue({
+        kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60,
+        claims: { permissions: ['notes:read'] }, heldPermissions: bad as never,
+      })).rejects.toThrow(/heldPermissions must be an array of strings/);
+    }
+    // Malformed heldPermissions refuses even when minting no permissions.
+    await expect(auth.issue({ kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60, heldPermissions: 'notes:read' as never }))
+      .rejects.toThrow(IssuanceError);
+    // heldRoles gets the same fail-closed validation.
+    await expect(auth.issue({ kind: 'user', principalId: 'u1', audience: AUD, ttlSeconds: 60, claims: { roles: ['a'] }, heldRoles: 'admin' as never }))
+      .rejects.toThrow(/heldRoles must be an array of strings/);
+  });
+
   test('issuance + revocation records searchable by principal', async () => {
     const { auth, store } = await makeAuthority();
     const { jti } = await auth.issue({ kind: 'user', principalId: 'u9', audience: AUD, ttlSeconds: 60 });
@@ -332,7 +390,7 @@ describe('wave1-review auth5 kind/role binding + audit grant', () => {
 
   test('issuance audit records the grant', async () => {
     const { auth, store } = await makeAuthority();
-    await auth.issue({ kind: 'user', principalId: 'u7', audience: AUD, ttlSeconds: 60, claims: { roles: ['member'], permissions: ['notes:read'] }, heldRoles: ['member'] });
+    await auth.issue({ kind: 'user', principalId: 'u7', audience: AUD, ttlSeconds: 60, claims: { roles: ['member'], permissions: ['notes:read'] }, heldRoles: ['member'], heldPermissions: ['notes:read'] });
     const [rec] = await store.auditFor('u7');
     expect(rec.roles).toEqual(['member']);
     expect(rec.permissions).toEqual(['notes:read']);

@@ -70,6 +70,10 @@
     "./cache": {
       "types": "./dist/cache.d.ts",
       "default": "./dist/cache.js"
+    },
+    "./structures": {
+      "types": "./dist/structures/index.d.ts",
+      "default": "./dist/structures/index.js"
     }
   },
   "scripts": {

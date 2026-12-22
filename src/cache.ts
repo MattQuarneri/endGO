@@ -161,7 +161,18 @@ export function snapshotHooksBacking(hooks: SnapshotHooks): CacheBacking {
       const map = new Map<string, CacheEntry>();
       const raw = await hooks.onBoot?.();
       if (!raw) return map;
-      for (const [k, e] of Object.entries(JSON.parse(raw) as Record<string, CacheEntry>)) map.set(k, e);
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+      for (const [k, e] of Object.entries(parsed as Record<string, unknown>)) {
+        // Skip shape-invalid entries: a non-string value or a missing /
+        // non-finite expiresAt would otherwise load as immortal garbage
+        // (review C2). Valid entries are copied, not aliased.
+        if (!e || typeof e !== 'object') continue;
+        const { value, expiresAt } = e as { value?: unknown; expiresAt?: unknown };
+        if (typeof value !== 'string') continue;
+        if (expiresAt !== null && !Number.isFinite(expiresAt)) continue;
+        map.set(k, { value, expiresAt: expiresAt as number | null });
+      }
       return map;
     },
     async apply(ops) { await hooks.onWrite?.(ops); },
@@ -182,10 +193,13 @@ export interface CacheOptions {
   flushMs?: number;          // 'back'/'behind' window, default 1000
   require?: { persistent?: boolean; fast?: boolean };
   /**
-   * Point-read the backing on every get (requires backing.read), so
-   * second-instance updates/deletes of cached keys are seen. Default
-   * false: miss-only read-through, with the stale window declared in
-   * manifest().coherence.
+   * Point-read the backing on every get, getAndDelete, and increment
+   * (requires backing.read), so second-instance updates/deletes of
+   * cached keys are seen — a redeem never returns an externally
+   * deleted/updated stale value, and a counter never increments from
+   * a stale cached base. Pending local writes still take precedence
+   * until flushed. Default false: miss-only read-through, with the
+   * stale window declared in manifest().coherence.
    */
   coherentReads?: boolean;
   now?: () => number;
@@ -246,9 +260,9 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
   }
 
   const coherence = opts.coherentReads
-    ? 'coherent point-read on every get; staleness bounded by backing visibility; pending local writes take precedence until flushed'
+    ? 'coherent point-read on every get, getAndDelete (redeem consults the backing, via atomic take where offered), and increment (counter base point-read from the backing); staleness bounded by backing visibility; pending local writes take precedence until flushed'
     : backing.read
-      ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
+      ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values on get/getAndDelete and increment may clobber a newer backing counter, until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
       : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence';
 
   const mem = await backing.load();
@@ -367,7 +381,29 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
     }),
     getAndDelete: (key) => enqueue(async () => {
       const pend = pendingByKey.get(key);
-      if (pend?.op === 'delete') return null;
+      if (pend?.op === 'delete') return null; // pending tombstone wins
+      if (!pend && opts.coherentReads && (backing.take || backing.read)) {
+        // Coherent redeem (review C1): the backing, not the memory tier,
+        // decides — an externally deleted key must not redeem from a
+        // stale cached copy (double-redeem), and an externally updated
+        // key redeems its current backing value, exactly once.
+        if (backing.take) {
+          const r = await backing.take(key); // atomic where offered
+          mem.delete(key); // evict stale copy either way
+          if (r && (r.expiresAt === null || r.expiresAt > now())) return r.value;
+          return null;
+        }
+        const r = await backing.read!(key);
+        if (!r || (r.expiresAt !== null && r.expiresAt <= now())) {
+          mem.delete(key); // externally deleted/expired: evict stale copy
+          return null;
+        }
+        // Non-atomic cross-instance (declared): point-read, then delete
+        // via normal record (through: backing first, so a failed delete
+        // propagates and nothing is redeemed).
+        await record({ op: 'delete', key }, () => mem.delete(key));
+        return r.value;
+      }
       const e = live(key);
       if (e) {
         await record({ op: 'delete', key }, () => mem.delete(key));
@@ -393,9 +429,16 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
       checkTtl(ttlSeconds);
       if (!Number.isFinite(by)) throw new RangeError(`increment by must be finite, got ${by}`);
       let cur = live(key);
-      if (!cur && !pendingByKey.has(key) && backing.read) {
+      if (!pendingByKey.has(key) && backing.read && (opts.coherentReads || !cur)) {
+        // Coherent counter (review C1): point-read the backing base even
+        // when a cached copy exists, so a stale base never clobbers a
+        // newer backing value; backing absent/expired means base 0 and
+        // the stale copy is evicted. A pending local op still wins
+        // (handled above by skipping the consult). Non-coherent keeps
+        // miss-only read-through.
         const r = await backing.read(key);
         if (r && (r.expiresAt === null || r.expiresAt > now())) { mem.set(key, r); cur = r; }
+        else if (opts.coherentReads) { mem.delete(key); cur = null; }
       }
       const base = cur ? Number(cur.value) : 0;
       if (!Number.isFinite(base)) throw new RangeError(`cannot increment non-numeric value at '${key}'`);
