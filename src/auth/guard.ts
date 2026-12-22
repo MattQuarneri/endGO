@@ -1,15 +1,33 @@
 /**
  * Guard — suspicious-auth-activity review (Matthew, 2026-12-22).
  *
- * When a principal actively attempts to hack auth (forged token, kind
- * escalation, alg confusion, claim replay, ceremony abuse, role
- * escalation), the account is flagged "sus" and access is suspended
- * until a security review completes. The Guard messages the user at
- * their registered email (if we have it) asking them to explain the
- * unjustified action; the review process is a state machine —
- * flagged -> notified -> under-review -> cleared | confirmed —
- * definable/modifiable via config hooks, threshold, and message
- * template. Benign failures (expired token, wrong audience, malformed
+ * Policy (Matthew's decisions, 2026-12-22):
+ * - Victim-lockout rule: an account is suspended and put under review
+ *   only when the questionable actions were done while authorized /
+ *   authenticated as that principal. Unauthenticated hack attempts
+ *   naming an account merely log it as possibly compromised
+ *   (`suspect` flag, no suspension) — an attacker must not be able to
+ *   lock out a victim by forging tokens in their name.
+ * - Two flags, `suspect` and `suspended`, stay set until cleared or
+ *   actively changed by the Guard executing its policies. There is no
+ *   auto-clear timeout: a suspended account remains suspended until
+ *   the security review completes.
+ * - Explanation is required before clearing (it weeds out false
+ *   positives and reveals patterns), unless a reviewer override is
+ *   explicitly configured (`allowClearWithoutExplanation`).
+ * - Sus visitors get extra guarding: activity tracking and a geo
+ *   picture accumulated over incidents. If activity escalates or
+ *   continues past the configured threshold, the Guard calls a "cop"
+ *   via the Cop seam. The cop / honeypot process itself is defined
+ *   later; this module only defines the interface and audits the call.
+ * - Service-principal sus pages an operator (OperatorPager) instead
+ *   of emailing a user.
+ * - Geo/ISP enrichment: for sensitive actions the Guard may resolve
+ *   the connection origin through a GeoLocator seam (network service
+ *   in deployment; no real network calls here) and stores the result
+ *   on the incident and audit record.
+ *
+ * Benign failures (expired token, wrong audience, malformed
  * credential) never flag: expiry is not an attack.
  *
  * Suspension integration: the `suspend` callback is where deployment
@@ -54,18 +72,67 @@ export function classifySignal(action: SuspiciousAction): 'active-hack' | 'benig
   return ACTIVE_HACK.has(action) ? 'active-hack' : 'benign';
 }
 
-export type SusState = 'flagged' | 'notified' | 'under-review' | 'cleared' | 'confirmed';
+export type SusState =
+  | 'suspect'        // suspect flag set, not suspended (possibly compromised / visitor tracking)
+  | 'flagged'        // suspended, awaiting notification
+  | 'notified'       // suspended, user emailed / operator paged
+  | 'under-review'   // review in progress; suspension (if any) holds
+  | 'cleared'
+  | 'confirmed';
+
+/** The two account flags. They persist until Guard policy changes them. */
+export interface SusFlags {
+  suspect: boolean;
+  suspended: boolean;
+}
+
+/** Geographic / network origin of a connection, from a GeoLocator. */
+export interface GeoInfo {
+  country?: string;
+  region?: string;
+  city?: string;
+  isp?: string;
+  asn?: string;
+}
+
+/**
+ * Geo/ISP enrichment seam: deployment binds a network geolocation
+ * service; the Guard itself makes no network calls.
+ */
+export interface GeoLocator {
+  locate(ip: string): Promise<GeoInfo | null>;
+}
+
+/** Recording stub for tests/dev: canned answers, remembers lookups. */
+export class RecordingGeoLocator implements GeoLocator {
+  lookups: string[] = [];
+  constructor(private answers: Record<string, GeoInfo> = {}) {}
+  async locate(ip: string): Promise<GeoInfo | null> {
+    this.lookups.push(ip);
+    return this.answers[ip] ? { ...this.answers[ip] } : null;
+  }
+}
 
 export interface SusIncident {
   action: ActiveHackAction;
   at: string; // ISO timestamp
+  /** Was the actor authenticated as this principal when acting? */
+  authorized: boolean;
+  ip?: string;
+  geo?: GeoInfo;
   evidence?: Record<string, unknown>;
 }
 
 export interface SusCase {
   principal: Principal;
   state: SusState;
+  flags: SusFlags;
+  /** Unauthenticated attacks named this account: possibly compromised. */
+  possiblyCompromised: boolean;
   incidents: SusIncident[];
+  /** Accumulated geo picture (sus-visitor tracking; all kinds record it). */
+  geoPicture: GeoInfo[];
+  copCalledAt?: string;
   flaggedAt: string;
   notifiedAt?: string;
   explanation?: string;
@@ -75,12 +142,17 @@ export interface SusCase {
 }
 
 export interface GuardAuditRecord {
-  type: 'sus-flagged' | 'sus-notified' | 'sus-explanation' | 'sus-review-started' | 'sus-cleared' | 'sus-confirmed' | 'sus-incident';
+  type:
+    | 'suspect-flagged' | 'possibly-compromised' | 'sus-flagged' | 'sus-notified'
+    | 'operator-paged' | 'cop-called' | 'sus-explanation' | 'sus-review-started'
+    | 'sus-cleared' | 'sus-confirmed' | 'sus-incident';
   principalId: string;
   at: string;
   actor?: string;
   action?: string;
   reason?: string;
+  ip?: string;
+  geo?: GeoInfo;
 }
 
 /** Mail seam: deployment binds a real sender; default records only. */
@@ -92,6 +164,34 @@ export class RecordingMailer implements Mailer {
   sent: { to: string; subject: string; body: string }[] = [];
   async send(msg: { to: string; subject: string; body: string }): Promise<void> {
     this.sent.push({ ...msg });
+  }
+}
+
+/** Operator paging seam for service-principal sus. */
+export interface OperatorPager {
+  page(msg: { principal: Principal; action: ActiveHackAction; reason: string }): Promise<void>;
+}
+
+export class RecordingPager implements OperatorPager {
+  pages: { principal: Principal; action: ActiveHackAction; reason: string }[] = [];
+  async page(msg: { principal: Principal; action: ActiveHackAction; reason: string }): Promise<void> {
+    this.pages.push({ ...msg, principal: { ...msg.principal } });
+  }
+}
+
+/**
+ * Cop seam: when sus activity escalates/continues past policy, the
+ * Guard calls a cop. The cop-and-catch process (honeypot etc.) is
+ * defined later — interface + audit only here.
+ */
+export interface Cop {
+  callCop(ctx: { principal: Principal; case: SusCase; incident: SusIncident }): Promise<void>;
+}
+
+export class RecordingCop implements Cop {
+  calls: { principal: Principal; incidentCount: number }[] = [];
+  async callCop(ctx: { principal: Principal; case: SusCase; incident: SusIncident }): Promise<void> {
+    this.calls.push({ principal: { ...ctx.principal }, incidentCount: ctx.case.incidents.length });
   }
 }
 
@@ -141,18 +241,50 @@ export interface GuardOptions {
   emailFor?: (principal: Principal) => Promise<string | null>;
   /** Suspension integration point: wire AuthAuthority.revokePrincipal here. */
   suspend?: (principal: Principal, reason: string) => Promise<void>;
-  /** Active-hack incidents required before flagging. Default 1. */
+  /** Geo/ISP enrichment for sensitive actions. */
+  geoLocator?: GeoLocator;
+  /** Paged instead of email when a service principal goes sus. */
+  operatorPager?: OperatorPager;
+  /** Called when sus activity escalates/continues past copThreshold. */
+  cop?: Cop;
+  /** Authorized active-hack incidents required before suspending. Default 1. */
   threshold?: number;
-  /** Email the user immediately on flag. Default true. */
+  /** Incidents (visitor tracking) at which the Guard calls a cop. Default 3. */
+  copThreshold?: number;
+  /** Email/page immediately on suspension. Default true. */
   autoNotify?: boolean;
+  /**
+   * Reviewer override: allow clearSus without a submitted explanation.
+   * Default false — explanation is required (Matthew, 2026-12-22).
+   */
+  allowClearWithoutExplanation?: boolean;
   messageTemplate?: (ctx: { principal: Principal; action: ActiveHackAction; flaggedAt: string }) => { subject: string; body: string };
   hooks?: GuardHooks;
   now?: () => number;
 }
 
+/** Context of the questionable action. `authorized` is load-bearing. */
+export interface ReportContext {
+  /**
+   * True only if the actor was authenticated/authorized as this
+   * principal when acting. Suspension requires it (victim-lockout
+   * rule); anything else only logs possibly-compromised / suspect.
+   */
+  authorized: boolean;
+  /** Connection origin IP, for geo/ISP enrichment. */
+  ip?: string;
+  /** Sensitive action: resolve geo/ISP via the GeoLocator seam. */
+  sensitive?: boolean;
+}
+
 export interface ReportResult {
+  /** Suspect flag is set on the account. */
   flagged: boolean;
-  reason: 'benign' | 'anonymous' | 'below-threshold' | 'flagged' | 'already-sus';
+  suspect: boolean;
+  suspended: boolean;
+  possiblyCompromised: boolean;
+  copCalled: boolean;
+  reason: 'benign' | 'anonymous' | 'below-threshold' | 'possibly-compromised' | 'suspect' | 'flagged' | 'already-sus';
   case?: SusCase;
 }
 
@@ -189,49 +321,146 @@ export class Guard {
   }
 
   /**
-   * Report a suspicious auth action. Active-hack signals flag the
-   * account sus and suspend access (subject to threshold); benign
-   * failures are ignored. Repeat offenses while sus append evidence
-   * to the open case without re-suspending or re-mailing.
+   * Report a suspicious auth action.
+   *
+   * Authorized (authenticated as this principal) active-hack activity
+   * suspends the account and starts review, subject to threshold.
+   * Unauthenticated attempts naming the account only flag it suspect /
+   * possibly compromised — never suspended (victim-lockout rule).
+   * Sus visitors are tracked with extra guarding and geo accumulation;
+   * escalation past copThreshold calls a cop. Benign failures ignored.
+   * Repeat offenses append evidence without re-suspending/re-mailing.
    */
-  async reportSuspicious(principal: Principal, action: SuspiciousAction, evidence?: Record<string, unknown>): Promise<ReportResult> {
-    if (classifySignal(action) === 'benign') return { flagged: false, reason: 'benign' };
-    if (!principal.id) return { flagged: false, reason: 'anonymous' };
+  async reportSuspicious(
+    principal: Principal,
+    action: SuspiciousAction,
+    evidence?: Record<string, unknown>,
+    context: ReportContext = { authorized: false },
+  ): Promise<ReportResult> {
+    const none = { flagged: false, suspect: false, suspended: false, possiblyCompromised: false, copCalled: false };
+    if (classifySignal(action) === 'benign') return { ...none, reason: 'benign' };
+    if (!principal.id) return { ...none, reason: 'anonymous' };
     const hack = action as ActiveHackAction;
-    const incident: SusIncident = { action: hack, at: this.iso(), evidence };
+    const authorized = context.authorized === true;
 
-    const existing = await this.store.getCase(principal.id);
-    if (existing && existing.state !== 'cleared') {
-      existing.incidents.push(incident);
-      const c = await this.transition(existing, {
-        type: 'sus-incident', principalId: principal.id, at: this.iso(), action: hack,
-      });
-      return { flagged: true, reason: 'already-sus', case: c };
+    // Geo/ISP enrichment for sensitive actions; sus visitors are
+    // tracked, so their origin is always resolved when available.
+    let geo: GeoInfo | undefined;
+    if (context.ip && this.opts.geoLocator && (context.sensitive || principal.kind === 'visitor')) {
+      geo = (await this.opts.geoLocator.locate(context.ip)) ?? undefined;
+    }
+    const incident: SusIncident = {
+      action: hack, at: this.iso(), authorized,
+      ...(context.ip ? { ip: context.ip } : {}),
+      ...(geo ? { geo } : {}),
+      evidence,
+    };
+
+    let c = await this.store.getCase(principal.id);
+    if (!c || c.state === 'cleared') {
+      c = {
+        principal, state: 'suspect',
+        flags: { suspect: true, suspended: false },
+        possiblyCompromised: false,
+        incidents: [], geoPicture: [], flaggedAt: this.iso(),
+      };
+    }
+    const wasSuspended = c.flags.suspended;
+    c.incidents.push(incident);
+    if (geo) c.geoPicture.push(clone(geo));
+    if (!authorized && principal.kind !== 'visitor') c.possiblyCompromised = true;
+
+    // Suspension decision: authorized + non-visitor + threshold met.
+    // Visitors are tracked/guarded, not suspended, until cop/review.
+    const authorizedCount = c.incidents.filter((i) => i.authorized).length;
+    const threshold = this.opts.threshold ?? 1;
+    const shouldSuspend =
+      authorized && principal.kind !== 'visitor' &&
+      !wasSuspended && c.state !== 'confirmed' && authorizedCount >= threshold;
+
+    let auditType: GuardAuditRecord['type'];
+    let reason: ReportResult['reason'];
+    if (shouldSuspend) {
+      c.flags = { suspect: true, suspended: true };
+      c.state = 'flagged';
+      auditType = 'sus-flagged';
+      reason = 'flagged';
+    } else if (wasSuspended || c.state === 'confirmed') {
+      auditType = 'sus-incident';
+      reason = 'already-sus';
+    } else if (!authorized && principal.kind !== 'visitor') {
+      auditType = 'possibly-compromised';
+      reason = 'possibly-compromised';
+    } else if (principal.kind === 'visitor') {
+      auditType = c.incidents.length === 1 ? 'suspect-flagged' : 'sus-incident';
+      reason = 'suspect';
+    } else {
+      auditType = 'suspect-flagged';
+      reason = 'below-threshold';
     }
 
-    const incidents = await this.store.addIncident(principal.id, incident);
-    const threshold = this.opts.threshold ?? 1;
-    if (incidents.length < threshold) return { flagged: false, reason: 'below-threshold' };
-    await this.store.clearIncidents(principal.id);
-
-    let c: SusCase = { principal, state: 'flagged', incidents, flaggedAt: this.iso() };
     c = await this.transition(c, {
-      type: 'sus-flagged', principalId: principal.id, at: this.iso(), action: hack,
-      reason: `suspicious activity: ${hack}`,
+      type: auditType, principalId: principal.id, at: this.iso(), action: hack,
+      reason: `suspicious activity: ${hack}${authorized ? ' (authorized)' : ' (unauthenticated)'}`,
+      ...(context.ip ? { ip: context.ip } : {}),
+      ...(geo ? { geo: clone(geo) } : {}),
     });
-    await this.opts.suspend?.(principal, `guard: sus flagged (${hack})`);
-    await this.opts.hooks?.onFlag?.(clone(c));
-    if (this.opts.autoNotify !== false) c = await this.notify(principal.id);
-    return { flagged: true, reason: 'flagged', case: c };
+
+    if (shouldSuspend) {
+      await this.opts.suspend?.(principal, `guard: sus flagged (${hack})`);
+      await this.opts.hooks?.onFlag?.(clone(c));
+      if (this.opts.autoNotify !== false) c = await this.notify(principal.id);
+    }
+
+    // Escalation: continuing/escalating sus activity calls a cop.
+    let copCalled = false;
+    const copThreshold = this.opts.copThreshold ?? 3;
+    if (this.opts.cop && !c.copCalledAt && c.incidents.length >= copThreshold) {
+      await this.opts.cop.callCop({ principal, case: clone(c), incident: clone(incident) });
+      copCalled = true;
+      c.copCalledAt = this.iso();
+      c = await this.transition(c, {
+        type: 'cop-called', principalId: principal.id, at: this.iso(), action: hack,
+        reason: `sus activity reached cop threshold (${copThreshold} incidents)`,
+        ...(context.ip ? { ip: context.ip } : {}),
+        ...(geo ? { geo: clone(geo) } : {}),
+      });
+    }
+
+    return {
+      flagged: c.flags.suspect,
+      suspect: c.flags.suspect,
+      suspended: c.flags.suspended,
+      possiblyCompromised: c.possiblyCompromised,
+      copCalled,
+      reason,
+      case: c,
+    };
   }
 
-  /** Email the user at their registered address asking for an explanation. */
+  /**
+   * Notify on suspension: email the user at their registered address
+   * asking for an explanation; service principals page an operator
+   * instead. No email on file: stays flagged, still suspended.
+   */
   async notify(principalId: string): Promise<SusCase> {
     const c = await this.requireCase(principalId);
     if (c.state !== 'flagged') throw new GuardError(`cannot notify from state '${c.state}'`);
-    const email = await this.opts.emailFor?.(c.principal);
-    if (!email) return clone(c); // no registered email: stays flagged, still suspended
     const action = c.incidents[c.incidents.length - 1].action;
+
+    if (c.principal.kind === 'service') {
+      if (!this.opts.operatorPager) return clone(c); // no pager bound: stays flagged, suspended
+      await this.opts.operatorPager.page({
+        principal: c.principal, action,
+        reason: `service principal sus: ${action} (${ACTION_DESCRIPTION[action]}); suspended pending review`,
+      });
+      c.state = 'notified';
+      c.notifiedAt = this.iso();
+      return this.transition(c, { type: 'operator-paged', principalId, at: this.iso(), action });
+    }
+
+    const email = await this.opts.emailFor?.(c.principal);
+    if (!email) return clone(c);
     const msg = this.opts.messageTemplate
       ? this.opts.messageTemplate({ principal: c.principal, action, flaggedAt: c.flaggedAt })
       : {
@@ -251,10 +480,10 @@ export class Guard {
     return this.transition(c, { type: 'sus-notified', principalId, at: this.iso(), action });
   }
 
-  /** User's explanation: notified/flagged -> under-review. */
+  /** User's explanation: suspect/flagged/notified -> under-review. */
   async submitExplanation(principalId: string, explanation: string): Promise<SusCase> {
     const c = await this.requireCase(principalId);
-    if (c.state !== 'flagged' && c.state !== 'notified') {
+    if (!['suspect', 'flagged', 'notified'].includes(c.state)) {
       throw new GuardError(`cannot submit explanation from state '${c.state}'`);
     }
     c.state = 'under-review';
@@ -262,10 +491,10 @@ export class Guard {
     return this.transition(c, { type: 'sus-explanation', principalId, at: this.iso(), actor: principalId });
   }
 
-  /** Reviewer opens review without waiting for an explanation. */
+  /** Reviewer opens review (clearing still needs an explanation). */
   async beginReview(principalId: string, reviewer: string): Promise<SusCase> {
     const c = await this.requireCase(principalId);
-    if (c.state !== 'flagged' && c.state !== 'notified') {
+    if (!['suspect', 'flagged', 'notified'].includes(c.state)) {
       throw new GuardError(`cannot begin review from state '${c.state}'`);
     }
     c.state = 'under-review';
@@ -273,26 +502,37 @@ export class Guard {
     return this.transition(c, { type: 'sus-review-started', principalId, at: this.iso(), actor: reviewer });
   }
 
-  /** Clear sus and restore access — only after review. */
+  /**
+   * Clear suspect+suspended flags and restore access — only after
+   * review, and only with a submitted explanation unless the reviewer
+   * override is explicitly configured. No auto-clear: flags persist
+   * until this (or confirmSus) actively changes them.
+   */
   async clearSus(principalId: string, reviewer: string, resolution: string): Promise<SusCase> {
     const c = await this.requireCase(principalId);
     if (c.state !== 'under-review') {
       throw new GuardError(`cannot clear sus from state '${c.state}'; security review must complete first`);
     }
+    if (!c.explanation && this.opts.allowClearWithoutExplanation !== true) {
+      throw new GuardError('cannot clear sus without a submitted explanation; explanation is required to weed out false positives and spot patterns');
+    }
     c.state = 'cleared';
+    c.flags = { suspect: false, suspended: false };
+    c.possiblyCompromised = false;
     c.reviewer = reviewer;
     c.resolution = resolution;
     c.resolvedAt = this.iso();
     return this.transition(c, { type: 'sus-cleared', principalId, at: this.iso(), actor: reviewer, reason: resolution });
   }
 
-  /** Confirm the attack: suspension stands. */
+  /** Confirm the attack: suspect+suspended flags stand. */
   async confirmSus(principalId: string, reviewer: string, resolution: string): Promise<SusCase> {
     const c = await this.requireCase(principalId);
     if (c.state !== 'under-review') {
       throw new GuardError(`cannot confirm sus from state '${c.state}'; security review must complete first`);
     }
     c.state = 'confirmed';
+    c.flags = { suspect: true, suspended: true };
     c.reviewer = reviewer;
     c.resolution = resolution;
     c.resolvedAt = this.iso();
@@ -303,17 +543,36 @@ export class Guard {
     return this.store.getCase(principalId);
   }
 
-  async isSuspended(principalId: string): Promise<boolean> {
+  async flags(principalId: string): Promise<SusFlags> {
     const c = await this.store.getCase(principalId);
-    return !!c && c.state !== 'cleared';
+    return c ? { ...c.flags } : { suspect: false, suspended: false };
   }
 
-  /** Gate for identity middleware / issuance. */
-  async checkAccess(principal: Principal): Promise<{ allowed: boolean; state?: SusState }> {
-    if (!principal.id) return { allowed: true };
+  async isSuspect(principalId: string): Promise<boolean> {
+    return (await this.flags(principalId)).suspect;
+  }
+
+  async isSuspended(principalId: string): Promise<boolean> {
+    return (await this.flags(principalId)).suspended;
+  }
+
+  /**
+   * Gate for identity middleware / issuance. Suspect-only (possibly
+   * compromised, sus visitor) is allowed but flagged for extra
+   * guarding; suspended is denied until review clears it.
+   */
+  async checkAccess(principal: Principal): Promise<{ allowed: boolean; state?: SusState; flags: SusFlags; extraGuarding: boolean }> {
+    if (!principal.id) return { allowed: true, flags: { suspect: false, suspended: false }, extraGuarding: false };
     const c = await this.store.getCase(principal.id);
-    if (!c || c.state === 'cleared') return { allowed: true };
-    return { allowed: false, state: c.state };
+    if (!c || c.state === 'cleared') {
+      return { allowed: true, flags: { suspect: false, suspended: false }, extraGuarding: false };
+    }
+    return {
+      allowed: !c.flags.suspended,
+      state: c.state,
+      flags: { ...c.flags },
+      extraGuarding: c.flags.suspect,
+    };
   }
 
   async auditFor(principalId: string): Promise<GuardAuditRecord[]> {
