@@ -1,4 +1,11 @@
 {
+  // Generic core compilation: no platform type packages are loaded
+  // ("types": []), so core code cannot accidentally depend on Node, Bun,
+  // Deno, or Workers globals. The few host modules the core names are
+  // typed by endGO-owned structural seams (src/platform/seams.ts) via the
+  // stub declarations mapped in "paths"; the real platform types are
+  // checked against those seams only in the scoped conformance programs
+  // (tsconfig.platform-node.json / tsconfig.platform-bun.json).
   "compilerOptions": {
     "target": "ES2022",
     "module": "NodeNext",
@@ -10,7 +17,13 @@
     "outDir": "dist",
     "rootDir": "src",
     "skipLibCheck": true,
-    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "paths": {
+      "node:fs/promises": ["./src/platform/node-fs-promises.d.ts"],
+      "node:http": ["./src/platform/node-http.d.ts"],
+      "bun:sqlite": ["./src/platform/bun-sqlite.d.ts"]
+    }
   },
   "include": ["src/**/*.ts"],
   "exclude": ["src/**/*.test.ts"]

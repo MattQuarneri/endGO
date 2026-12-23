@@ -1,0 +1,436 @@
+// Platform seams: endGO-owned structural interfaces for the small slices
+// of host-runtime surface the generic core actually touches.
+//
+// The core compiles with no platform type packages loaded (tsconfig
+// "types": []), so nothing here references a specific runtime's types and
+// the emitted declarations stay runtime-neutral. Authoritative platform
+// types are checked against these seams only in the scoped conformance
+// programs under type-tests/ (tsconfig.platform-node.json /
+// tsconfig.platform-bun.json), never in the core compilation.
+//
+// A seam is a claim about runtime shape, so every dynamically loaded
+// platform module is also validated at runtime by the validate* functions
+// below before use; a member-shape or return-shape mismatch fails closed
+// at the caller. That is the limit of what shape checking can prove: a
+// host implementation that returns correctly-shaped no-ops (a promise
+// that resolves without persisting, a server-shaped object that never
+// listens) cannot be detected without readback, and is not claimed to
+// be. Members are function-typed properties (not method syntax) so
+// conformance checks use strict contravariance instead of method
+// bivariance.
+
+// ---------------------------------------------------------------------------
+// Filesystem promises seam (append-log cache backing)
+// ---------------------------------------------------------------------------
+
+export interface FileHandleLike {
+  close: () => Promise<void>;
+}
+
+export interface FsPromisesLike {
+  open: (path: string, flags: string) => Promise<FileHandleLike>;
+  readFile: (path: string, encoding: 'utf8') => Promise<string>;
+  appendFile: (path: string, data: string) => Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// SQLite seam (sqlite cache backing)
+// ---------------------------------------------------------------------------
+
+export type SqliteParam = string | number | null;
+
+export interface SqliteStatementLike {
+  all: (...params: SqliteParam[]) => unknown[];
+  get: (...params: SqliteParam[]) => unknown;
+}
+
+export interface SqliteRunResult {
+  changes: number;
+  // bigint when the driver is configured for safe integers.
+  lastInsertRowid: number | bigint;
+}
+
+export interface SqliteDatabaseLike {
+  // Bindings are passed as one array argument, matching the host driver's
+  // typed signature (its conformance check rejects spread bindings and an
+  // explicit undefined bindings argument, hence overloads, not optional).
+  run: {
+    (sql: string): SqliteRunResult;
+    (sql: string, params: SqliteParam[]): SqliteRunResult;
+  };
+  query: (sql: string) => SqliteStatementLike;
+  transaction: <A>(fn: (arg: A) => void) => (arg: A) => void;
+  close: () => void;
+}
+
+export interface SqliteDatabaseConstructor {
+  new (path: string): SqliteDatabaseLike;
+}
+
+export interface SqliteModuleLike {
+  Database: SqliteDatabaseConstructor;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server seam (Node adapter)
+// ---------------------------------------------------------------------------
+
+export interface NodeIncomingMessage {
+  url?: string;
+  method?: string;
+  headers: Record<string, string | string[] | undefined>;
+  // remoteAddress is the property every host socket carries; encrypted is
+  // present only on TLS sockets. Both optional, neither assumed.
+  socket?: { encrypted?: boolean; remoteAddress?: string };
+  on: {
+    (event: 'data', listener: (chunk: Uint8Array | string) => void): unknown;
+    (event: 'end', listener: () => void): unknown;
+    (event: 'error', listener: (err: Error) => void): unknown;
+  };
+  destroy: () => void;
+}
+
+export interface NodeServerResponse {
+  headersSent: boolean;
+  destroyed: boolean;
+  writableEnded: boolean;
+  setHeader: (name: string, value: string | string[]) => unknown;
+  writeHead: {
+    (statusCode: number, statusMessage?: string): unknown;
+    (statusCode: number, headers: Record<string, string>): unknown;
+  };
+  write: (chunk: Uint8Array) => boolean;
+  end: (data?: string) => unknown;
+  destroy: () => void;
+  once: {
+    (event: 'drain' | 'close', listener: () => void): unknown;
+    (event: 'error', listener: (err: Error) => void): unknown;
+  };
+  off: {
+    (event: 'drain' | 'close', listener: () => void): unknown;
+    (event: 'error', listener: (err: Error) => void): unknown;
+  };
+}
+
+export interface NodeHttpServer {
+  listen: (port?: number, hostname?: string, listeningListener?: () => void) => NodeHttpServer;
+  close: (callback?: (err?: Error) => void) => NodeHttpServer;
+  on: (event: string, listener: (...args: unknown[]) => void) => NodeHttpServer;
+}
+
+export type NodeHttpRequestHandler = (
+  req: NodeIncomingMessage,
+  res: NodeServerResponse,
+) => void | Promise<void>;
+
+export interface NodeHttpModuleLike {
+  createServer: (handler: NodeHttpRequestHandler) => NodeHttpServer;
+}
+
+// ---------------------------------------------------------------------------
+// Serve seam (Bun adapter)
+// ---------------------------------------------------------------------------
+
+export interface BunServeConfigLike {
+  fetch: (req: Request) => Response | Promise<Response>;
+  port?: number;
+  hostname?: string;
+}
+
+export interface BunServerLike {
+  // Undefined when listening on a unix socket rather than a TCP port.
+  port?: number;
+  stop: (closeActiveConnections?: boolean) => Promise<void>;
+}
+
+export type BunServeLike = (config: BunServeConfigLike) => BunServerLike;
+
+export interface BunGlobalLike {
+  serve: BunServeLike;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime shape validation
+//
+// Types alone cannot prove a dynamically imported module is what the seam
+// claims (wrong runtime, partial compat layer, future drift). These
+// validators check the exact members endGO will call AND the shape of
+// what those members return, throwing a TypeError naming the mismatch;
+// callers wrap that in their fail-closed error.
+//
+// Validated function references are captured once, bound to the object
+// they were read from, and the returned seam object calls the captured
+// references — properties are never re-read per call, so a hostile or
+// drifting getter cannot swap implementations after validation (TOCTOU).
+// Throwing getters are shape mismatches, not raw propagation. The one
+// exception: http/Bun server objects are returned to the caller as-is
+// after their shape is proven (consumers use more of them than the seam
+// slice), so a hostile server object could still swap members on later
+// reads; the adapters wrap their synchronous startup calls so that
+// surfaces as a clear error rather than obscure failure.
+//
+// Limit, stated plainly: this proves shape, not honesty. A host that
+// returns correctly-shaped no-ops (appendFile resolving without writing,
+// run returning a plausible Changes object without executing) passes;
+// detecting that would require readback after every write.
+// ---------------------------------------------------------------------------
+
+type AnyFunction = (this: unknown, ...args: never[]) => unknown;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
+function describe(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function shapeError(label: string, detail: string): TypeError {
+  return new TypeError(`${label} shape mismatch: ${detail}`);
+}
+
+function errorDetail(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Read the named members off `value` exactly once. Every member must be a
+ * function; a throwing getter is a shape mismatch. Returns the captured
+ * functions keyed by member name, ready to bind to `value`.
+ */
+function captureFunctions(
+  value: unknown,
+  label: string,
+  members: readonly string[],
+): Record<string, AnyFunction> {
+  if (!isRecord(value)) {
+    throw shapeError(label, `expected an object, got ${describe(value)}`);
+  }
+  const captured: Record<string, AnyFunction> = {};
+  const missing: string[] = [];
+  for (const member of members) {
+    let fn: unknown;
+    try {
+      fn = value[member];
+    } catch (e) {
+      throw shapeError(label, `reading '${member}' threw (${errorDetail(e)})`);
+    }
+    if (typeof fn !== 'function') missing.push(member);
+    else captured[member] = fn as AnyFunction;
+  }
+  if (missing.length > 0) {
+    throw shapeError(label, `missing function(s) ${missing.join(', ')}`);
+  }
+  return captured;
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  if (!isRecord(value)) return false;
+  try {
+    return typeof value.then === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/** A seam member declared async must actually return a thenable. */
+function requireThenable(value: unknown, label: string): PromiseLike<unknown> {
+  if (!isThenable(value)) {
+    throw shapeError(label, `expected a promise, got ${describe(value)}`);
+  }
+  return value;
+}
+
+export function validateFsPromisesModule(mod: unknown): FsPromisesLike {
+  const label = 'fs/promises module';
+  const fns = captureFunctions(mod, label, ['open', 'readFile', 'appendFile']);
+  const open = fns.open as (this: unknown, path: string, flags: string) => unknown;
+  const readFile = fns.readFile as (this: unknown, path: string, encoding: 'utf8') => unknown;
+  const appendFile = fns.appendFile as (this: unknown, path: string, data: string) => unknown;
+  return {
+    async open(path, flags) {
+      const handle: unknown = await requireThenable(open.call(mod, path, flags), `${label} open()`);
+      const handleFns = captureFunctions(handle, 'fs/promises file handle', ['close']);
+      const close = handleFns.close as (this: unknown) => unknown;
+      return {
+        async close() {
+          await requireThenable(close.call(handle), 'fs/promises file handle close()');
+        },
+      };
+    },
+    async readFile(path, encoding) {
+      const text: unknown = await requireThenable(readFile.call(mod, path, encoding), `${label} readFile()`);
+      if (typeof text !== 'string') {
+        throw shapeError(`${label} readFile()`, `expected a string, got ${describe(text)}`);
+      }
+      return text;
+    },
+    async appendFile(path, data) {
+      // A non-thenable return (e.g. 42) previously resolved as success
+      // while persisting nothing; it is now a shape mismatch.
+      await requireThenable(appendFile.call(mod, path, data), `${label} appendFile()`);
+    },
+  };
+}
+
+export function validateSqliteModule(mod: unknown): SqliteModuleLike {
+  const fns = captureFunctions(mod, 'sqlite module', ['Database']);
+  return { Database: fns.Database as unknown as SqliteDatabaseConstructor };
+}
+
+function validateSqliteStatement(stmt: unknown): SqliteStatementLike {
+  const label = 'sqlite statement';
+  const fns = captureFunctions(stmt, label, ['all', 'get']);
+  const all = fns.all as (this: unknown, ...params: SqliteParam[]) => unknown;
+  const get = fns.get as (this: unknown, ...params: SqliteParam[]) => unknown;
+  return {
+    all: (...params) => {
+      const rows: unknown = all.call(stmt, ...params);
+      if (!Array.isArray(rows)) {
+        // A non-array (e.g. a string) previously iterated as zero/garbage
+        // rows and loaded silently empty; it is a shape mismatch.
+        throw shapeError(`${label} all()`, `expected an array of rows, got ${describe(rows)}`);
+      }
+      return rows;
+    },
+    // Row shape itself is the backing's concern (shape-invalid rows are
+    // skipped / fail closed there); get() may return any row value.
+    get: (...params) => get.call(stmt, ...params),
+  };
+}
+
+function validateSqliteRunResult(result: unknown): SqliteRunResult {
+  const label = 'sqlite Database run()';
+  if (!isRecord(result)) {
+    throw shapeError(label, `expected a {changes, lastInsertRowid} object, got ${describe(result)}`);
+  }
+  let changes: unknown;
+  let lastInsertRowid: unknown;
+  try {
+    changes = result.changes;
+    lastInsertRowid = result.lastInsertRowid;
+  } catch (e) {
+    throw shapeError(label, `reading result threw (${errorDetail(e)})`);
+  }
+  if (typeof changes !== 'number' || !Number.isFinite(changes)) {
+    throw shapeError(label, `expected numeric changes, got ${describe(changes)}`);
+  }
+  const rowidOk =
+    typeof lastInsertRowid === 'bigint' ||
+    (typeof lastInsertRowid === 'number' && Number.isFinite(lastInsertRowid));
+  if (!rowidOk) {
+    throw shapeError(label, `expected numeric lastInsertRowid, got ${describe(lastInsertRowid)}`);
+  }
+  return result as unknown as SqliteRunResult;
+}
+
+export function validateSqliteDatabase(db: unknown): SqliteDatabaseLike {
+  const label = 'sqlite Database instance';
+  const fns = captureFunctions(db, label, ['run', 'query', 'transaction', 'close']);
+  const run = fns.run as (this: unknown, sql: string, params?: SqliteParam[]) => unknown;
+  const query = fns.query as (this: unknown, sql: string) => unknown;
+  const transaction = fns.transaction as (this: unknown, fn: (arg: never) => void) => unknown;
+  const close = fns.close as (this: unknown) => unknown;
+  const wrapped: SqliteDatabaseLike = {
+    run: ((sql: string, params?: SqliteParam[]) =>
+      validateSqliteRunResult(
+        params === undefined ? run.call(db, sql) : run.call(db, sql, params),
+      )) as SqliteDatabaseLike['run'],
+    query: (sql) => validateSqliteStatement(query.call(db, sql)),
+    transaction: <A>(fn: (arg: A) => void) => {
+      const state = { invoked: false, failed: false, error: undefined as unknown };
+      const tx: unknown = transaction.call(db, (arg: A) => {
+        state.invoked = true;
+        try {
+          fn(arg);
+        } catch (e) {
+          state.failed = true;
+          state.error = e;
+          throw e;
+        }
+      });
+      if (typeof tx !== 'function') {
+        throw shapeError(`${label} transaction()`, `expected a function, got ${describe(tx)}`);
+      }
+      const runTx = tx as (this: unknown, arg: A) => unknown;
+      return (arg: A) => {
+        state.invoked = false;
+        state.failed = false;
+        state.error = undefined;
+        runTx.call(db, arg);
+        if (state.failed) {
+          // The host swallowed the callback's failure and reported
+          // success; surface the original error instead.
+          throw state.error;
+        }
+        if (!state.invoked) {
+          // A transaction that never runs its callback previously
+          // reported success while persisting nothing.
+          throw shapeError(
+            `${label} transaction()`,
+            'returned function never invoked its callback; refusing to report the write as persisted',
+          );
+        }
+      };
+    },
+    close: () => {
+      close.call(db);
+    },
+  };
+  return wrapped;
+}
+
+export function validateNodeHttpModule(mod: unknown): NodeHttpModuleLike {
+  const fns = captureFunctions(mod, 'http module', ['createServer']);
+  const createServer = fns.createServer as (this: unknown, handler: NodeHttpRequestHandler) => unknown;
+  return {
+    createServer: (handler) => {
+      const server: unknown = createServer.call(mod, handler);
+      // Prove the returned server shape before the adapter calls into it;
+      // the original object is returned (consumers may use more of it
+      // than the seam slice), with its members read exactly once here.
+      captureFunctions(server, 'http server', ['listen', 'close', 'on']);
+      return server as NodeHttpServer;
+    },
+  };
+}
+
+export function validateBunGlobal(value: unknown): BunGlobalLike {
+  const fns = captureFunctions(value, 'Bun global', ['serve']);
+  const serve = fns.serve as (this: unknown, config: BunServeConfigLike) => unknown;
+  return {
+    serve: (config) => {
+      const server: unknown = serve.call(value, config);
+      const label = 'Bun.serve() result';
+      captureFunctions(server, label, ['stop']);
+      let port: unknown;
+      try {
+        port = (server as Record<string, unknown>).port;
+      } catch (e) {
+        throw shapeError(label, `reading 'port' threw (${errorDetail(e)})`);
+      }
+      if (port !== undefined && (typeof port !== 'number' || !Number.isFinite(port))) {
+        throw shapeError(label, `expected numeric or undefined port, got ${describe(port)}`);
+      }
+      return server as BunServerLike;
+    },
+  };
+}
+
+/**
+ * Best-effort unref for flush timers: DOM-lib timers are numbers, host
+ * timers are objects that may expose unref(). Never assume either shape,
+ * and never let a hostile timer (throwing getter or unref) break the
+ * flush scheduling it merely decorates.
+ */
+export function unrefTimer(timer: unknown): void {
+  try {
+    if (isRecord(timer) && typeof timer.unref === 'function') {
+      (timer.unref as () => void).call(timer);
+    }
+  } catch {
+    // Best effort only: a timer that cannot unref still fires.
+  }
+}

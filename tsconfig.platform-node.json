@@ -1,0 +1,20 @@
+{
+  // Scoped Node conformance program: real Node types, no stub "paths",
+  // no DOM lib (Node's own web-standard globals apply). Type-checks only
+  // type-tests/platform-node.ts and what it imports (the seams and the
+  // Node adapter) — never the whole core, never emits.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "paths": {},
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "rootDir": ".",
+    "outDir": "dist-platform-check"
+  },
+  "include": ["type-tests/platform-node.ts"],
+  "exclude": []
+}

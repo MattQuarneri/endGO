@@ -1,3 +1,5 @@
+import { validateBunGlobal, type BunGlobalLike, type BunServeConfigLike } from '../platform/seams.js';
+
 /**
  * Minimal application contract accepted by runtime adapters.
  */
@@ -26,8 +28,11 @@ export function serveBun(
   options?: BunServeOptions,
   callback?: () => void
 ): unknown {
-  const bunGlobal = (globalThis as { Bun?: { serve?: (opts: Record<string, unknown>) => unknown } }).Bun;
-  if (typeof bunGlobal?.serve !== 'function') {
+  let bunGlobal: BunGlobalLike;
+  try {
+    // Shape-validate the host global against the seam before trusting it.
+    bunGlobal = validateBunGlobal((globalThis as { Bun?: unknown }).Bun);
+  } catch {
     throw new Error(
       'Bun runtime is not available. Use app.fetch for Cloudflare Workers/Deno or serveNode from "endGO/adapters/node" for Node.js.'
     );
@@ -57,7 +62,7 @@ export function serveBun(
     }
   }
 
-  const serveConfig: Record<string, unknown> = {
+  const serveConfig: BunServeConfigLike = {
     fetch: app.fetch,
   };
   if (port !== undefined) {
@@ -67,7 +72,18 @@ export function serveBun(
     serveConfig.hostname = hostname;
   }
 
-  const server = bunGlobal.serve(serveConfig);
+  let server;
+  try {
+    // The seam wrapper validates the returned server shape (stop
+    // function, numeric-or-undefined port) before startup is announced:
+    // a garbage return throws here, so neither emit nor callback fires
+    // for a server that does not exist.
+    server = bunGlobal.serve(serveConfig);
+  } catch (e) {
+    throw new Error(
+      `Bun.serve failed to start a valid server (${e instanceof Error ? e.message : e}).`
+    );
+  }
   void app.emit?.('startup', server);
   callback?.();
   return server;

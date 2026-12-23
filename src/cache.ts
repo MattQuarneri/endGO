@@ -1,6 +1,19 @@
 // Composable Cache object (cloudc-auth §12, zero-trust §7 Call 8).
 // In-memory tier + pluggable persistence backing + write policy.
-// Zero-dependency: node:fs / bun:sqlite via guarded dynamic import only.
+// Zero-dependency: host fs / sqlite modules are reached only through
+// guarded dynamic imports typed by the structural platform seams in
+// ./platform/seams.ts and shape-validated at runtime before use, so
+// importing this module never pulls a host platform module in.
+
+import {
+  unrefTimer,
+  validateFsPromisesModule,
+  validateSqliteDatabase,
+  validateSqliteModule,
+  type FsPromisesLike,
+  type SqliteDatabaseConstructor,
+  type SqliteDatabaseLike,
+} from './platform/seams.js';
 
 export type WritePolicy = 'through' | 'back' | 'behind';
 
@@ -27,7 +40,13 @@ export interface CacheBacking {
    * Atomic cross-instance increment, where the backing offers it
    * (SQLite: BEGIN IMMEDIATE read-modify-write). Receives the expiry
    * to use if the key is absent/expired; an existing live entry keeps
-   * its expiry. Throws RangeError on a non-numeric live value.
+   * its expiry. Throws RangeError on a non-numeric live value, and
+   * fails closed over a shape-invalid stored row rather than
+   * overwriting it. Only the coherentReads path uses this: the
+   * default miss-only increment (and coherent point-read + write
+   * where the backing offers no atomic increment) treats a
+   * shape-invalid row as absent, like load/read, so its write may
+   * overwrite the corrupt row — declared in manifest coherence.
    * Without it, coherent increment is point-read + write and a
    * concurrent cross-instance increment can be lost (declared in
    * manifest coherence).
@@ -53,31 +72,33 @@ export function noneBacking(): CacheBacking {
   };
 }
 
-// Interim portability warning: the two guarded platform imports below use
-// @ts-ignore until scoped typed-import conformance checks replace the
-// suppressions. Warn once per process per backing kind (not per instance or
-// operation) when such a backing is first opened.
-const warnedSuppressedPlatformImports = new Set<string>();
-function warnSuppressedPlatformImport(kind: string, specifier: string): void {
-  if (warnedSuppressedPlatformImports.has(kind)) return;
-  warnedSuppressedPlatformImports.add(kind);
-  console.warn(
-    `[endGO] Warning: type-check errors for the guarded platform import '${specifier}' ` +
-    `(${kind} cache backing) are being ignored/suppressed with @ts-ignore and may be ` +
-    `potentially meaningful. Runtime availability is still checked, and this backing ` +
-    `fails closed if the platform module is unavailable.`,
-  );
+function errorCode(e: unknown): string | undefined {
+  if (e && typeof e === 'object' && 'code' in e && typeof e.code === 'string') return e.code;
+  return undefined;
+}
+
+function errorDetail(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 export function appendLogBacking(path: string): CacheBacking {
-  let fs: any;
-  const getFs = async () => {
+  let fs: FsPromisesLike | undefined;
+  const getFs = async (): Promise<FsPromisesLike> => {
     if (fs) return fs;
-    warnSuppressedPlatformImport('append-log', 'node:fs/promises');
-    // @ts-ignore — interim: generic core has no Node types; scoped typed-import conformance is the replacement. Runtime import is guarded and fails closed below.
-    fs = await import('node:fs/promises').catch(() => {
+    let mod: unknown;
+    try {
+      mod = await import('node:fs/promises');
+    } catch {
       throw new CacheManifestError('append-log persistence', 'node:fs is unavailable on this runtime; use KV/Durable Object/snapshot backing.');
-    });
+    }
+    try {
+      // The seam type is a claim; prove the loaded module's shape before
+      // trusting it (partial compat layers fail closed here).
+      fs = validateFsPromisesModule(mod);
+    } catch (e) {
+      throw new CacheManifestError('append-log persistence',
+        `node:fs/promises loaded but does not match the expected shape (${e instanceof Error ? e.message : e}); refusing to use it. Use KV/Durable Object/snapshot backing.`);
+    }
     return fs;
   };
   return {
@@ -90,28 +111,32 @@ export function appendLogBacking(path: string): CacheBacking {
       try {
         const h = await f.open(path, 'a');
         await h.close();
-      } catch (e: any) {
+      } catch (e) {
         throw new CacheManifestError('append-log persistence',
-          `Path '${path}' is not appendable (${e?.code ?? e}). Declare a writable path (existing directory, write permission) or another backing.`);
+          `Path '${path}' could not be opened for append (${errorCode(e) ?? errorDetail(e)}). Declare a writable path (existing directory, write permission) or another backing.`);
       }
       const map = new Map<string, CacheEntry>();
       let text: string;
       try { text = await f.readFile(path, 'utf8'); }
-      catch (e: any) {
-        if (e?.code === 'ENOENT') return map;
+      catch (e) {
+        if (errorCode(e) === 'ENOENT') return map;
+        // Includes seam shape mismatches (e.g. readFile resolving to a
+        // non-string): never boot empty over unreadable existing data.
         throw new CacheManifestError('append-log persistence',
-          `Path '${path}' exists but is not readable (${e?.code ?? e}); refusing to boot empty over existing data.`);
+          `Path '${path}' could not be read (${errorCode(e) ?? errorDetail(e)}); refusing to boot empty over existing data.`);
       }
       for (const line of text.split('\n')) {
         if (!line.trim()) continue;
-        let op: any;
-        try { op = JSON.parse(line); } catch { break; } // torn tail: stop, keep prior
+        let parsed: unknown;
+        try { parsed = JSON.parse(line); } catch { break; } // torn tail: stop, keep prior
         // Shape-invalid record: treat as torn/corrupt tail, never accept or crash.
-        if (!op || typeof op !== 'object' || typeof op.key !== 'string') break;
+        if (!parsed || typeof parsed !== 'object') break;
+        const op = parsed as { op?: unknown; key?: unknown; value?: unknown; expiresAt?: unknown };
+        if (typeof op.key !== 'string') break;
         if (op.op === 'set') {
           if (typeof op.value !== 'string') break;
           if (op.expiresAt !== null && !Number.isFinite(op.expiresAt)) break;
-          map.set(op.key, { value: op.value, expiresAt: op.expiresAt });
+          map.set(op.key, { value: op.value, expiresAt: op.expiresAt as number | null });
         } else if (op.op === 'delete') map.delete(op.key);
         else break;
       }
@@ -119,82 +144,245 @@ export function appendLogBacking(path: string): CacheBacking {
     },
     async apply(ops) {
       const f = await getFs();
-      await f.appendFile(path, ops.map(o => JSON.stringify(o)).join('\n') + '\n');
+      try {
+        await f.appendFile(path, ops.map(o => JSON.stringify(o)).join('\n') + '\n');
+      } catch (e) {
+        // Still throws (flush retains pending ops for retry); the type
+        // and wording distinguish a failed/shape-mismatched append from
+        // a persisted write.
+        throw new CacheManifestError('append-log persistence',
+          `Appending to '${path}' failed (${errorCode(e) ?? errorDetail(e)}); refusing to report the write as persisted. Declare a writable path or another backing.`);
+      }
     },
   };
 }
 
+/**
+ * Validate one SQLite row as a cache entry. Column affinity is not a
+ * guarantee: a BLOB value, a TEXT expires_at, or a NULL key (SQLite allows
+ * it in a TEXT PRIMARY KEY) must never load as a trusted CacheEntry.
+ * Returns null for a shape-invalid row.
+ */
+function parseSqliteEntryRow(row: unknown): CacheEntry | null {
+  if (!row || typeof row !== 'object') return null;
+  const { value, expires_at } = row as { value?: unknown; expires_at?: unknown };
+  if (typeof value !== 'string') return null;
+  if (expires_at !== null && !Number.isFinite(expires_at)) return null;
+  return { value, expiresAt: expires_at as number | null };
+}
+
 export function sqliteBacking(path: string): CacheBacking {
-  let db: any;
-  const open = async () => {
-    if (db) return db;
-    let Database: any;
+  let db: SqliteDatabaseLike | undefined;
+  // In-flight open, memoized so concurrent load/read/apply share one
+  // Database instance instead of constructing several and closing one.
+  let opening: Promise<SqliteDatabaseLike> | undefined;
+  let closing: Promise<void> | undefined;
+
+  const closeQuietly = (instance: unknown): void => {
     try {
-      warnSuppressedPlatformImport('sqlite', 'bun:sqlite');
-      // @ts-ignore — interim: generic core has no Bun types; scoped typed-import conformance is the replacement. Runtime import is guarded and fails closed below.
-      ({ Database } = await import('bun:sqlite'));
+      const close = (instance as { close?: unknown } | null)?.close;
+      if (typeof close === 'function') (close as () => void).call(instance);
+    } catch { /* the original failure is the one that matters */ }
+  };
+
+  const doOpen = async (): Promise<SqliteDatabaseLike> => {
+    let mod: unknown;
+    try {
+      mod = await import('bun:sqlite');
     } catch {
       throw new CacheManifestError('SQLite persistence', 'bun:sqlite is unavailable on this runtime; run on Bun/cloudland or declare KV/D1/snapshot backing.');
     }
-    db = new Database(path);
-    db.run('PRAGMA journal_mode = WAL');
-    db.run('PRAGMA busy_timeout = 5000');
-    db.run('CREATE TABLE IF NOT EXISTS endgo_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)');
-    return db;
+    let Database: SqliteDatabaseConstructor;
+    try {
+      Database = validateSqliteModule(mod).Database;
+    } catch (e) {
+      throw new CacheManifestError('SQLite persistence',
+        `bun:sqlite loaded but does not match the expected shape (${errorDetail(e)}); refusing to use it. Run on Bun/cloudland or declare KV/D1/snapshot backing.`);
+    }
+    let raw: unknown;
+    try {
+      raw = new Database(path);
+    } catch (e) {
+      // A constructor failure (bad path, permissions, corrupt file) is an
+      // open failure, not a shape mismatch; say so.
+      throw new CacheManifestError('SQLite persistence',
+        `bun:sqlite loaded but opening '${path}' failed (${errorDetail(e)}). Declare a writable path in an existing directory, or KV/D1/snapshot backing.`);
+    }
+    let opened: SqliteDatabaseLike;
+    try {
+      opened = validateSqliteDatabase(raw);
+    } catch (e) {
+      closeQuietly(raw); // never leak a constructed instance
+      throw new CacheManifestError('SQLite persistence',
+        `bun:sqlite loaded but its Database instance does not match the expected shape (${errorDetail(e)}); refusing to use it. Run on Bun/cloudland or declare KV/D1/snapshot backing.`);
+    }
+    try {
+      opened.run('PRAGMA journal_mode = WAL');
+      opened.run('PRAGMA busy_timeout = 5000');
+      opened.run('CREATE TABLE IF NOT EXISTS endgo_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)');
+    } catch (e) {
+      closeQuietly(opened); // never leak a constructed instance
+      throw new CacheManifestError('SQLite persistence',
+        `SQLite open/schema setup for '${path}' failed (${errorDetail(e)}). Repair the database file/schema or declare another backing.`);
+    }
+    return opened;
   };
+
+  const open = (): Promise<SqliteDatabaseLike> => {
+    if (db) return Promise.resolve(db);
+    if (closing) {
+      // Wait out an in-flight close, then open fresh; a failed close
+      // does not block reopening (its error already surfaced there).
+      return closing.catch(() => undefined).then(open);
+    }
+    if (!opening) {
+      opening = doOpen().then((opened) => {
+        db = opened;
+        return opened;
+      });
+      // Clear the memo once settled: on success `db` holds the instance;
+      // on failure a later call may retry instead of replaying the error.
+      const memo = opening;
+      void memo.then(
+        () => { if (opening === memo) opening = undefined; },
+        () => { if (opening === memo) opening = undefined; },
+      );
+    }
+    return opening;
+  };
+
+  // Operational/shape failures surface as CacheManifestError with the
+  // underlying detail, never as raw driver TypeErrors. RangeError
+  // (non-numeric/overflow increment) and CacheManifestError pass through.
+  const failure = (action: string, e: unknown): unknown => {
+    if (e instanceof CacheManifestError || e instanceof RangeError) return e;
+    return new CacheManifestError('SQLite persistence',
+      `${action} failed (${errorDetail(e)}); refusing to treat the operation as served/persisted. Repair the database file/schema or declare another backing.`);
+  };
+
   return {
     kind: 'sqlite', persistent: true, fast: true, durability: 'SQLite row per entry; write-through is transactional',
     async load() {
       const d = await open();
       const map = new Map<string, CacheEntry>();
-      for (const r of d.query('SELECT key, value, expires_at FROM endgo_cache').all())
-        map.set(r.key, { value: r.value, expiresAt: r.expires_at });
+      try {
+        for (const row of d.query('SELECT key, value, expires_at FROM endgo_cache').all()) {
+          // Skip shape-invalid rows, consistent with snapshot load: corrupt
+          // rows never load as trusted entries, valid rows still restore.
+          if (!row || typeof row !== 'object') continue;
+          const key = (row as { key?: unknown }).key;
+          if (typeof key !== 'string') continue;
+          const entry = parseSqliteEntryRow(row);
+          if (entry) map.set(key, entry);
+        }
+      } catch (e) {
+        // Includes alien-schema failures (missing column) and seam shape
+        // mismatches (all() not returning an array): fail closed rather
+        // than boot silently empty over existing data.
+        throw failure('Reading existing SQLite rows (schema/query)', e);
+      }
       return map;
     },
     async read(key) {
       const d = await open();
-      const r = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
-      return r ? { value: r.value, expiresAt: r.expires_at } : null;
+      try {
+        const row = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
+        // Shape-invalid row reads as absent (skip semantics, as in load).
+        return row === null || row === undefined ? null : parseSqliteEntryRow(row);
+      } catch (e) {
+        throw failure(`Reading SQLite row at '${key}'`, e);
+      }
     },
     async take(key) {
       const d = await open();
-      const r = d.query('DELETE FROM endgo_cache WHERE key = ? RETURNING value, expires_at').get(key);
-      return r ? { value: r.value, expiresAt: r.expires_at } : null;
+      try {
+        const row = d.query('DELETE FROM endgo_cache WHERE key = ? RETURNING value, expires_at').get(key);
+        // Shape-invalid row is deleted but never redeemed as a trusted value.
+        return row === null || row === undefined ? null : parseSqliteEntryRow(row);
+      } catch (e) {
+        throw failure(`Taking SQLite row at '${key}'`, e);
+      }
     },
     async increment(key, by, expiresAt, nowMs) {
       const d = await open();
       // BEGIN IMMEDIATE takes the write lock up front (busy_timeout
       // queues contenders), so read-modify-write is atomic across
-      // instances/processes sharing the file: no lost update.
-      d.run('BEGIN IMMEDIATE');
+      // instances/processes sharing the file: no lost update. This
+      // backing-level increment fails closed over a shape-invalid row;
+      // the default miss-only cache increment does not reach here (see
+      // CacheBacking.increment and manifest coherence).
       try {
-        const r = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
-        const liveEntry = r && (r.expires_at === null || r.expires_at > nowMs) ? r : null;
-        const base = liveEntry ? Number(liveEntry.value) : 0;
-        if (!Number.isFinite(base)) throw new RangeError(`cannot increment non-numeric value at '${key}'`);
-        const next = base + by;
-        if (!Number.isFinite(next)) throw new RangeError(`increment overflow at '${key}'`);
-        const exp = liveEntry ? liveEntry.expires_at : expiresAt;
-        d.run('INSERT INTO endgo_cache(key,value,expires_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at',
-          [key, String(next), exp]);
-        d.run('COMMIT');
-        return { value: String(next), expiresAt: exp };
+        d.run('BEGIN IMMEDIATE');
+        try {
+          const row = d.query('SELECT value, expires_at FROM endgo_cache WHERE key = ?').get(key);
+          let current: CacheEntry | null = null;
+          if (row !== null && row !== undefined) {
+            current = parseSqliteEntryRow(row);
+            if (!current) {
+              // Fail closed, as with a non-numeric live value: never
+              // increment over (and thereby destroy) a corrupt row.
+              throw new CacheManifestError('SQLite persistence',
+                `Row at '${key}' is shape-invalid (value/expires_at do not match the cache schema); refusing to increment over corrupt data. Repair or delete the row, or declare another backing.`);
+            }
+          }
+          const liveEntry = current && (current.expiresAt === null || current.expiresAt > nowMs) ? current : null;
+          const base = liveEntry ? Number(liveEntry.value) : 0;
+          if (!Number.isFinite(base)) throw new RangeError(`cannot increment non-numeric value at '${key}'`);
+          const next = base + by;
+          if (!Number.isFinite(next)) throw new RangeError(`increment overflow at '${key}'`);
+          const exp = liveEntry ? liveEntry.expiresAt : expiresAt;
+          d.run('INSERT INTO endgo_cache(key,value,expires_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at',
+            [key, String(next), exp]);
+          d.run('COMMIT');
+          return { value: String(next), expiresAt: exp };
+        } catch (e) {
+          try { d.run('ROLLBACK'); } catch { /* no transaction active */ }
+          throw e;
+        }
       } catch (e) {
-        try { d.run('ROLLBACK'); } catch { /* no transaction active */ }
-        throw e;
+        throw failure(`Incrementing SQLite row at '${key}'`, e);
       }
     },
     async apply(ops) {
       const d = await open();
-      const tx = d.transaction((list: CacheOp[]) => {
-        for (const op of list) {
-          if (op.op === 'set') d.run('INSERT INTO endgo_cache(key,value,expires_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at', [op.key, op.value, op.expiresAt]);
-          else d.run('DELETE FROM endgo_cache WHERE key = ?', [op.key]);
-        }
-      });
-      tx(ops);
+      try {
+        const tx = d.transaction((list: CacheOp[]) => {
+          for (const op of list) {
+            if (op.op === 'set') d.run('INSERT INTO endgo_cache(key,value,expires_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at', [op.key, op.value, op.expiresAt]);
+            else d.run('DELETE FROM endgo_cache WHERE key = ?', [op.key]);
+          }
+        });
+        tx(ops);
+      } catch (e) {
+        // Still throws, so flush retains pending ops for retry.
+        throw failure('Applying writes to SQLite', e);
+      }
     },
-    async close() { db?.close(); db = undefined; },
+    close() {
+      if (!closing) {
+        closing = (async () => {
+          const inFlight = opening;
+          let toClose = db;
+          db = undefined;
+          if (!toClose && inFlight) {
+            // Close during open: wait for the instance, then close it,
+            // rather than leaking it or leaving `db` pointing at a
+            // closed instance. A failed open has nothing to close.
+            try { toClose = await inFlight; } catch { toClose = undefined; }
+            if (db === toClose) db = undefined;
+            if (opening === inFlight) opening = undefined;
+          }
+          if (toClose) {
+            try {
+              toClose.close();
+            } catch (e) {
+              throw failure('Closing SQLite database', e);
+            }
+          }
+        })().finally(() => { closing = undefined; });
+      }
+      return closing;
+    },
   };
 }
 
@@ -316,6 +504,14 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
     throw new CacheManifestError('persistent: true', `Backing '${backing.kind}' is ${backing.durability}. Declare append-log, SQLite, snapshot-hooks, KV, or Durable Object backing.`);
   }
 
+  // Corrupt-row honesty: only the atomic backing increment fails closed
+  // over a shape-invalid stored row. Every other path reads it as absent
+  // (load/read skip semantics), so a set/increment write may overwrite it.
+  const corruptRowNote = !backing.read
+    ? ''
+    : opts.coherentReads && backing.increment
+      ? '; shape-invalid backing rows fail closed on increment (increment never overwrites them; set still can)'
+      : '; shape-invalid backing rows read as absent and a set/increment may overwrite them';
   const pendingWindow = writePolicy === 'through'
     ? ''
     : `; writePolicy '${writePolicy}' pending window: a locally redeemed/deleted key remains redeemable by another instance until the pending delete flushes (up to flushMs=${flushMs}ms, longer if flush fails/retries) — double-redeem window; use 'through' for single-winner redeem`;
@@ -327,14 +523,14 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
       '); staleness bounded by backing visibility; pending local writes take precedence until flushed'
     : backing.read
       ? 'miss-only read-through: second-instance updates/deletes of already-cached keys may serve stale values on get/getAndDelete and increment may clobber a newer backing counter (lost update), until ttl expiry (unbounded without ttl); declare coherentReads: true for point-read coherence'
-      : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence; increment is per-instance read-modify-write (cross-instance lost update)') + pendingWindow;
+      : 'per-instance only: other instances\' writes are invisible until restart/reload; no cross-instance coherence; increment is per-instance read-modify-write (cross-instance lost update)') + corruptRowNote + pendingWindow;
 
   const mem = await backing.load();
   let pending: CacheOp[] = [];
   // Latest unflushed op per key: pending-aware reads must never resurrect
   // a locally deleted/redeemed key from the backing (review hole 1).
   const pendingByKey = new Map<string, CacheOp>();
-  let timer: any = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let chain: Promise<unknown> = Promise.resolve();
   const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -386,7 +582,7 @@ export async function createCache(opts: CacheOptions): Promise<Cache> {
       // rejection, no silent drop.
       void enqueue(doFlush).catch(() => scheduleFlush());
     }, flushMs);
-    timer.unref?.();
+    unrefTimer(timer);
   };
   const record = async (op: CacheOp, applyToMem: () => void): Promise<void> => {
     if (closed) throw new Error('cache is closed');

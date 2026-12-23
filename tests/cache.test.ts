@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { mkdtempSync, appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -499,21 +500,19 @@ describe('re-review: atomic increment + coherence honesty', () => {
   });
 });
 
-describe('interim suppressed platform-import warning', () => {
-  test('warns once per process per backing kind on first open, not on import/construction', async () => {
+describe('typed platform seams: no interim warning', () => {
+  test('opening append-log and sqlite backings emits no suppressed-import warning', async () => {
     const dir = tmp();
     const script = join(dir, 'warn-probe.ts');
     const cacheModule = join(import.meta.dir, '..', 'src', 'cache.ts');
     writeFileSync(script, `
       import { appendLogBacking, sqliteBacking } from ${JSON.stringify(cacheModule)};
-      const log1 = appendLogBacking(${JSON.stringify(join(dir, 'a.log'))});
-      const log2 = appendLogBacking(${JSON.stringify(join(dir, 'b.log'))});
-      const db1 = sqliteBacking(${JSON.stringify(join(dir, 'a.db'))});
-      const db2 = sqliteBacking(${JSON.stringify(join(dir, 'b.db'))});
+      const log = appendLogBacking(${JSON.stringify(join(dir, 'a.log'))});
+      const db = sqliteBacking(${JSON.stringify(join(dir, 'a.db'))});
       console.log('constructed');
-      await log1.load(); await log1.load(); await log2.load();
-      await db1.load(); await db1.load(); await db2.load();
-      await db1.close?.(); await db2.close?.();
+      await log.load(); await log.load();
+      await db.load(); await db.load();
+      await db.close?.();
       console.log('done');
     `);
     const proc = Bun.spawn(['bun', script], { stdout: 'pipe', stderr: 'pipe' });
@@ -525,16 +524,152 @@ describe('interim suppressed platform-import warning', () => {
     expect(exitCode).toBe(0);
     expect(stdout).toContain('constructed');
     expect(stdout).toContain('done');
-    const warnings = stderr.split('\n').filter(line => line.includes('[endGO] Warning:'));
-    expect(warnings).toHaveLength(2);
-    expect(warnings[0]).toContain("'node:fs/promises'");
-    expect(warnings[1]).toContain("'bun:sqlite'");
-    for (const warning of warnings) {
-      expect(warning).toContain('type-check errors');
-      expect(warning).toContain('ignored/suppressed with @ts-ignore');
-      expect(warning).toContain('potentially meaningful');
-      expect(warning).toContain('Runtime availability is still checked');
-      expect(warning).toContain('fails closed');
+    // The interim @ts-ignore boot warning is gone: typed seams plus scoped
+    // conformance checks replaced the suppressions it announced.
+    expect(stderr).not.toContain('[endGO] Warning:');
+    expect(stderr).not.toContain('@ts-ignore');
+  });
+});
+
+describe('sqlite backing: corrupt row shapes', () => {
+  // Seed a database through the backing (creates the schema), then corrupt
+  // rows directly: BLOB value, TEXT expires_at, NULL key. Column affinity
+  // happily stores all three; none may load as a trusted CacheEntry.
+  async function seededCorruptDb() {
+    const path = join(tmp(), 'cache.db');
+    const seed = sqliteBacking(path);
+    await seed.apply([
+      { op: 'set', key: 'good', value: '1', expiresAt: null },
+      { op: 'set', key: 'counter', value: '5', expiresAt: null },
+    ]);
+    await seed.close?.();
+    const raw = new Database(path);
+    raw.run("INSERT INTO endgo_cache(key, value, expires_at) VALUES('blob-value', X'00FF', NULL)");
+    raw.run("INSERT INTO endgo_cache(key, value, expires_at) VALUES('text-expiry', 'v', 'never')");
+    raw.run("INSERT INTO endgo_cache(key, value, expires_at) VALUES(NULL, 'v', NULL)");
+    raw.run("INSERT INTO endgo_cache(key, value, expires_at) VALUES('blob-counter', X'0102', NULL)");
+    raw.close();
+    return path;
+  }
+
+  test('load skips shape-invalid rows, valid rows still restore', async () => {
+    const backing = sqliteBacking(await seededCorruptDb());
+    const map = await backing.load();
+    expect(map.get('good')).toEqual({ value: '1', expiresAt: null });
+    expect(map.has('blob-value')).toBe(false);
+    expect(map.has('text-expiry')).toBe(false);
+    expect(map.size).toBe(2); // good + counter only
+    await backing.close?.();
+  });
+
+  test('read treats shape-invalid row as absent; take deletes without redeeming it', async () => {
+    const backing = sqliteBacking(await seededCorruptDb());
+    expect(await backing.read!('blob-value')).toBeNull();
+    expect(await backing.read!('text-expiry')).toBeNull();
+    expect(await backing.read!('good')).toEqual({ value: '1', expiresAt: null });
+    expect(await backing.take!('blob-value')).toBeNull();
+    // The corrupt row was deleted by take, not left to be redeemed later.
+    expect(await backing.read!('blob-value')).toBeNull();
+    const map = await backing.load();
+    expect(map.has('blob-value')).toBe(false);
+    await backing.close?.();
+  });
+
+  test('increment fails closed over a shape-invalid row and leaves it untouched', async () => {
+    const path = await seededCorruptDb();
+    const backing = sqliteBacking(path);
+    await expect(backing.increment!('blob-counter', 1, null, now))
+      .rejects.toBeInstanceOf(CacheManifestError);
+    await backing.close?.();
+    const raw = new Database(path);
+    const row = raw.query("SELECT value FROM endgo_cache WHERE key = 'blob-counter'").get() as { value: unknown };
+    expect(row.value).toBeInstanceOf(Uint8Array); // still the original BLOB
+    raw.close();
+    // A valid counter in the same database still increments.
+    const again = sqliteBacking(path);
+    expect(await again.increment!('counter', 2, null, now)).toEqual({ value: '7', expiresAt: null });
+    await again.close?.();
+  });
+});
+
+describe('sqlite backing: corrupt-row increment honesty by mode', () => {
+  // Only the backing-level atomic increment (the coherentReads path)
+  // fails closed over a shape-invalid row. The default miss-only
+  // increment keeps its declared stale-base semantics and treats the
+  // corrupt row as absent, so its write may overwrite it. Both are
+  // declared in manifest().coherence; changing the default is an open
+  // decision, pinned here so it cannot change silently.
+  async function seededBlobCounter() {
+    const path = join(tmp(), 'cache.db');
+    const seed = sqliteBacking(path);
+    await seed.load();
+    await seed.close?.();
+    const raw = new Database(path);
+    raw.run("INSERT INTO endgo_cache(key, value, expires_at) VALUES('n', X'0102', NULL)");
+    raw.close();
+    return path;
+  }
+
+  test('coherent increment fails closed over corrupt row, row untouched', async () => {
+    const path = await seededBlobCounter();
+    const c = await createCache({ backing: sqliteBacking(path), coherentReads: true, now: clock });
+    expect(c.manifest().coherence).toContain('fail closed on increment');
+    await expect(c.increment('n')).rejects.toBeInstanceOf(CacheManifestError);
+    await c.close();
+    const raw = new Database(path);
+    const row = raw.query("SELECT value FROM endgo_cache WHERE key = 'n'").get() as { value: unknown };
+    expect(row.value).toBeInstanceOf(Uint8Array);
+    raw.close();
+  });
+
+  test('declared: non-coherent increment treats corrupt row as absent and overwrites it', async () => {
+    const path = await seededBlobCounter();
+    const c = await createCache({ backing: sqliteBacking(path), now: clock });
+    expect(c.manifest().coherence).toContain('read as absent');
+    expect(c.manifest().coherence).toContain('may overwrite');
+    expect(await c.increment('n')).toBe(1); // base 0: corrupt row read as absent
+    expect(await c.get('n')).toBe('1');
+    await c.close();
+    const raw = new Database(path);
+    const row = raw.query("SELECT value FROM endgo_cache WHERE key = 'n'").get() as { value: unknown };
+    expect(row.value).toBe('1'); // overwritten, as declared
+    raw.close();
+  });
+});
+
+describe('sqlite backing: open/schema failure wording', () => {
+  test('alien schema (missing column) fails load as CacheManifestError, not raw driver error', async () => {
+    const path = join(tmp(), 'cache.db');
+    const raw = new Database(path);
+    raw.run('CREATE TABLE endgo_cache (key TEXT PRIMARY KEY)');
+    raw.close();
+    const backing = sqliteBacking(path);
+    await expect(backing.load()).rejects.toBeInstanceOf(CacheManifestError);
+    await backing.close?.();
+  });
+
+  test('unopenable path is an open failure, not a shape mismatch', async () => {
+    const backing = sqliteBacking(join(tmp(), 'no-such-dir', 'cache.db'));
+    try {
+      await backing.load();
+      throw new Error('load should have rejected');
+    } catch (e: any) {
+      expect(e).toBeInstanceOf(CacheManifestError);
+      expect(e.message).toContain('opening');
+      expect(e.message).not.toContain('shape mismatch');
     }
+    await backing.close?.();
+  });
+
+  test('concurrent load/apply on one backing share the instance and persist', async () => {
+    const path = join(tmp(), 'cache.db');
+    const backing = sqliteBacking(path);
+    const maps = await Promise.all([backing.load(), backing.load(), backing.load()]);
+    expect(maps.every(m => m.size === 0)).toBe(true);
+    await backing.apply([{ op: 'set', key: 'a', value: '1', expiresAt: null }]);
+    await Promise.all([backing.close?.(), backing.close?.()]);
+    const reopened = sqliteBacking(path);
+    expect((await reopened.load()).get('a')).toEqual({ value: '1', expiresAt: null });
+    await reopened.close?.();
   });
 });
