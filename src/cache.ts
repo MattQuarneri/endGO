@@ -53,11 +53,33 @@ export function noneBacking(): CacheBacking {
   };
 }
 
+// Interim portability warning: the two guarded platform imports below use
+// @ts-ignore until scoped typed-import conformance checks replace the
+// suppressions. Warn once per process per backing kind (not per instance or
+// operation) when such a backing is first opened.
+const warnedSuppressedPlatformImports = new Set<string>();
+function warnSuppressedPlatformImport(kind: string, specifier: string): void {
+  if (warnedSuppressedPlatformImports.has(kind)) return;
+  warnedSuppressedPlatformImports.add(kind);
+  console.warn(
+    `[endGO] Warning: type-check errors for the guarded platform import '${specifier}' ` +
+    `(${kind} cache backing) are being ignored/suppressed with @ts-ignore and may be ` +
+    `potentially meaningful. Runtime availability is still checked, and this backing ` +
+    `fails closed if the platform module is unavailable.`,
+  );
+}
+
 export function appendLogBacking(path: string): CacheBacking {
   let fs: any;
-  const getFs = async () => fs ??= await import('node:fs/promises').catch(() => {
-    throw new CacheManifestError('append-log persistence', 'node:fs is unavailable on this runtime; use KV/Durable Object/snapshot backing.');
-  });
+  const getFs = async () => {
+    if (fs) return fs;
+    warnSuppressedPlatformImport('append-log', 'node:fs/promises');
+    // @ts-ignore — interim: generic core has no Node types; scoped typed-import conformance is the replacement. Runtime import is guarded and fails closed below.
+    fs = await import('node:fs/promises').catch(() => {
+      throw new CacheManifestError('append-log persistence', 'node:fs is unavailable on this runtime; use KV/Durable Object/snapshot backing.');
+    });
+    return fs;
+  };
   return {
     kind: 'append-log', persistent: true, fast: true,
     durability: 'append-log replay on boot; torn final record discarded',
@@ -108,6 +130,8 @@ export function sqliteBacking(path: string): CacheBacking {
     if (db) return db;
     let Database: any;
     try {
+      warnSuppressedPlatformImport('sqlite', 'bun:sqlite');
+      // @ts-ignore — interim: generic core has no Bun types; scoped typed-import conformance is the replacement. Runtime import is guarded and fails closed below.
       ({ Database } = await import('bun:sqlite'));
     } catch {
       throw new CacheManifestError('SQLite persistence', 'bun:sqlite is unavailable on this runtime; run on Bun/cloudland or declare KV/D1/snapshot backing.');

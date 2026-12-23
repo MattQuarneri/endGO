@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { mkdtempSync, appendFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -496,5 +496,45 @@ describe('re-review: atomic increment + coherence honesty', () => {
     const c = await createCache({ backing: backing as never, coherentReads: true, now: clock });
     expect(c.manifest().coherence).toContain('lost-update');
     await c.close();
+  });
+});
+
+describe('interim suppressed platform-import warning', () => {
+  test('warns once per process per backing kind on first open, not on import/construction', async () => {
+    const dir = tmp();
+    const script = join(dir, 'warn-probe.ts');
+    const cacheModule = join(import.meta.dir, '..', 'src', 'cache.ts');
+    writeFileSync(script, `
+      import { appendLogBacking, sqliteBacking } from ${JSON.stringify(cacheModule)};
+      const log1 = appendLogBacking(${JSON.stringify(join(dir, 'a.log'))});
+      const log2 = appendLogBacking(${JSON.stringify(join(dir, 'b.log'))});
+      const db1 = sqliteBacking(${JSON.stringify(join(dir, 'a.db'))});
+      const db2 = sqliteBacking(${JSON.stringify(join(dir, 'b.db'))});
+      console.log('constructed');
+      await log1.load(); await log1.load(); await log2.load();
+      await db1.load(); await db1.load(); await db2.load();
+      await db1.close?.(); await db2.close?.();
+      console.log('done');
+    `);
+    const proc = Bun.spawn(['bun', script], { stdout: 'pipe', stderr: 'pipe' });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain('constructed');
+    expect(stdout).toContain('done');
+    const warnings = stderr.split('\n').filter(line => line.includes('[endGO] Warning:'));
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("'node:fs/promises'");
+    expect(warnings[1]).toContain("'bun:sqlite'");
+    for (const warning of warnings) {
+      expect(warning).toContain('type-check errors');
+      expect(warning).toContain('ignored/suppressed with @ts-ignore');
+      expect(warning).toContain('potentially meaningful');
+      expect(warning).toContain('Runtime availability is still checked');
+      expect(warning).toContain('fails closed');
+    }
   });
 });
