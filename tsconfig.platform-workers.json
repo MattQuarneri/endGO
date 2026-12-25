@@ -1,0 +1,26 @@
+{
+  // Scoped Workers conformance program: real @cloudflare/workers-types,
+  // no stub "paths", no DOM lib. Type-checks only
+  // type-tests/platform-workers.ts and what it imports (the Cloudflare
+  // adapter) — never the whole core, never emits.
+    "compilerOptions": {
+        "declaration": false,
+        "declarationMap": false,
+        "lib": [
+            "ES2022"
+        ],
+        "noEmit": true,
+        "outDir": "dist-platform-check",
+        "paths": {},
+        "rootDir": ".",
+        "sourceMap": false,
+        "types": [
+            "@cloudflare/workers-types"
+        ]
+    },
+    "exclude": [],
+    "extends": "./tsconfig.json",
+    "include": [
+        "type-tests/platform-workers.ts"
+    ]
+}

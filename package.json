@@ -81,13 +81,15 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "check:platform-node": "tsc -p tsconfig.platform-node.json",
     "check:platform-bun": "tsc -p tsconfig.platform-bun.json",
-    "check:all": "npm run check && npm run check:platform-node && npm run check:platform-bun",
+    "check:platform-workers": "tsc -p tsconfig.platform-workers.json",
+    "check:all": "npm run check && npm run check:platform-node && npm run check:platform-bun && npm run check:platform-workers",
     "dev:storage": "bun examples/portable-storage/local.ts",
     "smoke:package": "node examples/package-consumer/verify.mjs",
     "test": "bun test",
     "test:worker": "npm --prefix platforms/cloudflare run test:worker"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
     "typescript": "^5.9.3"

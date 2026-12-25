@@ -412,8 +412,9 @@ export function normalizeShape(declaration: ShapeDeclaration): Shape {
 
 function enabled(fields: Fields): boolean { return fields === true || Array.isArray(fields) && fields.length > 0; }
 function uid(): string {
-  if (!globalThis.crypto?.randomUUID) throw new Error("Supply CloudOptions.id when crypto.randomUUID is unavailable");
-  return globalThis.crypto.randomUUID();
+  const cryptoLike = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (!cryptoLike?.randomUUID) throw new Error("Supply CloudOptions.id when crypto.randomUUID is unavailable");
+  return cryptoLike.randomUUID();
 }
 export interface CloudOptions {
   adapter?: CloudAdapter;

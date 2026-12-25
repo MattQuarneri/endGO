@@ -69,7 +69,7 @@ export interface VectorizeMatchLike {
   metadata?: Record<string, unknown>;
 }
 export interface VectorizeIndexLike {
-  upsert(vectors: readonly {
+  upsert(vectors: {
     id: string;
     values: number[] | Float32Array | Float64Array;
     namespace?: string;
@@ -95,6 +95,12 @@ export interface WorkflowLike<Params = unknown> {
 export interface CloudObjectStubLike {
   run(plan: CloudPlan): Promise<unknown>;
 }
+/**
+ * The Durable Object class must expose `run(plan)` via RPC; a plain
+ * DurableObjectNamespace stub is not assignable. In Workers types this
+ * is `DurableObjectNamespace<YourObjectClass>` where the class
+ * implements CloudObjectStubLike.
+ */
 export interface DurableObjectNamespaceLike {
   getByName(name: string): CloudObjectStubLike;
 }

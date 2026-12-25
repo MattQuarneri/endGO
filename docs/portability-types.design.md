@@ -14,8 +14,8 @@ Node, Deno — but none of them is allowed to type the core:
   no platform type package is loaded, so core code cannot accidentally
   depend on Node, Bun, Deno, or Workers globals. A stray `process` or
   `Bun` reference in core fails `npm run check`. Root package stays at
-  zero runtime `dependencies`/`peerDependencies`; `@types/node` and
-  `@types/bun` are devDependencies only, and the published `.d.ts` files
+  zero runtime `dependencies`/`peerDependencies`; `@types/node`,
+  `@types/bun`, and `@cloudflare/workers-types` are devDependencies only, and the published `.d.ts` files
   contain no `node:`/`bun:`/`@types` references.
 - **Platform seams are endGO-owned structural interfaces**
   (`src/platform/seams.ts`): the small slices of host surface the core
@@ -38,12 +38,19 @@ Node, Deno — but none of them is allowed to type the core:
   fs/promises and http types are assignable to the seams;
   `type-tests/platform-bun.ts` (`tsconfig.platform-bun.json`,
   `types: ["bun"]`) asserts the real Bun sqlite and `Bun.serve` types
-  are. Each program includes only its type-test file and what it imports
+  are; `type-tests/platform-workers.ts`
+  (`tsconfig.platform-workers.json`,
+  `types: ["@cloudflare/workers-types"]`) asserts the real Workers
+  bindings (D1, KV, R2, Vectorize, Workers AI, Queue, Workflow, and an
+  RPC-typed Durable Object namespace whose class exposes `run(plan)`)
+  are assignable to the adapter's structural `*Like` interfaces. Each
+  program includes only its type-test file and what it imports
   (seams + that runtime's adapter), is `noEmit`, and ships nothing.
-  Loading both type packages into one program is exactly what caused the
-  adapter/`File` collisions this design replaces. Run them with
-  `npm run check:platform-node`, `npm run check:platform-bun`, or
-  `npm run check:all` (core + both).
+  Loading multiple platform type packages into one program is exactly
+  what caused the adapter/`File` collisions this design replaces. Run
+  them with `npm run check:platform-node`,
+  `npm run check:platform-bun`, `npm run check:platform-workers`, or
+  `npm run check:all` (core + all three).
 - **Types are claims; runtime shape is proven.** Every dynamically loaded
   host module (and the SQLite instance, the http module at `serveNode`
   entry, the Bun global at `serveBun` entry) is shape-validated by the
@@ -87,7 +94,7 @@ Node, Deno — but none of them is allowed to type the core:
 | Node | web-standard core | fs/promises append-log; http adapter | fs + http seams vs `@types/node` (`check:platform-node`) | SQLite backing is Bun-driver only; on Node it fails closed at open — declare append-log/snapshot/KV-class backing |
 | Bun | web-standard core | sqlite backing; `Bun.serve` adapter; fs/promises append-log also works via Node-compat | sqlite + serve seams vs `@types/bun` (`check:platform-bun`); fs seam checked under Node types, exercised at runtime under Bun by the test suite | — |
 | Deno | web-standard core | append-log via Deno's `node:` compat where available (probed at open, fails closed otherwise) | nothing Deno-specific is type-checked yet | No Deno type package / conformance program: adding one cleanly needs its own scoped program (Deno types also redeclare web globals). Next step if Deno becomes a first-class target. SQLite backing unavailable (no `bun:sqlite`); fails closed |
-| Cloudflare Workers | web-standard core (`fetch` handler) | none of fs/sqlite/http-server; KV/D1/Durable Object/snapshot-hooks backings | core compiles with no Workers globals, so nothing Workers-specific can leak in | No Workers type conformance program; fs/sqlite backings fail closed at open by design — persistence is KV/D1/DO/snapshot hooks, per the capability manifest |
+| Cloudflare Workers | web-standard core (`fetch` handler) | none of fs/sqlite/http-server; KV/D1/Durable Object/snapshot-hooks backings | D1/KV/R2/Vectorize/AI/Queue/Workflow/RPC-DO bindings vs `@cloudflare/workers-types` (`check:platform-workers`); core compiles with no Workers globals, so nothing Workers-specific can leak in | fs/sqlite backings fail closed at open by design — persistence is KV/D1/DO/snapshot hooks, per the capability manifest. Durable Object class must expose `run(plan)` via RPC |
 
 ## Adding a platform seam
 
