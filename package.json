@@ -43,6 +43,10 @@
       "types": "./dist/adapters/cloudland.d.ts",
       "import": "./dist/adapters/cloudland.js"
     },
+    "./adapters/deno": {
+      "types": "./dist/adapters/deno.d.ts",
+      "import": "./dist/adapters/deno.js"
+    },
     "./adapters/node": {
       "types": "./dist/adapters/node.d.ts",
       "import": "./dist/adapters/node.js"
@@ -82,7 +86,8 @@
     "check:platform-node": "tsc -p tsconfig.platform-node.json",
     "check:platform-bun": "tsc -p tsconfig.platform-bun.json",
     "check:platform-workers": "tsc -p tsconfig.platform-workers.json",
-    "check:all": "npm run check && npm run check:platform-node && npm run check:platform-bun && npm run check:platform-workers",
+    "check:platform-deno": "deno check --sloppy-imports type-tests/platform-deno.ts",
+    "check:all": "npm run check && npm run check:platform-node && npm run check:platform-bun && npm run check:platform-workers && npm run check:platform-deno",
     "dev:storage": "bun examples/portable-storage/local.ts",
     "smoke:package": "node examples/package-consumer/verify.mjs",
     "test": "bun test",
@@ -92,6 +97,7 @@
     "@cloudflare/workers-types": "^5.20261223.1",
     "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
+    "deno": "^2.9.10",
     "typescript": "^5.9.3"
   }
 }

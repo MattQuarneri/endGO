@@ -130,10 +130,21 @@ export default app;
 For session authentication middleware, see the runnable [Better Auth example](./examples/better-auth/README.md).
 Before publishing, run the [package consumer smoke demo](./examples/package-consumer/README.md) against a packed tarball.
 
-### Cloudflare Workers / Fastly Compute / Deno
-`app.fetch` is bound as an arrow property, so `export default app` (or `Deno.serve(app.fetch)`) preserves `this` and isolates per-request `env` and `ExecutionContext`.
+### Cloudflare Workers
+`app.fetch` is bound as an arrow property, so `export default app` preserves `this` and isolates per-request `env` and `ExecutionContext`.
 
-**Quick Start:** See [platforms/cloudflare/](./platforms/cloudflare/) and [platforms/fastly/](./platforms/fastly/) for ready-to-deploy configurations.
+**Quick Start:** See [platforms/cloudflare/](./platforms/cloudflare/) for a ready-to-deploy configuration.
+
+### Deno
+Deno passes per-request handler info (`remoteAddr`, `completed`) where `app.fetch` expects `workerEnv`, so `Deno.serve(app.fetch)` does not type-check. Use the adapter, which keeps handler info out of `server.env`:
+```ts
+import { serveDeno } from 'endGO/adapters/deno';
+serveDeno(app, { port: 3000 });
+
+// Or, for Deno Deploy's default-export shape:
+import { denoFetchHandler } from 'endGO/adapters/deno';
+export default { fetch: denoFetchHandler(app) };
+```
 
 ### Bun
 ```ts
@@ -162,7 +173,7 @@ endGO includes pre-configured launch scripts and boilerplate for rapid deploymen
 |----------|------|--------|
 | **Cloudflare Workers** | [platforms/cloudflare/](./platforms/cloudflare/) | ✅ Ready |
 | **Fastly Compute** | [platforms/fastly/](./platforms/fastly/) | ✅ Ready |
-| Deno Deploy | Use `.fetch` directly | ✅ Supported |
+| Deno / Deno Deploy | Use `serveDeno()` / `denoFetchHandler()` adapter | ✅ Supported |
 | Bun | Use `app.listen()` or `serveBun()` | ✅ Supported |
 | Node.js | Use `serveNode()` adapter | ✅ Supported |
 

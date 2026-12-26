@@ -150,6 +150,54 @@ export interface BunGlobalLike {
 }
 
 // ---------------------------------------------------------------------------
+// Serve seam (Deno adapter)
+// ---------------------------------------------------------------------------
+
+export interface DenoRemoteAddrLike {
+  transport?: string;
+  hostname?: string;
+  port?: number;
+  path?: string;
+}
+
+export interface DenoServeHandlerInfoLike {
+  remoteAddr?: DenoRemoteAddrLike;
+  completed?: Promise<void>;
+}
+
+export type DenoServeHandlerLike = (
+  req: Request,
+  info: DenoServeHandlerInfoLike,
+) => Response | Promise<Response>;
+
+export interface DenoServeOptionsLike {
+  port?: number;
+  hostname?: string;
+  signal?: AbortSignal;
+  onListen?: (addr: DenoRemoteAddrLike) => void;
+  reusePort?: boolean;
+}
+
+export interface DenoServerLike {
+  addr?: DenoRemoteAddrLike;
+  finished: Promise<void>;
+  shutdown: () => Promise<void>;
+  ref?: () => void;
+  unref?: () => void;
+}
+
+// Deno.serve takes either a bare handler or one options object carrying
+// the handler; there is no (handler, options) form — a second argument
+// is silently ignored by the runtime, so the seam does not offer it.
+export type DenoServeLike = (
+  options: DenoServeOptionsLike & { handler: DenoServeHandlerLike },
+) => DenoServerLike;
+
+export interface DenoGlobalLike {
+  serve: DenoServeLike;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime shape validation
 //
 // Types alone cannot prove a dynamically imported module is what the seam
@@ -415,6 +463,29 @@ export function validateBunGlobal(value: unknown): BunGlobalLike {
         throw shapeError(label, `expected numeric or undefined port, got ${describe(port)}`);
       }
       return server as BunServerLike;
+    },
+  };
+}
+
+export function validateDenoGlobal(value: unknown): DenoGlobalLike {
+  const fns = captureFunctions(value, 'Deno global', ['serve']);
+  const serve = fns.serve as (
+    this: unknown,
+    options: DenoServeOptionsLike & { handler: DenoServeHandlerLike },
+  ) => unknown;
+  return {
+    serve: (options) => {
+      const server: unknown = serve.call(value, options);
+      const label = 'Deno.serve() result';
+      captureFunctions(server, label, ['shutdown']);
+      let finished: unknown;
+      try {
+        finished = (server as Record<string, unknown>).finished;
+      } catch (e) {
+        throw shapeError(label, `reading 'finished' threw (${errorDetail(e)})`);
+      }
+      requireThenable(finished, `${label} finished`);
+      return server as DenoServerLike;
     },
   };
 }
