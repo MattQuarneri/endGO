@@ -135,6 +135,14 @@ Before publishing, run the [package consumer smoke demo](./examples/package-cons
 
 **Quick Start:** See [platforms/cloudflare/](./platforms/cloudflare/) for a ready-to-deploy configuration.
 
+### Fastly Compute
+Fastly dispatches a `fetch` event rather than using the modules-style default export, so `export default app` receives no requests there. Use the adapter:
+```ts
+import { serveFastly } from 'endGO/adapters/fastly';
+serveFastly(app);
+```
+See [platforms/fastly/](./platforms/fastly/) for the example service (adapter dispatch is tested locally; a Fastly CLI build/deploy has not been run from this repo yet).
+
 ### Deno
 Deno passes per-request handler info (`remoteAddr`, `completed`) where `app.fetch` expects `workerEnv`, so `Deno.serve(app.fetch)` does not type-check. Use the adapter, which keeps handler info out of `server.env`:
 ```ts
@@ -172,7 +180,7 @@ endGO includes pre-configured launch scripts and boilerplate for rapid deploymen
 | Platform | Path | Status |
 |----------|------|--------|
 | **Cloudflare Workers** | [platforms/cloudflare/](./platforms/cloudflare/) | ✅ Ready |
-| **Fastly Compute** | [platforms/fastly/](./platforms/fastly/) | ✅ Ready |
+| **Fastly Compute** | [platforms/fastly/](./platforms/fastly/) | 🧪 Adapter + example; CLI build/deploy unverified |
 | Deno / Deno Deploy | Use `serveDeno()` / `denoFetchHandler()` adapter | ✅ Supported |
 | Bun | Use `app.listen()` or `serveBun()` | ✅ Supported |
 | Node.js | Use `serveNode()` adapter | ✅ Supported |

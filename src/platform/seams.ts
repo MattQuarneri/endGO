@@ -198,6 +198,23 @@ export interface DenoGlobalLike {
 }
 
 // ---------------------------------------------------------------------------
+// Fetch-event seam (Fastly adapter)
+// ---------------------------------------------------------------------------
+
+export interface FastlyFetchEventLike {
+  request: Request;
+  respondWith: (response: Response | Promise<Response>) => void;
+  waitUntil: (promise: Promise<unknown>) => void;
+  client?: { address?: string };
+}
+
+export type FastlyFetchListenerLike = (event: FastlyFetchEventLike) => void;
+
+export interface FastlyGlobalLike {
+  addEventListener: (type: 'fetch', listener: FastlyFetchListenerLike) => void;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime shape validation
 //
 // Types alone cannot prove a dynamically imported module is what the seam
@@ -486,6 +503,50 @@ export function validateDenoGlobal(value: unknown): DenoGlobalLike {
       }
       requireThenable(finished, `${label} finished`);
       return server as DenoServerLike;
+    },
+  };
+}
+
+export function validateFastlyGlobal(value: unknown): FastlyGlobalLike {
+  const fns = captureFunctions(value, 'Fastly global', ['addEventListener']);
+  const addEventListener = fns.addEventListener as (
+    this: unknown,
+    type: 'fetch',
+    listener: FastlyFetchListenerLike,
+  ) => unknown;
+  return {
+    addEventListener: (type, listener) => {
+      addEventListener.call(value, type, listener);
+    },
+  };
+}
+
+/**
+ * Validate a dispatched fetch event before the adapter trusts it: a
+ * request object plus callable respondWith/waitUntil, captured once and
+ * bound to the event so per-call getter swaps cannot redirect them.
+ */
+export function validateFastlyFetchEvent(event: unknown): FastlyFetchEventLike {
+  const label = 'Fastly fetch event';
+  const fns = captureFunctions(event, label, ['respondWith', 'waitUntil']);
+  let request: unknown;
+  try {
+    request = (event as Record<string, unknown>).request;
+  } catch (e) {
+    throw shapeError(label, `reading 'request' threw (${errorDetail(e)})`);
+  }
+  if (!isRecord(request) || typeof (request as { url?: unknown }).url !== 'string') {
+    throw shapeError(label, `expected a Request, got ${describe(request)}`);
+  }
+  const respondWith = fns.respondWith as (this: unknown, r: Response | Promise<Response>) => unknown;
+  const waitUntil = fns.waitUntil as (this: unknown, p: Promise<unknown>) => unknown;
+  return {
+    request: request as unknown as Request,
+    respondWith: (response) => {
+      respondWith.call(event, response);
+    },
+    waitUntil: (promise) => {
+      waitUntil.call(event, promise);
     },
   };
 }

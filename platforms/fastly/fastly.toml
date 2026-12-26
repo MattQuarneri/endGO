@@ -1,33 +1,20 @@
+# Fastly Compute service manifest.
+# Reference: https://www.fastly.com/documentation/reference/compute/fastly-toml/
+manifest_version = 3
 name = "endgo-fastly-app"
-description = "endGO application deployed to Fastly Compute@Edge"
-language = "javascript"
+description = "endGO application deployed to Fastly Compute"
 authors = ["you@example.com"]
+language = "javascript"
 
-[build]
-# Backends (origins) your Compute@Edge service can talk to
-backends = [
-  # Example:
-  # { name = "api_origin", address = "api.example.com", port = 443 }
-]
+[scripts]
+# Produces bin/main.wasm (bundle with esbuild, compile with
+# js-compute-runtime from @fastly/js-compute).
+build = "npm run build"
 
-# Dictionary stores for configuration and key-value storage
-# [[dictionaries]]
-# name = "config"
-# file = "dictionaries/config.json"
-
-# Uncomment to enable secrets management
-# [env.production]
-# secrets_stores = ["my-secrets"]
-
-[env.production]
-name = "production"
-# backends = [...]
-# Add production-specific configuration
-
-[env.staging]
-name = "staging"
-# backends = [...]
-# Add staging-specific configuration
-
-# Source path
-source = "dist/index.js"
+# Local development server backends (origins outbound fetch() may call).
+# Outbound fetch on Fastly must target a declared backend; this example
+# declares none, which is fine for /health and /api/echo.
+# [local_server]
+#   [local_server.backends]
+#     [local_server.backends.api_origin]
+#       url = "https://api.example.com"

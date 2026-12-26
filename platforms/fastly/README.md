@@ -1,116 +1,52 @@
 # Fastly Compute Deployment
 
-Deploy your endGO app to Fastly Compute@Edge in minutes.
+Deploy your endGO app to Fastly Compute. The entry point registers a
+fetch-event listener via `serveFastly` from `endgo/adapters/fastly` —
+Fastly does not use the modules-style `export default app`, so a
+default export would receive no requests.
+
+> Status: the adapter and this example's manifest/build shape are
+> corrected and dispatch-tested locally; a Fastly CLI build/deploy has
+> not been run from this repo yet, so treat the deploy path as
+> unverified until `fastly compute serve` / `publish` is exercised.
 
 ## Prerequisites
 
 - Node.js 18+
-- A Fastly account (free tier works)
-- `@fastly/cli` (Fastly CLI)
+- A Fastly account
+- The Fastly CLI (`fastly`), authenticated with `fastly auth`
 
 ## Setup
 
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
-
-2. **Authenticate with Fastly:**
-   ```bash
-   fastly auth
-   ```
-
-3. **Update `fastly.toml`:**
-   - Change `name` to your project name
-   - Add your backends (origin servers) as needed
-   - Configure dictionaries for key-value storage
+1. **Install dependencies:** `npm install`
+2. **Update `fastly.toml`:** set `name`/`authors`; declare local-server
+   backends if the app makes outbound `fetch()` calls (on Fastly,
+   outbound fetch must target a declared backend — this example
+   declares none, which is fine for `/health` and `/api/echo`).
 
 ## Development
 
 ```bash
-# Run local development server
-npm run dev
-
-# Type-check
-npm run check
+npm run check   # type-check
+npm run dev     # fastly compute serve (local dev server)
+npm run build   # esbuild bundle + js-compute-runtime -> bin/main.wasm
 ```
 
 ## Deployment
 
 ```bash
-# Build and deploy to Fastly
-npm run deploy
-
-# Deploy to a specific service
-fastly compute deploy --service-id=your-service-id
+npm run deploy  # fastly compute publish (builds via [scripts] build)
 ```
 
-## Environment Variables & Secrets
+## Config and secrets
 
-Add to `fastly.toml`:
-
-```toml
-[build]
-backends = [
-  { name = "origin", address = "api.example.com", port = 443 }
-]
-
-[[dictionaries]]
-name = "config"
-file = "dictionaries/config.json"
-```
-
-Access in your app:
-
-```ts
-app.end('/config', async ({ server }) => {
-  const config = server.env.CONFIG; // Dictionary binding
-  // Use Dictionary API
-  server.reply(200, { config: {} });
-});
-```
+Fastly config/secret stores are read through `@fastly/js-compute`
+(`ConfigStore`, `SecretStore`), not injected as env bindings. Values
+you want in `server.env` must be passed explicitly:
+`serveFastly(app, { ... })`.
 
 ## Monitoring
 
-View logs:
-
 ```bash
 fastly log tail
-```
-
-View in Fastly dashboard:
-- Services → Your Service → Logs
-- Real-time analytics and metrics
-
-## Backends (Origins)
-
-Configure in `fastly.toml`:
-
-```toml
-[build]
-backends = [
-  { name = "origin", address = "api.example.com", port = 443 }
-]
-```
-
-Or add via CLI:
-
-```bash
-fastly backend create --service-id=your-service-id
-```
-
-## Routing
-
-Deploy to a Fastly domain:
-- Deploy to `https://your-service.edgecompute.app`
-- Attach to custom domain via Fastly dashboard
-
-Or use as origin for your own domain via Fastly edge.
-
-## Secrets Management
-
-Store sensitive values using Fastly's object store or pass via environment:
-
-```bash
-fastly secret store create --service-id=your-service-id --name=API_KEY
 ```

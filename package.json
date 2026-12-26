@@ -47,6 +47,10 @@
       "types": "./dist/adapters/deno.d.ts",
       "import": "./dist/adapters/deno.js"
     },
+    "./adapters/fastly": {
+      "types": "./dist/adapters/fastly.d.ts",
+      "import": "./dist/adapters/fastly.js"
+    },
     "./adapters/node": {
       "types": "./dist/adapters/node.d.ts",
       "import": "./dist/adapters/node.js"

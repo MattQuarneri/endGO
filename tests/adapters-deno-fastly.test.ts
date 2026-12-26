@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { endGO, type endGOLogger } from '../src/index.ts';
 import { denoFetchHandler, serveDeno } from '../src/adapters/deno.ts';
+import { fastlyFetchListener, serveFastly } from '../src/adapters/fastly.ts';
 import {
   validateDenoGlobal,
+  validateFastlyFetchEvent,
+  validateFastlyGlobal,
 } from '../src/platform/seams.ts';
 
 const silentLogger: endGOLogger = {
@@ -127,5 +130,106 @@ describe('serveDeno adapter', () => {
   test('validateDenoGlobal rejects partials', () => {
     expect(() => validateDenoGlobal(undefined)).toThrow(TypeError);
     expect(() => validateDenoGlobal({})).toThrow(/serve/);
+  });
+});
+
+describe('serveFastly adapter', () => {
+  function fakeEvent(url = 'https://example.com/health') {
+    const waited: Promise<unknown>[] = [];
+    let responded: Promise<Response> | undefined;
+    const event = {
+      request: new Request(url),
+      client: { address: '203.0.113.7' },
+      respondWith: (r: Response | Promise<Response>) => {
+        responded = Promise.resolve(r);
+      },
+      waitUntil: (p: Promise<unknown>) => {
+        waited.push(p);
+      },
+    };
+    return { event, waited, response: () => responded };
+  }
+
+  test('listener respondWiths the app response, env unpolluted', async () => {
+    const app = healthApp();
+    const listener = fastlyFetchListener(app);
+    const { event, response } = fakeEvent();
+    listener(event as never);
+    const res = await response()!;
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status: string; envKeys: string[] };
+    expect(body.status).toBe('ok');
+    expect(body.envKeys).toEqual([]);
+  });
+
+  test('waitUntil is forwarded to the event', async () => {
+    let backgroundRan = false;
+    const app = {
+      fetch: async (_req: Request, _env?: unknown, ctx?: { waitUntil: (p: Promise<unknown>) => void }) => {
+        ctx?.waitUntil(
+          Promise.resolve().then(() => {
+            backgroundRan = true;
+          }),
+        );
+        return new Response('ok');
+      },
+    };
+    const listener = fastlyFetchListener(app);
+    const { event, waited, response } = fakeEvent('https://example.com/');
+    listener(event as never);
+    await response()!;
+    expect(waited.length).toBe(1);
+    await waited[0];
+    expect(backgroundRan).toBe(true);
+  });
+
+  test('serveFastly registers exactly one fetch listener with the host', async () => {
+    const app = healthApp();
+    const registrations: Array<[string, unknown]> = [];
+    const fakeAddEventListener = (type: string, listener: unknown) => {
+      registrations.push([type, listener]);
+    };
+    withGlobal('addEventListener', fakeAddEventListener, () => {
+      serveFastly(app);
+      expect(registrations.length).toBe(1);
+      expect(registrations[0][0]).toBe('fetch');
+      // Second registration on the same host is refused, not double-dispatched.
+      expect(() => serveFastly(app)).toThrow(/already called/);
+      expect(registrations.length).toBe(1);
+    });
+    const { event, response } = fakeEvent();
+    (registrations[0][1] as Function)(event);
+    expect((await response()!).status).toBe(200);
+  });
+
+  test('serveFastly fails closed when no addEventListener host exists', () => {
+    const app = healthApp();
+    withGlobal('addEventListener', undefined, () => {
+      expect(() => serveFastly(app)).toThrow(/Fastly Compute runtime is not available/);
+    });
+    withGlobal('addEventListener', 'nope', () => {
+      expect(() => serveFastly(app)).toThrow(/Fastly Compute runtime is not available/);
+    });
+  });
+
+  test('misshapen dispatched event fails closed instead of being trusted', () => {
+    const app = healthApp();
+    const listener = fastlyFetchListener(app);
+    expect(() => listener({} as never)).toThrow(/shape mismatch/);
+    expect(() =>
+      listener({ request: new Request('https://example.com/') } as never),
+    ).toThrow(/respondWith/);
+    expect(() =>
+      listener({
+        request: 'not-a-request',
+        respondWith: () => {},
+        waitUntil: () => {},
+      } as never),
+    ).toThrow(/expected a Request/);
+  });
+
+  test('validateFastlyGlobal / validateFastlyFetchEvent reject partials', () => {
+    expect(() => validateFastlyGlobal({})).toThrow(/addEventListener/);
+    expect(() => validateFastlyFetchEvent(null)).toThrow(TypeError);
   });
 });

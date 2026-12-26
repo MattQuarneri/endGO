@@ -1,4 +1,5 @@
 import { endGO } from 'endgo';
+import { serveFastly } from 'endgo/adapters/fastly';
 
 type Env = {
   // Add your Fastly bindings here
@@ -39,4 +40,7 @@ app.end('/api/echo', {
   },
 });
 
-export default app;
+// Fastly Compute dispatches a fetch event; it does not use the
+// modules-style default export, so `export default app` would receive
+// no requests. serveFastly registers the fetch listener.
+serveFastly(app);

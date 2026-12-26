@@ -2,19 +2,20 @@
   "name": "endgo-fastly",
   "version": "1.0.0",
   "type": "module",
-  "description": "endGO application deployed to Fastly Compute@Edge",
+  "description": "endGO application deployed to Fastly Compute",
   "main": "./dist/index.js",
   "scripts": {
     "dev": "fastly compute serve",
-    "build": "tsc -p tsconfig.json",
-    "deploy": "npm run build && fastly compute deploy",
+    "build": "esbuild src/index.ts --bundle --format=esm --outfile=dist/index.js && js-compute-runtime dist/index.js bin/main.wasm",
+    "deploy": "fastly compute publish",
     "check": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "endgo": "^0.1.0"
+    "endgo": "^1.0.0"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@fastly/js-compute": "^4.4.2",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
   }
 }
