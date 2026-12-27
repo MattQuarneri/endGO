@@ -1,0 +1,444 @@
+# endGO agent guide
+
+The comprehensive guide to getting the most out of endGO, for agents
+and humans. Claims here describe this checkout; where something is
+designed but not built, §11 says so plainly. Start with the
+[documentation index](./README.md) for reading paths and doc status.
+
+Package name in imports: the root README writes `endGO` (and
+`endGO/adapters/...`); `package.json` names the package `endgo`.
+Subpath exports are `endgo/middleware`, `endgo/routers`, `endgo/cloudC`,
+`endgo/sdep`, `endgo/ws`, `endgo/rpc`, `endgo/mcp`,
+`endgo/capabilities`, `endgo/auth`, `endgo/cache`, `endgo/structures`,
+and `endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`.
+Zero runtime dependencies; platform type packages are devDependencies
+only and never reach shipped `.d.ts` files.
+
+## 1. Mental model
+
+endGO is **endpoint-oriented**: you declare operations (endpoints), not
+verb routes. `app.end('/path', handler)` registers an endpoint; a verb
+map (`{ GET: ..., POST: ... }`) is one handler shape among several.
+
+The **Unified Event Model** is canonical
+([spec](./SDEP_Unified_Event_model_implemented_by_endGO.md)): every
+transport is a shell feeding the same envelope router, policy gate, and
+handler contract. The five handler signatures (execution bindings):
+
+| Signature | Shape | Role |
+| --- | --- | --- |
+| `REQ_RES` | `(Request) => Response` | Unary adapter |
+| `REQ_CTX_RES` | `({ request, requestor, server }) => Response` | Tripartite HTTP binding; what `app.end()` handlers use |
+| `ACTOR_PAY_SRV` | `(actor, payload, server) => …` | Unary adapter |
+| `ACTOR_EVT_SRV` | `(actor, event, ctx) => Effect \| Effect[]` | **Default** for new multi-transport operations |
+| `ACTOR_STREAM_BIDI` | `(actor, inputStream, ctx) => outputStream` | Stream-pinned opt-in (`streamPolicy`) |
+
+The **tripartite context** every HTTP handler receives:
+
+- `request` — raw web-standard `Request` (`request.raw` is
+  unadulterated; returned `Response`s pass through untouched) plus a
+  lazy `resolved` proxy (`url`, `params`, `query`, `cookies`,
+  `accepts`, `ip`, `protocol`, `fresh`, `headers`) and memoized
+  pure-callback `body` accessors.
+- `requestor` — frozen identity snapshot (`user`, `tenant`, `session`,
+  `token`, `roles`, `permissions`, `device`, `locale`, `timezone`,
+  `authProvider`). Middleware may replace it wholesale
+  (`context.requestor = Object.freeze({ ... })`); it is never mutated
+  in place. `device` is a lazy proxy — User-Agent is parsed only on
+  access.
+- `server` — per-request `env` and `ctx` (ExecutionContext), DI
+  containers (`modules`, `services`, `cache`), `logger`, `router`,
+  `reply(status, body)`, lifecycle events.
+
+`ACTOR_EVT_SRV` handlers return declarative **effects** instead of
+mutating sockets: `reply()`, `emit()`, `setSession()`, `close()`
+(exported from the package root), executed atomically by the shell —
+validate all, then apply in order; the first `reply` fulfills a unary
+response, `close` applies after delivery. The enriched context adds
+`conn`, `session`, `cache` (TTL + tag invalidation), `sideChannel`,
+`kv`, `secrets`, `invoke` (internal unified-event RPC preserving
+actor/trace/policy), and `telemetry`.
+
+## 2. Quickstart per runtime — entry shapes matter
+
+Each runtime dispatches differently; using the wrong shape fails
+silently (no requests) or at type-check. This is the single most
+common endGO mistake.
+
+**Cloudflare Workers** — modules-style default export:
+
+```ts
+import { endGO } from 'endGO';
+const app = new endGO<Env>();
+app.end('/health', ({ server }) => server.reply(200, { status: 'ok' }));
+export default app;
+```
+
+`app.fetch` is bound as an arrow property, so `export default app`
+preserves `this` and isolates per-request `env`/`ExecutionContext`.
+Starter: [platforms/cloudflare/](../platforms/cloudflare/README.md).
+
+**Deno** — adapter, *not* `Deno.serve(app.fetch)` (Deno passes handler
+info — `remoteAddr`, `completed` — where `app.fetch` expects
+`workerEnv`; it does not type-check and would pollute `server.env`):
+
+```ts
+import { serveDeno } from 'endGO/adapters/deno';
+serveDeno(app, { port: 3000 });
+
+// Deno Deploy default-export shape:
+import { denoFetchHandler } from 'endGO/adapters/deno';
+export default { fetch: denoFetchHandler(app) };
+```
+
+**Fastly Compute** — fetch-event adapter, *not* `export default app`
+(Fastly dispatches a `fetch` event; a default export receives no
+requests):
+
+```ts
+import { serveFastly } from 'endGO/adapters/fastly';
+serveFastly(app);
+```
+
+Example service: [platforms/fastly/](../platforms/fastly/README.md).
+Adapter dispatch is simulation-tested; a Fastly CLI build/deploy has
+not been run from this repo (§11).
+
+**Bun:**
+
+```ts
+app.listen(3000, () => console.log('Listening on :3000'));
+// or explicitly:
+import { serveBun } from 'endGO/adapters/bun';
+serveBun(app, { port: 3000, hostname: '0.0.0.0' });
+```
+
+**Node:**
+
+```ts
+import { serveNode } from 'endGO/adapters/node';
+serveNode(app, { port: 3000 }, () => console.log('Node server listening on :3000'));
+```
+
+Adapters shape-validate their host global before trusting it and fail
+closed with a clear error on the wrong runtime. `serveFastly` refuses
+a second registration on the same host (double-dispatch guard).
+
+## 3. Writing endpoints
+
+```ts
+app.end('/api/tasks', {
+  GET: async ({ requestor, server }) =>
+    server.reply(200, { tenant: requestor.tenant, tasks: [] }),
+  POST: async ({ request, requestor, server }) => {
+    if (!request.resolved.body) return server.reply(400, { error: 'Body required' });
+    const task = await request.resolved.body.json<{ title: string }, Record<string, unknown>>(
+      (data) => ({ id: crypto.randomUUID(), title: data?.title ?? 'Untitled',
+                   mobile: requestor.device.isMobile }));
+    return server.reply(201, { task });
+  },
+});
+```
+
+- **Body accessors** are pure-callback and memoized:
+  `body.literal(cb)`, `body.json(cb)`, `body.object(cb)`,
+  `body.form(cb)`, `body.files(cb)`, `body.blob(cb)`, plus unbuffered
+  `body.stream`. Repeated/cross-accessor reads share one
+  `arrayBuffer()` read. Nothing is parsed until you ask.
+- **Middleware:** `app.mid('*', handler)` global, `app.mid('/api/*',
+  handler)` scoped; `(context, next) => …`. Auth middleware hydrates
+  the requestor by replacing the frozen snapshot (README quickstart
+  shows the pattern). Builtins (cors, secureHeaders, requestId,
+  validate, accessControl, …) come from `endgo/middleware`.
+- **`defineEndpoint()`** declares the binding explicitly for
+  multi-transport operations — `signature`, `eventHandler` /
+  `streamHandler`, `streamPolicy`, `mcp`, and Standard Schema
+  `input` / `output` shared by HTTP, RPC, and MCP bindings:
+
+  ```ts
+  import { defineEndpoint, reply } from 'endgo';
+  export const chatSend = defineEndpoint({
+    id: 'chat.send', path: '/chat/send', signature: 'ACTOR_EVT_SRV',
+    eventHandler: (actor, event, ctx) => reply({ routeKey: event.routeKey }),
+  });
+  ```
+
+  With only `eventHandler` it defaults to `ACTOR_EVT_SRV` and adapts
+  to HTTP dispatch automatically; legacy `actions`/`load`/`versions`
+  default to `REQ_CTX_RES`.
+- **DI:** pass `modules` / `services` at construction; handlers reach
+  them via `server.modules` / `server.services`; `server.cache` is the
+  per-request cache map (distinct from the composable `endgo/cache`,
+  §8).
+- **Routers:** `TrieRouter` (default) or `RegExRouter` from
+  `endgo/routers` via `new endGO({ Router: new RegExRouter() })`.
+  `app.silence('/path')` unregisters a route at runtime.
+
+## 4. Declare intent first: the capability manifest
+
+endGO's bet: **declare intent, manifest it on any platform, prove it
+with tests.** The manifest declares what the app requires; boot must
+deliver it or error with guidance on what went wrong manifesting the
+intention. Reflect to discover, declare to decide, reconcile at boot,
+fail closed ([design](./capability-manifest.design.md), implemented in
+`src/capabilities.ts`, exported from the root and `endgo/capabilities`).
+
+```ts
+import { probeRuntime, reconcileCapabilities, operatorConfigFromEnv } from 'endgo';
+
+const manifest = probeRuntime();               // probed facts over declared profile
+const deployment = reconcileCapabilities(
+  [{ endpoint: '/echo', require: ['http1'] }], // declared requirements
+  manifest,
+  operatorConfigFromEnv(env),                  // operator env, parsed fail-closed
+);
+```
+
+- **Provenance** is tracked per fact: `probed` (reflected from the
+  runtime), `declared` (the adapter profile), `configured` (operator
+  env). `reconcileCapabilities` returns the reconciled manifest,
+  enabled set, gRPC modes, and a human-readable `decisions` list.
+- **Env vars** (operator's voice at boot, never branches in core
+  logic): `ENDGO_TRANSPORTS` (allowlist), `ENDGO_CAPABILITY_<NAME>=on|off`,
+  `ENDGO_BIND_<SLOT>=<name>`. Env **enables, links, and narrows —
+  never widens**: `=on` for a capability the runtime lacks is a boot
+  error, and an unknown/typo'd name (`ENDGO_CAPABILITY_WEBSOKET`) is a
+  boot error, not a silently ignored line.
+- **Fail closed:** `probeRuntime()` throws on an unrecognized runtime
+  rather than inheriting another profile. There is no
+  `fastly-compute` profile yet, so Fastly must declare its adapter
+  explicitly or boot fails (§11).
+- **META CAPABILITIES:** pass the reconciled deployment to SDEP
+  (`createSdep({ deployment })`) and the `META CAPABILITIES` statement
+  advertises it; `sdepMetaCapabilities()` builds the descriptor.
+  Binding *names* are surfaced, never secret values.
+
+## 5. Transports
+
+Transport shells are explicit subpath exports, never imported by the
+root entry:
+
+- **HTTP** — the core `app.fetch` binding above (HTTP/1.1/2/3 as the
+  host provides; capability claims come from the manifest, §4).
+- **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer`
+  (multiplexed `{ id, routeKey, shape, payload }` frames, envelope
+  routing, policy gate, atomic effects, dedicated
+  `ACTOR_STREAM_BIDI` streams), `StreamPolicy`, injectable frame
+  codec. Bun/Cloudflare upgrade seams are in
+  `src/adapters/ws-bun.ts` / `ws-cloudflare.ts` (not package exports).
+- **`endgo/rpc`** — typed RPC over the same operations:
+  `createRpcClient<typeof routes>()` infers params/input/output from a
+  route manifest; `createRpcHandler` / `registerRpcRoutes` serve it;
+  transports HTTP unary, multiplexed WS frames, internal invoke, or
+  `auto` (WS with HTTP fallback on connection failure).
+- **`endgo/sdep`** — SDEP deployment control plane (`POST /v1/sdep`,
+  `createSdep()`) and data-plane dispatch over the unified core.
+  See [sdep.implementation.md](./sdep.implementation.md).
+- **`endgo/mcp`** — **catalog seam only**: descriptor projection
+  (`toMcpDescriptor`, `buildMcpCatalog`), provider/transform
+  interfaces, hidden-means-uncallable enforcement
+  (`evaluateMcpAccess` via accessControl, `filterMcpCatalogForCaller`),
+  `invokeMcpOperation` through the unified dispatcher. There is **no
+  MCP wire server yet**; entry-point/naming/schema decisions
+  (meta-MCP D1–D9) are open (§11). The test-suite demo mounts a
+  JSON-RPC `/mcp` on this seam as an example, not as the product wire
+  protocol.
+
+## 6. CloudC and Cloudflare bindings
+
+`endgo/cloudC` is the platform model: stateful services declared as
+intent (`persistent: true, fast: true`, searchable, ttl) compile per
+platform — Database→SQLite on cloudland, D1 on Cloudflare; Cache as a
+composable object with pluggable backing (§8). Multi-cloud is a parity
+test, not a rewrite.
+
+`endgo/adapters/cloudflare` binds real Workers resources through
+structural `*Like` interfaces, so the package never depends on a
+`@cloudflare/workers-types` version: D1 (`D1DatabaseLike`), KV
+(`KVNamespaceLike`), R2 (`R2BucketLike`), Vectorize
+(`VectorizeIndexLike`), Workers AI (`WorkersAILike`), Queue
+(`QueueLike`), Workflow (`WorkflowLike`), and Durable Objects
+(`DurableObjectNamespaceLike`). Conformance against the real types is
+checked in `type-tests/platform-workers.ts` (`check:platform-workers`).
+
+**Durable Object requirement:** the DO class must expose `run(plan)`
+via RPC — in Workers types, `DurableObjectNamespace<YourObjectClass>`
+where the class implements `CloudObjectStubLike`. A plain
+`DurableObjectNamespace` stub is not assignable, by design.
+
+`endgo/adapters/cloudland` is the local/cloudland provider binding
+(SQLite-first). The portable-storage example
+(`examples/portable-storage/`, `npm run dev:storage`) shows one app
+over local and D1 storage.
+
+## 7. Auth, identity, Guard
+
+Implemented in `endgo/auth` (`src/auth/`); design in
+[identity.design.md](./identity.design.md),
+[zero-trust.design.md](./zero-trust.design.md) (§7 records the nine
+decisions), [cloudc-auth.design.md](./cloudc-auth.design.md).
+
+- **Principals:** visitor / user / service. Visitor is pre-account
+  state and cannot carry roles/permissions — enforced at issuance and
+  at verify. Identity is resolved per request, never ambient; no
+  operator inside the trust path.
+- **AuthAuthority** issues Ed25519 credentials (ES256 verify also
+  supported), with issuer-kind authorization, issuance policy, kid
+  rotation with key retirement, and hybrid revocation (revocation
+  check for user/service, ttl-only for visitor).
+- **Credentials per endpoint:** both JWT and SSC (Secret Signed
+  Cookie) are supported, selected per endpoint via accessControl
+  (`endgo/middleware`; [guide](./Adding%20accessControl.json%20to%20endGO.md)).
+  Undeclared means deny. SSCs are `__Host-` HttpOnly Secure cookies
+  over hash-keyed server state, so retirement is immediate.
+  Visitor→user claim is single-winner and CSRF-protected.
+- **Guard** (`src/auth/guard.ts`): active auth-hack signals flag the
+  account `sus`/`suspended` until a security review completes — no
+  auto-clear. The victim-lockout rule means unauthenticated attempts
+  naming an account do not suspend it; suspension requires actions
+  taken while authorized. The user is emailed at their registered
+  address and asked to explain; a fresh incident invalidates a prior
+  explanation. Sus visitors get extra guarding (activity/geo
+  tracking); service-principal sus pages an operator. Seam failures
+  never unflag or unsuspend — obligations are recorded and retried
+  (`retryPending()`).
+- **Passkey-first** (WebAuthn-native, UV required) is the decided
+  direction, with Better Auth as an optional structural binding
+  keeping the root dependency-free. **The Better Auth binding is not
+  built yet** — design plus a runnable example
+  ([examples/better-auth/](../examples/better-auth/README.md)) only.
+
+## 8. Cache and structures
+
+`endgo/cache` is a composable in-memory Cache object with a pluggable
+persistence backing and write policy (`through` / `back` / `behind`):
+
+```ts
+import { createCache, appendLogBacking, sqliteBacking, snapshotHooksBacking, noneBacking } from 'endgo/cache';
+
+const cache = await createCache({
+  backing: appendLogBacking('./cache.log'), // or sqliteBacking(path) on Bun,
+                                            // snapshotHooksBacking({ onBoot, onWrite }),
+                                            // noneBacking() for ephemeral
+  require: { persistent: true, fast: true }, // boot fails if backing can't deliver
+  coherentReads: true,                       // point-read backing on every get
+});
+await cache.set('k', 'v', 60);               // ttl seconds
+await cache.getAndDelete('k');               // atomic redeem
+await cache.increment('counter');
+cache.manifest();                            // honest backing/coherence declaration
+```
+
+- Backings: append-log (fs), SQLite (`bun:sqlite`, Bun/cloudland;
+  fails closed elsewhere), snapshot hooks (S3-class last-snapshot
+  restore), none; KV/D1/Durable Object backings plug into the same
+  `CacheBacking` interface. Intent (`require`) is reconciled at
+  creation: ask for persistence an ephemeral backing can't deliver
+  and creation throws `CacheManifestError` with the remedy.
+- **Coherence is declared, not implied.** Default miss-only
+  read-through may serve stale values for already-cached keys until
+  ttl; `manifest().coherence` states the window.
+  `coherentReads: true` point-reads the backing (requires
+  `backing.read`) so redeems/counters never use a stale base.
+- Corrupt/shape-invalid backing rows are skipped on load/read/take;
+  the atomic increment path fails closed over them. The default
+  miss-only increment may overwrite a corrupt row — whether it should
+  instead fail closed is an open decision (§11).
+
+`endgo/structures` is the cloudC LEGO set, each with snapshot/restore
+over a Cache backing: `LruTable`, `Dag` (idempotent workflows),
+`RingDht`, `BstMap`, `MinQueue`, `Cursor`, `Scheduler`.
+
+## 9. Portability discipline (modifying endGO itself)
+
+Full treatment: [portability-types.design.md](./portability-types.design.md).
+The rules that keep the core generic:
+
+- **Core compiles with `types: []`** — no Node/Bun/Deno/Workers
+  globals can leak in; a stray `process` or `Bun` in `src/` fails the
+  core check. Host modules are named only through type-only stubs
+  (`src/platform/*.d.ts` + tsconfig `paths`); emitted JS keeps real
+  specifiers, and cache host modules stay guarded dynamic imports.
+- **Structural seams:** endGO-owned `*Like` interfaces in
+  `src/platform/seams.ts` (function-typed members, no platform types,
+  no `any`), with runtime shape validation before first use, captured
+  function references, and fail-closed errors. Shape validation is
+  not honesty: a correctly-shaped lying host (no-op `appendFile`)
+  passes — documented, not papered over.
+- **Scoped conformance programs**, one runtime per program, asserting
+  real platform types are assignable to the seams:
+  `check:platform-node`, `check:platform-bun`,
+  `check:platform-workers`, `check:platform-deno` (`deno check`).
+  Loading two platforms' types into one program is what caused the
+  collisions this design replaces.
+- **Zero runtime dependencies**, no peerDependencies; shipped
+  `dist/**/*.d.ts` contains no `node:`/`bun:`/`@types`/`@cloudflare`
+  type references. Verify with a grep before claiming it.
+- Adding a seam: follow the five steps at the end of
+  portability-types.design.md. If core code wants
+  `if (runtime === 'bun')`, that is a missing seam, not a flag.
+
+## 10. Testing
+
+```bash
+npm run check:all     # core + Node + Bun + Workers + Deno conformance
+npm run build         # tsc -> dist/
+bun test              # full suite (also: npm test)
+npm run smoke:package # packed-tarball consumer smoke
+```
+
+- **endGO testing endGO:** `examples/test-suite/` is one case registry
+  with three drivers — page (`bun run examples/test-suite/server.ts`),
+  agent CLI (`bun run examples/test-suite/run.ts [--filter auth]`,
+  JSON out, non-zero exit on failure), and CI (`bun test` wraps it).
+  The capability manifest is the oracle: a case whose capability the
+  target lacks skips *with the manifest's reason*, never silently
+  passes. Negative cases are the zero-trust proof.
+- The suite doubles as an educational demo: one notes domain behind
+  REST, MCP-seam, gRPC-style, and GraphQL bindings.
+- Before merging a batch: adversarial-review the batch's own
+  invariants (reproduce holes, don't just read), then `check:all` +
+  build + `bun test` + smoke in a full checkout of the exact branch
+  tip, and compare-verify the branch (N ahead / 0 behind, only
+  intended files). Merged is not live — check the live endpoint.
+
+## 11. What's not built yet (honest list)
+
+- **Data-first codegen** — plan only, generation ~0% built
+  ([plan](./data-first-codegen.plan.md)).
+- **MCP wire server** — `endgo/mcp` is a catalog seam; meta-MCP
+  decisions D1–D9 are open ([plan](./meta-mcp.implementation.plan.md)).
+- **Better Auth binding** — design + example only (§7).
+- **Fastly capability profile** — none; `probeRuntime` fail-closes on
+  Fastly. **Fastly CLI build/deploy unverified** end-to-end.
+- **Trusted client address** — Deno `remoteAddr` / Fastly
+  `client.address` are not surfaced to handlers (no core surface yet;
+  forwarding-header-derived `request.resolved.ip` is what exists).
+- **SDEP vs SDP placement** — where SDEP sits against SDP (and SDDL
+  convergence) is an open call.
+- **Miss-only corrupt-row increment semantics** — open decision (§8).
+- Capability step (c) gRPC binding modes and (d) live verification
+  harness are still ahead; beta opt-in semantics and binding values
+  in META CAPABILITIES (names-only is safer) remain open calls.
+
+## 12. Pitfalls checklist
+
+- `export default app` is **Workers only**. Fastly needs
+  `serveFastly(app)`; Deno needs `serveDeno`/`denoFetchHandler`;
+  `Deno.serve(app.fetch)` does not type-check.
+- Deno handler info and the Fastly fetch event are **not env** —
+  never forward them as `workerEnv`.
+- Env **never widens**: `ENDGO_CAPABILITY_*=on` cannot create a
+  capability; unknown env names are boot errors. Read env once at the
+  composition root; core logic never branches on it.
+- Undeclared credential policy means **deny** (JWT/SSC per endpoint).
+- Shape validation ≠ honesty: a correctly-shaped lying host passes.
+  State what checking cannot prove.
+- Fastly outbound `fetch()` must target backends declared in
+  `fastly.toml`; the example declares none.
+- A Durable Object binding must be RPC-typed with `run(plan)` (§6).
+- SQLite cache backing is Bun-only; on Node/Workers/Deno it fails
+  closed at open — declare append-log/KV/D1/snapshot instead.
+- Verify live state before claiming pushed/merged/live; a green
+  suite does not prove `tsc` passes (run `check:all`), and merged
+  does not prove deployed.

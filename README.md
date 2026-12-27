@@ -193,6 +193,18 @@ See the `platforms/` directory README for quick-start guides.
 - **Pluggable routers**: `TrieRouter` (default, `static > :param > *` priority) or `RegExRouter` from `endGO/routers` via `new endGO({ Router: new RegExRouter() })`.
 - **Dynamic route removal**: `app.silence('/path')` unregisters a route at runtime.
 
+## Documentation
+
+- [docs/README.md](./docs/README.md) — documentation index with reading
+  paths and honest status (implemented / design / plan / spec) per doc.
+- [docs/agent-guide.md](./docs/agent-guide.md) — comprehensive guide:
+  mental model, per-runtime entry shapes, endpoints, capability
+  manifest, transports, auth, cache, portability, testing, pitfalls,
+  and what's not built yet.
+- [skills/endgo/SKILL.md](./skills/endgo/SKILL.md) — agent skill file:
+  workflow, recipes, and guardrails for agents building on or
+  modifying endGO.
+
 ## Scripts
 
 ```bash
