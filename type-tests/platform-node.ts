@@ -8,9 +8,11 @@
 import * as dgram from 'node:dgram';
 import * as fsPromises from 'node:fs/promises';
 import * as http from 'node:http';
+import * as http2 from 'node:http2';
 import * as net from 'node:net';
 import type { Socket as DgramSocket } from 'node:dgram';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { Http2Server } from 'node:http2';
 import type { Server as NetServer, Socket as NetSocket } from 'node:net';
 
 import { serveNode } from '../src/adapters/node.js';
@@ -18,6 +20,7 @@ import type {
   FsPromisesLike,
   NodeDgramModuleLike,
   NodeDgramSocketLike,
+  NodeHttp2ModuleLike,
   NodeHttpModuleLike,
   NodeHttpServer,
   NodeIncomingMessage,
@@ -50,8 +53,16 @@ const dgramModule: NodeDgramModuleLike = dgram;
 const dgramModuleCheck: AssertAssignable<typeof dgram, NodeDgramModuleLike> = true;
 const dgramSocketCheck: AssertAssignable<DgramSocket, NodeDgramSocketLike> = true;
 
+// http2 module -> HTTP/2 compat seam (serveNode http2 option).
+const http2Module: NodeHttp2ModuleLike = http2;
+const http2ModuleCheck: AssertAssignable<typeof http2, NodeHttp2ModuleLike> = true;
+const http2ServerCheck: AssertAssignable<Http2Server, NodeHttpServer> = true;
+
 export {
   dgramModule,
+  http2Module,
+  http2ModuleCheck,
+  http2ServerCheck,
   dgramModuleCheck,
   dgramSocketCheck,
   fsModule,

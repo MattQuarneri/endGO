@@ -59,6 +59,18 @@
       "types": "./dist/adapters/node.d.ts",
       "import": "./dist/adapters/node.js"
     },
+    "./adapters/ws-bun": {
+      "types": "./dist/adapters/ws-bun.d.ts",
+      "import": "./dist/adapters/ws-bun.js"
+    },
+    "./adapters/ws-cloudflare": {
+      "types": "./dist/adapters/ws-cloudflare.d.ts",
+      "import": "./dist/adapters/ws-cloudflare.js"
+    },
+    "./adapters/ws-deno": {
+      "types": "./dist/adapters/ws-deno.d.ts",
+      "import": "./dist/adapters/ws-deno.js"
+    },
     "./ws": {
       "types": "./dist/ws/index.d.ts",
       "import": "./dist/ws/index.js"

@@ -78,6 +78,8 @@ export interface SqliteModuleLike {
 export interface NodeIncomingMessage {
   url?: string;
   method?: string;
+  httpVersion?: string;
+  httpVersionMajor?: number;
   headers: Record<string, string | string[] | undefined>;
   // remoteAddress is the property every host socket carries; encrypted is
   // present only on TLS sockets. Both optional, neither assumed.
@@ -95,12 +97,15 @@ export interface NodeServerResponse {
   destroyed: boolean;
   writableEnded: boolean;
   setHeader: (name: string, value: string | string[]) => unknown;
-  writeHead: {
-    (statusCode: number, statusMessage?: string): unknown;
-    (statusCode: number, headers: Record<string, string>): unknown;
-  };
+  // Common subset of http.ServerResponse and http2 compat
+  // Http2ServerResponse writeHead; no statusMessage (HTTP/2 has no
+  // reason phrase, and the adapter sets headers via setHeader first).
+  writeHead: (statusCode: number, headers?: Record<string, string>) => unknown;
   write: (chunk: Uint8Array) => boolean;
-  end: (data?: string) => unknown;
+  end: {
+    (): unknown;
+    (data: string | Uint8Array): unknown;
+  };
   destroy: () => void;
   once: {
     (event: 'drain' | 'close', listener: () => void): unknown;
@@ -124,6 +129,15 @@ export type NodeHttpRequestHandler = (
 ) => void | Promise<void>;
 
 export interface NodeHttpModuleLike {
+  createServer: (handler: NodeHttpRequestHandler) => NodeHttpServer;
+}
+
+// HTTP/2 compat seam (Node adapter, explicit opt-in). The compat API
+// hands the shell the same request/response shapes as HTTP/1.1; the
+// shell labels events http2 from httpVersionMajor. Cleartext h2c only:
+// TLS termination (and therefore ALPN) is the ingress's job, and
+// trailers/native gRPC binding modes remain capability step (c).
+export interface NodeHttp2ModuleLike {
   createServer: (handler: NodeHttpRequestHandler) => NodeHttpServer;
 }
 
@@ -706,6 +720,21 @@ export function validateNodeHttpModule(mod: unknown): NodeHttpModuleLike {
       // the original object is returned (consumers may use more of it
       // than the seam slice), with its members read exactly once here.
       captureFunctions(server, 'http server', ['listen', 'close', 'on']);
+      return server as NodeHttpServer;
+    },
+  };
+}
+
+export function validateNodeHttp2Module(mod: unknown): NodeHttp2ModuleLike {
+  const fns = captureFunctions(mod, 'http2 module', ['createServer']);
+  const createServer = fns.createServer as (
+    this: unknown,
+    handler: NodeHttpRequestHandler,
+  ) => unknown;
+  return {
+    createServer: (handler) => {
+      const server: unknown = createServer.call(mod, handler);
+      captureFunctions(server, 'http2 server', ['listen', 'close', 'on']);
       return server as NodeHttpServer;
     },
   };

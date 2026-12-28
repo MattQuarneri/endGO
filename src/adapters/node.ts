@@ -6,13 +6,16 @@
 // runtime without the host http module fails at load, as before; the
 // generic core never imports it.
 import * as http from 'node:http';
+import * as http2 from 'node:http2';
 
 import {
+  validateNodeHttp2Module,
   validateNodeHttpModule,
   type NodeHttpServer,
   type NodeIncomingMessage,
   type NodeServerResponse,
 } from '../platform/seams.js';
+import { markRequestTransport } from '../transport-label.js';
 import type { endGOFetchApp } from './bun.js';
 
 /**
@@ -35,6 +38,17 @@ export type NodeServeOptions =
   | {
       port?: number;
       hostname?: string;
+      /**
+       * Terminate HTTP/2 in process via the Node http2 compat API
+       * (cleartext h2c with prior knowledge; TLS/ALPN termination
+       * stays with the ingress in front, and HTTP/1.1 is not accepted
+       * on this port — run a second serveNode for that). Explicit
+       * opt-in only: the default shell is HTTP/1.1. Events are
+       * labeled transport 'http2' from the negotiated version.
+       * Trailers and native gRPC binding modes are capability
+       * step (c), not claimed by this option.
+       */
+      http2?: boolean;
     };
 
 /**
@@ -44,7 +58,11 @@ export type NodeServeOptions =
 function toWebRequest(nodeReq: NodeIncomingMessage): Request {
   const socket = nodeReq.socket as { encrypted?: boolean } | undefined;
   const protocol = socket?.encrypted ? 'https' : 'http';
-  const host = nodeReq.headers.host || 'localhost';
+  const authority = nodeReq.headers[':authority'];
+  const host =
+    (typeof authority === 'string' ? authority : undefined) ||
+    nodeReq.headers.host ||
+    'localhost';
   const rawPath = nodeReq.url || '/';
 
   let fullUrl: string;
@@ -56,7 +74,8 @@ function toWebRequest(nodeReq: NodeIncomingMessage): Request {
 
   const headers = new Headers();
   for (const [key, value] of Object.entries(nodeReq.headers)) {
-    if (value === undefined) continue;
+    // HTTP/2 pseudo-headers are framing, not application headers.
+    if (value === undefined || key.startsWith(':')) continue;
     if (Array.isArray(value)) {
       for (const item of value) {
         headers.append(key, item);
@@ -99,7 +118,9 @@ function toWebRequest(nodeReq: NodeIncomingMessage): Request {
     init.duplex = 'half';
   }
 
-  return new Request(fullUrl, init);
+  const request = new Request(fullUrl, init);
+  markRequestTransport(request, nodeReq.httpVersionMajor === 2 ? 'http2' : 'http1');
+  return request;
 }
 
 /**
@@ -158,11 +179,7 @@ async function writeWebResponse(
     nodeRes.setHeader('set-cookie', setCookies);
   }
 
-  if (webRes.statusText) {
-    nodeRes.writeHead(webRes.status, webRes.statusText);
-  } else {
-    nodeRes.writeHead(webRes.status);
-  }
+  nodeRes.writeHead(webRes.status);
 
   if (!webRes.body) {
     nodeRes.end();
@@ -203,6 +220,11 @@ export function serveNode(
 ): NodeHttpServer {
   const port = typeof options === 'number' ? options : options?.port;
   const hostname = typeof options === 'object' ? options?.hostname : undefined;
+  const http2Option = typeof options === 'object' ? options?.http2 : undefined;
+  if (http2Option !== undefined && typeof http2Option !== 'boolean') {
+    throw new TypeError('serveNode: http2 option must be a boolean');
+  }
+  const useHttp2 = http2Option === true;
 
   // Fail closed if the loaded host module does not match the seam shape
   // (partial compat layer, future drift) instead of failing obscurely
@@ -213,23 +235,26 @@ export function serveNode(
   // emit nor callback fires for a server that does not exist.
   let server: NodeHttpServer;
   try {
-    const httpModule = validateNodeHttpModule(http);
-    server = httpModule.createServer(
-      async (nodeReq: NodeIncomingMessage, nodeRes: NodeServerResponse) => {
-        try {
-          const webReq = toWebRequest(nodeReq);
-          const webRes = await app.fetch(webReq);
-          await writeWebResponse(webRes, nodeRes);
-        } catch {
-          if (!nodeRes.headersSent) {
-            nodeRes.writeHead(500, { 'content-type': 'application/json' });
-            nodeRes.end(JSON.stringify({ error: 'Internal Server Error' }));
-          } else if (!nodeRes.destroyed) {
-            nodeRes.destroy();
-          }
+    const handler = async (
+      nodeReq: NodeIncomingMessage,
+      nodeRes: NodeServerResponse,
+    ) => {
+      try {
+        const webReq = toWebRequest(nodeReq);
+        const webRes = await app.fetch(webReq);
+        await writeWebResponse(webRes, nodeRes);
+      } catch {
+        if (!nodeRes.headersSent) {
+          nodeRes.writeHead(500, { 'content-type': 'application/json' });
+          nodeRes.end(JSON.stringify({ error: 'Internal Server Error' }));
+        } else if (!nodeRes.destroyed) {
+          nodeRes.destroy();
         }
       }
-    );
+    };
+    server = useHttp2
+      ? validateNodeHttp2Module(http2).createServer(handler)
+      : validateNodeHttpModule(http).createServer(handler);
 
     server.on('close', () => {
       void app.emit?.('shutdown', server);
@@ -241,7 +266,7 @@ export function serveNode(
     });
   } catch (e) {
     throw new Error(
-      `serveNode failed to start a valid http server (${e instanceof Error ? e.message : e}).`
+      `serveNode failed to start a valid ${useHttp2 ? 'http2' : 'http'} server (${e instanceof Error ? e.message : e}).`
     );
   }
 

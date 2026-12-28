@@ -7,6 +7,7 @@
 // .ts sources without it; the published dist/ would not need it. This
 // file is type-only evidence: it is never emitted or shipped.
 import { denoFetchHandler, serveDeno, type DenoFetchApp } from '../src/adapters/deno.js';
+import { denoUpgradeHandler } from '../src/adapters/ws-deno.js';
 import type {
   DenoConnLike,
   DenoConnectionGlobalLike,
@@ -63,4 +64,5 @@ export {
   serverFromOptions,
   serverCheck,
   serveDeno,
+  denoUpgradeHandler,
 };

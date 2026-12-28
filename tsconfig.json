@@ -24,6 +24,7 @@
       "node:http": ["./src/platform/node-http.d.ts"],
       "node:net": ["./src/platform/node-net.d.ts"],
       "node:dgram": ["./src/platform/node-dgram.d.ts"],
+      "node:http2": ["./src/platform/node-http2.d.ts"],
       "bun:sqlite": ["./src/platform/bun-sqlite.d.ts"]
     }
   },

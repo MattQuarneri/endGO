@@ -23,6 +23,7 @@ import {
   type EffectSink,
 } from './effects.js';
 import { EnvelopeRouter } from './routers/envelope.js';
+import { requestTransport } from './transport-label.js';
 import type {
   BidiStreamHandler,
   DefaultEnv,
@@ -128,7 +129,8 @@ export function toHttpHandler<
     );
     const event = createEvent({
       kind: 'http.request',
-      transport: 'http1',
+      // Shell-asserted wire truth (Node http2 option); default http1.
+      transport: requestTransport(request.raw) ?? 'http1',
       shape: 'std:http-v1',
       routeKey: request.resolved.url.pathname,
       method: request.resolved.method,
