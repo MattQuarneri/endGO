@@ -102,6 +102,18 @@
     "./structures": {
       "types": "./dist/structures/index.d.ts",
       "default": "./dist/structures/index.js"
+    },
+    "./commerce": {
+      "types": "./dist/commerce/index.d.ts",
+      "import": "./dist/commerce/index.js"
+    },
+    "./commerce/paddle": {
+      "types": "./dist/commerce/paddle.d.ts",
+      "import": "./dist/commerce/paddle.js"
+    },
+    "./EandE": {
+      "types": "./dist/EandE/index.d.ts",
+      "import": "./dist/EandE/index.js"
     }
   },
   "scripts": {

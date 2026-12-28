@@ -8,6 +8,9 @@ import { serveNode } from 'endgo/adapters/node';
 import { denoUpgradeHandler } from 'endgo/adapters/ws-deno';
 import { defineConnectionEndpoint, serveTcp, serveUdp } from 'endgo/connections';
 import { RegExRouter } from 'endgo/routers';
+import { createCommerce } from 'endgo/commerce';
+import { buildPaddleCheckoutConfig } from 'endgo/commerce/paddle';
+import { createEandEService } from 'endgo/EandE';
 
 assert.equal(typeof denoUpgradeHandler, 'function');
 
@@ -153,6 +156,30 @@ try {
   } finally {
     udpClient.close();
   }
+
+  // Digital commerce + EandE subpaths resolve (exact case) and run.
+  const commerce = createCommerce({
+    catalog: [{
+      sku: 'app.pro', kind: 'digital', provider: 'paddle', providerPriceId: 'pri_pro',
+      grants: ['app.pro'], priceMinor: 2000, currency: 'USD', agentPurchasable: true,
+    }],
+  });
+  const eande = createEandEService({ commerce });
+  assert.equal((await eande.ingestUsage('vid_1', [{ name: 'page.view', at: 1 }])).accepted, 0);
+  assert.equal(
+    buildPaddleCheckoutConfig({ items: [{ priceId: 'pri_pro', quantity: 1 }], uid: 'u1' })
+      .customData.uid,
+    'u1',
+  );
+  assert.throws(
+    () => createCommerce({
+      catalog: [{
+        sku: 'shirt', kind: 'physical', provider: 'paddle', providerPriceId: 'pri_x',
+        grants: [], priceMinor: 100, currency: 'USD',
+      }],
+    }),
+    /physical/,
+  );
 
   console.log(
     'Installed tarball: Node HTTP/1.1 + HTTP/2 servers, middleware, router, ' +

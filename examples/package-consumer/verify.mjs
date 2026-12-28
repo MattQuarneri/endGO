@@ -35,6 +35,13 @@ try {
     'dist/connections/index.d.ts',
     'dist/routers/index.js',
     'dist/routers/index.d.ts',
+    'dist/commerce/index.js',
+    'dist/commerce/index.d.ts',
+    'dist/commerce/paddle.js',
+    'dist/commerce/paddle.d.ts',
+    // Exact case: the EandE subpath is case-sensitive.
+    'dist/EandE/index.js',
+    'dist/EandE/index.d.ts',
     // The agent skill and guide ship inside the npm package.
     'skills/endgo/SKILL.md',
     'docs/agent-guide.md',
@@ -58,6 +65,13 @@ try {
   ], workDir);
   const output = run('node', ['app.mjs'], workDir);
   process.stdout.write(output);
+  // Subpath case resolution (endgo/EandE) must hold under Bun too.
+  const bunCheck = spawnSync('bun', ['--version'], { cwd: workDir, env, encoding: 'utf8' });
+  if (bunCheck.status === 0) {
+    process.stdout.write(run('bun', ['app.mjs'], workDir));
+  } else {
+    console.log('Bun not available: Bun subpath resolution skipped, not silently passed');
+  }
   console.log(`Package contents passed: ${packed.files.length} files, ${packed.size} bytes compressed`);
 } finally {
   await rm(workDir, { recursive: true, force: true });
