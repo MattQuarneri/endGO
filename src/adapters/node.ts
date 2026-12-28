@@ -107,7 +107,9 @@ interface ConvertedRequest {
  * control-character) target is rejected 400 instead of letting the
  * URL parser reinterpret it as a different authority. The HTTP/2
  * `:authority` is surfaced as the `host` header when no Host header
- * is present, and an authority/Host mismatch is rejected.
+ * is present, an authority/Host mismatch is rejected, and a
+ * present-but-empty Host/:authority is rejected instead of falling
+ * back to localhost.
  */
 function toWebRequest(nodeReq: NodeIncomingMessage): ConvertedRequest {
   const socket = nodeReq.socket as { encrypted?: boolean } | undefined;
@@ -120,6 +122,13 @@ function toWebRequest(nodeReq: NodeIncomingMessage): ConvertedRequest {
   }
   const authority = typeof authorityRaw === 'string' ? authorityRaw : undefined;
   const hostHeader = typeof hostRaw === 'string' ? hostRaw : undefined;
+  // A present-but-empty Host/:authority is malformed, not absent:
+  // it must not fall through to the localhost default below (that
+  // fallback is only for HTTP/1.0-style requests with no Host at
+  // all), or an empty-Host request would be routed as localhost.
+  if (authority === '' || hostHeader === '') {
+    throw new BadRequestError('empty authority/host header');
+  }
   if (
     authority !== undefined &&
     hostHeader !== undefined &&

@@ -25,9 +25,33 @@ describe('declared adapter profiles', () => {
     expect(m.transports.http3).toBe('none');
   });
 
-  test('lambda cannot terminate native grpc; ecs-alb can', () => {
+  test('lambda cannot terminate native grpc; container ingress is not a shell claim', () => {
     expect(declaredManifest('aws-lambda').transports.grpc.modes).not.toContain('native');
-    expect(declaredManifest('aws-ecs-alb').transports.grpc.modes).toContain('native');
+    // ECS/ALB ingress can carry native gRPC, but no endGO shell
+    // serves the native binding yet (step (c) ahead).
+    expect(declaredManifest('aws-ecs-alb').transports.grpc.modes).not.toContain('native');
+  });
+
+  test('container profiles do not pass native grpc or trailers requirements (step (c) ahead)', () => {
+    for (const adapter of ['aws-ecs-alb', 'gcp-cloud-run', 'azure-container-apps']) {
+      const m = declaredManifest(adapter);
+      expect(m.transports.grpc.support).toBe('translated');
+      expect(m.transports.grpc.modes).toEqual(['grpc-web', 'connect']);
+      expect(m.features.trailers).toBe(false);
+      expect(() => reconcileCapabilities(
+        [{ endpoint: '/billing', grpc: { require: 'native' } }],
+        m,
+      )).toThrow(/requires grpc mode native/);
+      expect(() => reconcileCapabilities(
+        [{ endpoint: '/billing', require: ['trailers'] }],
+        m,
+      )).toThrow(/does not provide/);
+      const r = reconcileCapabilities(
+        [{ endpoint: '/billing', grpc: { prefer: 'native', fallback: 'grpc-web' } }],
+        m,
+      );
+      expect(r.grpcMode).toBe('grpc-web');
+    }
   });
 
   test('unknown adapter fails closed', () => {
@@ -156,7 +180,7 @@ describe('fail-closed holes found in review (2026-12-18)', () => {
   test('grpc requirement respects ENDGO_TRANSPORTS', () => {
     const op = operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1' });
     expect(() => reconcileCapabilities(
-      [{ endpoint: '/billing', grpc: { require: 'native' } }],
+      [{ endpoint: '/billing', grpc: { require: 'grpc-web' } }],
       declaredManifest('aws-ecs-alb'),
       op,
     )).toThrow(/ENDGO_TRANSPORTS/);
@@ -186,10 +210,24 @@ describe('fail-closed holes found in review (2026-12-18)', () => {
   });
 
   test('per-endpoint grpc modes are recorded; disagreement nulls grpcMode', () => {
+    // No declared profile offers native until step (c), so exercise
+    // the disagreement logic against a synthetic manifest that does.
+    const base = declaredManifest('aws-ecs-alb');
+    const manifest = {
+      ...base,
+      transports: {
+        ...base.transports,
+        grpc: {
+          support: 'native' as const,
+          modes: ['native', 'grpc-web'] as const,
+          streaming: { client: true, server: true, bidi: true },
+        },
+      },
+    };
     const r = reconcileCapabilities([
       { endpoint: '/a', grpc: { require: 'native' } },
       { endpoint: '/b', grpc: { require: 'grpc-web' } },
-    ], declaredManifest('aws-ecs-alb'));
+    ], manifest);
     expect(r.grpcModes).toEqual({ '/a': 'native', '/b': 'grpc-web' });
     expect(r.grpcMode).toBeNull();
     expect(r.decisions.join(' ')).toContain('disagree on mode');

@@ -50,6 +50,16 @@ ingress (https://learn.microsoft.com/et-ee/azure/container-apps/ingress-overview
 Deno (https://docs.deno.com/runtime/fundamentals/http_server/) · Bun 1.4.1
 (https://bun.sh/blog/bun-v1.4.1).
 
+Manifest claims are shell-servable, not platform-possible: the
+container rows above (ECS/ALB, Cloud Run, Azure) describe ingress
+that can carry native gRPC, but no endGO shell serves the native
+binding mode yet (step (c) below), so those profiles claim
+`translated` (`grpc-web`/`connect`) with `trailers: false` and a
+native requirement fails at boot — the same honesty rule as Node
+(translated-only until step (c)) and Cloudflare TCP (`none`, shell
+not implemented). The matrix stays as the platform record; the
+manifest is the claim.
+
 Reading of the matrix: **no target is uniformly ●, and the holes are all different.**
 That is the argument for the manifest — the differences are exactly the kind reflection
 can't see (ingress behavior, timeouts, beta status, target-type exclusions) mixed with
@@ -143,9 +153,10 @@ a. `CapabilityManifest` type + probes for Bun/Node/Deno/Workers + boot reconcili
 b. Adapter matrix as data: AWS (Lambda vs ECS/ALB as *separate* adapters — the matrix
    shows they are different targets), GCP Cloud Run, Azure Container Apps, Cloudflare
    (Workers, and Workers+Container as its beta sibling).
-c. gRPC binding, three modes: native (Node, ECS/ALB, Cloud Run, Azure, CF Container),
-   grpc-web/connect transcoding onto unified events (Workers, Bun, Deno, Lambda-unary),
-   honest `none`.
+c. gRPC binding, three modes: native (Node, ECS/ALB, Cloud Run, Azure, CF Container —
+   platform-possible, **not yet claimed** by any profile until the binding lands),
+   grpc-web/connect transcoding onto unified events (Workers, Bun, Deno, Lambda-unary,
+   and today every container/Node profile), honest `none`.
 d. Live verification harness per platform where credentials allow; `declared` facts
    carry `verifiedAt` and go stale loudly.
 

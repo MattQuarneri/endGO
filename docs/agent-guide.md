@@ -242,10 +242,13 @@ subpath exports, never imported by the root entry:
   stays HTTP/1.1; TLS/ALPN is the ingress's job) and labels events
   `http2`. Request targets are origin-form only (`//authority`
   paths and absolute-form are 400, `:authority` surfaces as `host`),
-  and request bodies stream pull-based. gRPC rides translated
-  `grpc-web`/`connect` modes on Node too (manifest `trailers:
-  false`, no native claim until step (c)); binding-mode
-  implementation is capability step (c), still ahead (§11).
+  and request bodies stream pull-based (a present-but-empty
+  `Host:` is 400, not a localhost fallback). gRPC rides translated
+  `grpc-web`/`connect` modes on Node and the container profiles
+  (ECS/ALB, Cloud Run, Azure — manifest `trailers: false`, no
+  native claim until step (c), though their ingress could carry
+  it); binding-mode implementation is capability step (c), still
+  ahead (§11).
 - **HTTP/3** — **ingress-only, never a native claim** (Cloudflare
   ingress; Bun experimental, manifest-declared `beta`). Node/Deno:
   none. Capability claims come from the manifest, §4.
@@ -486,8 +489,8 @@ npm run smoke:package # packed-tarball consumer smoke
   loopback unverified in sandbox, Deno needs `--unstable-net`);
   Cloudflare TCP beta platform path/not implemented (manifest
   `none`), Cloudflare/Fastly UDP and Fastly TCP none, fail closed;
-  Node gRPC translated-only (no trailers/native claim) until step
-  (c); HTTP/3 is ingress-only, never
+  Node/container gRPC translated-only (no trailers/native claim)
+  until step (c); HTTP/3 is ingress-only, never
   native; runtime/ingress HTTP/2 events are labeled `http1`.
   Matrix:
   [connection-adapters.design.md](./connection-adapters.design.md) §5.

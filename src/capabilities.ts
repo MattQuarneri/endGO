@@ -190,16 +190,26 @@ export function declaredManifest(adapter: string): CapabilityManifest {
     case 'aws-ecs-alb':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';
       t.websocket = { support: 'native', over: ['http1'], hibernation: false };
-      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
-      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // ALB ingress can carry native gRPC to a container, but no
+      // endGO shell serves the native binding mode yet (capability
+      // step (c) ahead, Matthew's mode calls open). Claiming
+      // native/trailers would pass requirements the shell cannot
+      // serve, so this profile is translated-only until step (c)
+      // lands — same honesty rule as Node/Bun/Deno and Cloudflare
+      // tcp. A native requirement fails at boot.
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       // ALB ingress is HTTP; no raw TCP/UDP shell claim for this profile.
       t.tcp = 'none'; t.udp = 'none';
       break;
     case 'gcp-cloud-run':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';
       t.websocket = { support: 'native', over: ['http1'], hibernation: false };
-      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
-      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // Cloud Run ingress supports native gRPC, but no endGO shell
+      // serves the native binding mode yet (step (c) ahead):
+      // translated-only, trailers unclaimed, native fails at boot.
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       e.maxRequestMs = 3_600_000; e.scaleToZero = true;
       // Cloud Run ingress is HTTP; no raw TCP/UDP shell claim.
       t.tcp = 'none'; t.udp = 'none';
@@ -207,8 +217,11 @@ export function declaredManifest(adapter: string): CapabilityManifest {
     case 'azure-container-apps':
       t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'none';
       t.websocket = { support: 'ingress', over: ['http1'], hibernation: false };
-      t.grpc = { support: 'ingress', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
-      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // Azure ingress supports gRPC, but no endGO shell serves the
+      // native binding mode yet (step (c) ahead): translated-only,
+      // trailers unclaimed, native fails at boot.
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       e.maxRequestMs = 240_000; e.scaleToZero = true;
       // No verified raw TCP/UDP shell claim for this profile; fail closed.
       t.tcp = 'none'; t.udp = 'none';
@@ -232,8 +245,9 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // capability step (c), still ahead (Matthew's mode calls open).
       // Claiming native/trailers would pass requirements the shell
       // cannot serve, so Node is translated-only until step (c) lands
-      // — same honesty rule as Bun/Deno. Container profiles above
-      // keep their declared platform-ingress native claims.
+      // — same honesty rule as Bun/Deno and the container profiles
+      // above, whose platform ingress could carry native gRPC to a
+      // shell that does not exist yet.
       t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
       f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       // TCP/UDP via node:net/node:dgram shells; HTTP/2 via explicit serveNode http2 option.

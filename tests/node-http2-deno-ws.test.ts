@@ -369,6 +369,39 @@ describe('adversarial review: Node body backpressure and request-target discipli
     }
   });
 
+  test('empty Host header is rejected 400, not routed as localhost; absent Host still falls back', async () => {
+    let calls = 0;
+    const { port, close } = await startNode(() => {
+      calls += 1;
+      return new Response('ok');
+    });
+    const rawRequest = (request: string) =>
+      new Promise<string>((resolve) => {
+        const socket = net.createConnection(port, '127.0.0.1', () => {
+          socket.write(request);
+        });
+        let data = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk: string) => {
+          data += chunk;
+        });
+        socket.on('close', () => resolve(data));
+        socket.on('error', () => resolve(data));
+      });
+    try {
+      const empty = await rawRequest(
+        'GET /echo HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n',
+      );
+      expect(empty).toContain('400');
+      expect(calls).toBe(0);
+      const absent = await rawRequest('GET /echo HTTP/1.0\r\n\r\n');
+      expect(absent).toContain('200');
+      expect(calls).toBe(1);
+    } finally {
+      await close();
+    }
+  });
+
   test('streaming echo of a large body works and keep-alive is preserved', async () => {
     const { port, close } = await startNode(async (req) => {
       const body = await req.text();

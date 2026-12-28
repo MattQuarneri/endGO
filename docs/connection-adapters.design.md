@@ -330,13 +330,17 @@ verified live. Cloudflare and Fastly: **none** — fail closed.
 ### gRPC — an HTTP/2 binding
 gRPC rides the HTTP/2 shell; it is not a separate connection type.
 Three binding modes, declared per endpoint and reconciled against
-the manifest: `native` (real HTTP/2 + trailers — declared
-container-ingress targets today), `grpc-web`, and
+the manifest: `native` (real HTTP/2 + trailers), `grpc-web`, and
 `connect` (transcoded onto unified events where trailers or native
 HTTP/2 are unavailable: Workers, Bun, Deno, and Node — the Node
 HTTP/2 shell does not surface trailers and step (c) is ahead, so
 Node's manifest is translated-only with `trailers: false` until
-the binding lands; a native requirement there fails at boot). Cloudflare native gRPC
+the binding lands; a native requirement there fails at boot).
+The container profiles (ECS/ALB, Cloud Run, Azure Container Apps)
+are likewise translated-only with `trailers: false`: their ingress
+can carry native gRPC, but no endGO shell serves the native
+binding yet, so a native requirement fails at boot there too.
+Cloudflare native gRPC
 is the beta Spectrum→Container path, not a Worker capability.
 Capability step (c) — the binding-mode implementation — is still
 ahead; the manifest already records modes and streaming shape so
@@ -642,10 +646,12 @@ Current, grounded in `src/cloudC.ts` (exported as `endgo/cloudC`):
 - **Cloudflare inbound TCP is a beta platform path, not
   implemented** in endGO; manifest `none`, the TCP shell fails
   closed there. Cloudflare/Fastly UDP: none. Fastly TCP: none.
-- **Node gRPC is translated-only in the manifest** (`trailers:
-  false`, no `native` mode) until capability step (c) lands and
-  Matthew's binding-mode calls are made; container profiles keep
-  declared platform-ingress native claims.
+- **Node and container gRPC are translated-only in the manifest**
+  (`trailers: false`, no `native` mode) until capability step (c)
+  lands and Matthew's binding-mode calls are made; ECS/ALB, Cloud
+  Run, and Azure ingress could carry native gRPC to a shell that
+  does not exist yet, so their profiles claim no native mode and a
+  native requirement fails at boot.
 - **WebSocket shells exist for Bun, Cloudflare, and Deno**; Node
   and Fastly are gaps (Node manifest `websocket: none`).
 - **Bun and Deno UDP are `beta`**: shells exist over structural
