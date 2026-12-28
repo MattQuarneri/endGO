@@ -51,25 +51,116 @@ export type NodeServeOptions =
       http2?: boolean;
     };
 
+/** Malformed request target/authority: answered 400, app never runs. */
+class BadRequestError extends Error {}
+
+function isValidAuthority(value: string): boolean {
+  if (value.length === 0 || value.length > 255) return false;
+  if (/[\s/?#@\\]/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  let host = value;
+  let port: string | undefined;
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']');
+    if (close === -1) return false;
+    host = value.slice(1, close);
+    const rest = value.slice(close + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return false;
+      port = rest.slice(1);
+    }
+    if (!/^[0-9a-fA-F:.]+$/.test(host)) return false;
+  } else {
+    const colon = value.lastIndexOf(':');
+    if (colon !== -1) {
+      host = value.slice(0, colon);
+      port = value.slice(colon + 1);
+      if (host.includes(':')) return false; // unbracketed IPv6
+    }
+    if (!/^[A-Za-z0-9._-]+$/.test(host)) return false;
+  }
+  if (port !== undefined) {
+    if (!/^\d+$/.test(port) || Number(port) > 65535) return false;
+  }
+  return true;
+}
+
+interface ConvertedRequest {
+  readonly request: Request;
+  /** True when a declared request body was not fully consumed. */
+  readonly hasUnreadBody: () => boolean;
+}
+
 /**
  * Converts an `http.IncomingMessage` into a Web Standard `Request`,
- * streaming the request body for methods other than `GET` and `HEAD`.
+ * streaming the request body pull-based for methods other than
+ * `GET` and `HEAD`: the host stream is paused until the consumer
+ * pulls, paused again when the web stream's queue is full, and
+ * destroyed on cancel — never enqueued unboundedly ignoring
+ * desiredSize.
+ *
+ * Request-target discipline: only origin-form paths are accepted.
+ * A `//evil.example/...` (or `/\`, absolute-form, backslash, or
+ * control-character) target is rejected 400 instead of letting the
+ * URL parser reinterpret it as a different authority. The HTTP/2
+ * `:authority` is surfaced as the `host` header when no Host header
+ * is present, and an authority/Host mismatch is rejected.
  */
-function toWebRequest(nodeReq: NodeIncomingMessage): Request {
+function toWebRequest(nodeReq: NodeIncomingMessage): ConvertedRequest {
   const socket = nodeReq.socket as { encrypted?: boolean } | undefined;
   const protocol = socket?.encrypted ? 'https' : 'http';
-  const authority = nodeReq.headers[':authority'];
-  const host =
-    (typeof authority === 'string' ? authority : undefined) ||
-    nodeReq.headers.host ||
-    'localhost';
-  const rawPath = nodeReq.url || '/';
 
+  const authorityRaw = nodeReq.headers[':authority'];
+  const hostRaw = nodeReq.headers.host;
+  if (Array.isArray(authorityRaw) || Array.isArray(hostRaw)) {
+    throw new BadRequestError('duplicate authority/host');
+  }
+  const authority = typeof authorityRaw === 'string' ? authorityRaw : undefined;
+  const hostHeader = typeof hostRaw === 'string' ? hostRaw : undefined;
+  if (
+    authority !== undefined &&
+    hostHeader !== undefined &&
+    authority.toLowerCase() !== hostHeader.toLowerCase()
+  ) {
+    throw new BadRequestError(':authority and Host header disagree');
+  }
+  const host = authority || hostHeader || 'localhost';
+  if (!isValidAuthority(host)) {
+    throw new BadRequestError('invalid authority/host');
+  }
+  const schemeRaw = nodeReq.headers[':scheme'];
+  if (typeof schemeRaw === 'string' && schemeRaw !== protocol) {
+    throw new BadRequestError(':scheme does not match the connection');
+  }
+
+  const rawPath = nodeReq.url || '/';
+  let path: string;
+  if (rawPath === '*') {
+    path = '/'; // OPTIONS asterisk-form
+  } else {
+    if (
+      !rawPath.startsWith('/') ||
+      rawPath.startsWith('//') ||
+      rawPath.includes('\\') ||
+      /[\s\u0000-\u001f\u007f]/.test(rawPath)
+    ) {
+      throw new BadRequestError('request target must be origin-form');
+    }
+    path = rawPath;
+  }
   let fullUrl: string;
   try {
-    fullUrl = new URL(rawPath, `${protocol}://${host}`).href;
-  } catch {
-    fullUrl = `${protocol}://${host}/`;
+    const url = new URL(path, `${protocol}://${host}`);
+    if (url.host.toLowerCase() !== host.toLowerCase()) {
+      throw new BadRequestError('request target escaped the authority');
+    }
+    fullUrl = url.href;
+  } catch (e) {
+    if (e instanceof BadRequestError) throw e;
+    throw new BadRequestError('unparseable request target');
   }
 
   const headers = new Headers();
@@ -84,6 +175,9 @@ function toWebRequest(nodeReq: NodeIncomingMessage): Request {
       headers.set(key, value);
     }
   }
+  if (!headers.has('host') && authority !== undefined) {
+    headers.set('host', authority);
+  }
 
   const method = (nodeReq.method || 'GET').toUpperCase();
   const init: RequestInit & { duplex?: 'half' } = {
@@ -91,36 +185,77 @@ function toWebRequest(nodeReq: NodeIncomingMessage): Request {
     headers,
   };
 
+  const declaredBody =
+    nodeReq.headers['transfer-encoding'] !== undefined ||
+    (typeof nodeReq.headers['content-length'] === 'string' &&
+      Number(nodeReq.headers['content-length']) > 0);
+  let bodyEnded = false;
+  let bodyCancelled = false;
+
   if (method !== 'GET' && method !== 'HEAD') {
     const encoder = new TextEncoder();
-    init.body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        nodeReq.on('data', (chunk: Uint8Array | string) => {
-          const bytes =
-            typeof chunk === 'string'
-              ? encoder.encode(chunk)
-              : chunk instanceof Uint8Array
-                ? chunk
-                : new Uint8Array(chunk);
-          controller.enqueue(bytes);
-        });
-        nodeReq.on('end', () => {
-          controller.close();
-        });
-        nodeReq.on('error', (err: Error) => {
-          controller.error(err);
-        });
+    init.body = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          nodeReq.on('data', (chunk: Uint8Array | string) => {
+            const bytes =
+              typeof chunk === 'string'
+                ? encoder.encode(chunk)
+                : chunk instanceof Uint8Array
+                  ? chunk
+                  : new Uint8Array(chunk);
+            try {
+              controller.enqueue(bytes);
+            } catch {
+              nodeReq.pause();
+              return;
+            }
+            if (
+              controller.desiredSize !== null &&
+              controller.desiredSize <= 0
+            ) {
+              nodeReq.pause();
+            }
+          });
+          nodeReq.on('end', () => {
+            bodyEnded = true;
+            try {
+              controller.close();
+            } catch {
+              /* already closed/cancelled */
+            }
+          });
+          nodeReq.on('error', (err: Error) => {
+            bodyEnded = true;
+            try {
+              controller.error(err);
+            } catch {
+              /* already closed/cancelled */
+            }
+          });
+          // Attaching 'data' would flow immediately; pause until
+          // the consumer pulls.
+          nodeReq.pause();
+        },
+        pull() {
+          if (!bodyEnded && !bodyCancelled) nodeReq.resume();
+        },
+        cancel() {
+          bodyCancelled = true;
+          nodeReq.destroy();
+        },
       },
-      cancel() {
-        nodeReq.destroy();
-      },
-    });
+      { highWaterMark: 1 },
+    );
     init.duplex = 'half';
   }
 
   const request = new Request(fullUrl, init);
   markRequestTransport(request, nodeReq.httpVersionMajor === 2 ? 'http2' : 'http1');
-  return request;
+  return {
+    request,
+    hasUnreadBody: () => declaredBody && !bodyEnded,
+  };
 }
 
 /**
@@ -149,6 +284,25 @@ function waitForDrain(nodeRes: NodeServerResponse): Promise<void> {
     nodeRes.once('drain', onDrain);
     nodeRes.once('close', onClose);
     nodeRes.once('error', onError);
+  });
+}
+
+/** Waits until the response is flushed (finish) or the socket closes. */
+function waitForFinish(nodeRes: NodeServerResponse): Promise<void> {
+  if (nodeRes.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      cleanup();
+      resolve();
+    };
+    const cleanup = () => {
+      nodeRes.off('finish', done);
+      nodeRes.off('close', done);
+      nodeRes.off('error', done);
+    };
+    nodeRes.once('finish', done);
+    nodeRes.once('close', done);
+    nodeRes.once('error', done);
   });
 }
 
@@ -183,6 +337,7 @@ async function writeWebResponse(
 
   if (!webRes.body) {
     nodeRes.end();
+    await waitForFinish(nodeRes);
     return;
   }
 
@@ -208,6 +363,7 @@ async function writeWebResponse(
       nodeRes.end();
     }
   }
+  await waitForFinish(nodeRes);
 }
 
 /**
@@ -239,14 +395,29 @@ export function serveNode(
       nodeReq: NodeIncomingMessage,
       nodeRes: NodeServerResponse,
     ) => {
+      let converted: ConvertedRequest | undefined;
       try {
-        const webReq = toWebRequest(nodeReq);
-        const webRes = await app.fetch(webReq);
+        converted = toWebRequest(nodeReq);
+        const webRes = await app.fetch(converted.request);
         await writeWebResponse(webRes, nodeRes);
-      } catch {
+        // Early response with an unread request body: the body
+        // stream is paused, not buffered; destroy the request so
+        // the socket cannot be reused with a body still in flight.
+        // (After the response has flushed, per writeWebResponse.)
+        if (converted.hasUnreadBody()) nodeReq.destroy();
+      } catch (e) {
         if (!nodeRes.headersSent) {
-          nodeRes.writeHead(500, { 'content-type': 'application/json' });
-          nodeRes.end(JSON.stringify({ error: 'Internal Server Error' }));
+          const badRequest = e instanceof BadRequestError;
+          nodeRes.writeHead(badRequest ? 400 : 500, {
+            'content-type': 'application/json',
+          });
+          nodeRes.end(
+            JSON.stringify({
+              error: badRequest ? 'Bad Request' : 'Internal Server Error',
+            }),
+          );
+          await waitForFinish(nodeRes);
+          if (!converted || converted.hasUnreadBody()) nodeReq.destroy();
         } else if (!nodeRes.destroyed) {
           nodeRes.destroy();
         }

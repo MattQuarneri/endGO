@@ -51,22 +51,60 @@ export interface WsSocket {
   onClose?(fn: (code?: number, reason?: string) => void): void;
 }
 
-/** Adapts a web-standard WebSocket (Bun/Workers/Deno) to {@link WsSocket}. */
+/**
+ * Adapts a web-standard WebSocket (Bun/Workers/Deno) to
+ * {@link WsSocket}. Binary frames are delivered as bytes: binaryType
+ * is set to 'arraybuffer' where the host exposes it, a Blob delivered
+ * anyway is read via arrayBuffer() in arrival order, and unknown
+ * data types close the socket 1003 — binary is never coerced with
+ * String(data) ("[object Blob]").
+ */
 export function adaptWebSocket(ws: {
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, fn: (event: any) => void): void;
+  binaryType?: string;
 }): WsSocket {
+  try {
+    if ('binaryType' in ws) ws.binaryType = 'arraybuffer';
+  } catch {
+    /* Blob handling below still delivers bytes */
+  }
+  let chain: Promise<void> = Promise.resolve();
+  let dead = false;
   return {
     send: (data) => ws.send(data),
     close: (code, reason) => ws.close(code, reason),
     onMessage: (fn) =>
       ws.addEventListener('message', (event: any) => {
         const data = event.data;
-        if (typeof data === 'string') fn(data);
-        else if (data instanceof Uint8Array) fn(data);
-        else if (data instanceof ArrayBuffer) fn(new Uint8Array(data));
-        else fn(String(data));
+        chain = chain.then(async () => {
+          if (dead) return;
+          if (typeof data === 'string') fn(data);
+          else if (data instanceof Uint8Array) fn(data);
+          else if (data instanceof ArrayBuffer) fn(new Uint8Array(data));
+          else if (ArrayBuffer.isView(data)) {
+            fn(new Uint8Array(
+              data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+            ));
+          } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+            fn(new Uint8Array(await data.arrayBuffer()));
+          } else {
+            dead = true;
+            try {
+              ws.close(1003, 'unsupported WebSocket data type');
+            } catch {
+              /* host already gone */
+            }
+          }
+        }).catch(() => {
+          dead = true;
+          try {
+            ws.close(1011, 'WebSocket message decode failed');
+          } catch {
+            /* host already gone */
+          }
+        });
       }),
     onClose: (fn) =>
       ws.addEventListener('close', (event: any) => fn(event.code, event.reason)),

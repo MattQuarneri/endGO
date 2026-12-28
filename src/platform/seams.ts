@@ -89,6 +89,9 @@ export interface NodeIncomingMessage {
     (event: 'end', listener: () => void): unknown;
     (event: 'error', listener: (err: Error) => void): unknown;
   };
+  /** Flow control for pull-based request-body streaming. */
+  pause: () => unknown;
+  resume: () => unknown;
   destroy: () => void;
 }
 
@@ -108,11 +111,11 @@ export interface NodeServerResponse {
   };
   destroy: () => void;
   once: {
-    (event: 'drain' | 'close', listener: () => void): unknown;
+    (event: 'drain' | 'close' | 'finish', listener: () => void): unknown;
     (event: 'error', listener: (err: Error) => void): unknown;
   };
   off: {
-    (event: 'drain' | 'close', listener: () => void): unknown;
+    (event: 'drain' | 'close' | 'finish', listener: () => void): unknown;
     (event: 'error', listener: (err: Error) => void): unknown;
   };
 }
@@ -454,6 +457,12 @@ export interface DenoDatagramConnLike {
 export interface DenoWebSocketLike {
   send: (data: string | Uint8Array) => void;
   close: (code?: number, reason?: string) => void;
+  /**
+   * Binary frame delivery mode. The ws-deno shell sets 'arraybuffer'
+   * before attaching, so binary frames never arrive as Blob by
+   * default (and are handled if a host delivers Blob anyway).
+   */
+  binaryType: 'blob' | 'arraybuffer';
   // Host event objects are a platform union (message/close/error);
   // the ws shell's adaptWebSocket seam uses the same shape.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1197,7 +1206,7 @@ export function validateDenoConnectionGlobal(value: unknown): DenoConnectionGlob
       } catch (e) {
         throw shapeError('Deno.upgradeWebSocket() result', `reading result threw (${errorDetail(e)})`);
       }
-      captureFunctions(socket, 'Deno.upgradeWebSocket() socket', [
+      const socketFns = captureFunctions(socket, 'Deno.upgradeWebSocket() socket', [
         'send',
         'close',
         'addEventListener',
@@ -1208,7 +1217,42 @@ export function validateDenoConnectionGlobal(value: unknown): DenoConnectionGlob
           `expected a Response, got ${describe(response)}`,
         );
       }
-      return { socket: socket as DenoWebSocketLike, response };
+      const send = socketFns.send as (this: unknown, data: string | Uint8Array) => unknown;
+      const close = socketFns.close as (
+        this: unknown,
+        code?: number,
+        reason?: string,
+      ) => unknown;
+      const addEventListener = socketFns.addEventListener as (
+        this: unknown,
+        type: string,
+        fn: (event: never) => void,
+      ) => unknown;
+      const wrappedSocket: DenoWebSocketLike = {
+        send: (data) => {
+          send.call(socket, data);
+        },
+        close: (code, reason) => {
+          close.call(socket, code, reason);
+        },
+        addEventListener: (type, fn) => {
+          addEventListener.call(socket, type, fn as never);
+        },
+        get binaryType() {
+          const value = (socket as Record<string, unknown>).binaryType;
+          if (value !== 'blob' && value !== 'arraybuffer') {
+            throw shapeError(
+              'Deno.upgradeWebSocket() socket',
+              `expected binaryType 'blob'|'arraybuffer', got ${describe(value)}`,
+            );
+          }
+          return value;
+        },
+        set binaryType(value: 'blob' | 'arraybuffer') {
+          (socket as Record<string, unknown>).binaryType = value;
+        },
+      };
+      return { socket: wrappedSocket, response };
     };
   }
   return wrapped;

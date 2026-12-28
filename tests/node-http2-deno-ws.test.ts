@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import * as http from 'node:http';
 import * as http2 from 'node:http2';
+import * as net from 'node:net';
 import { serveNode } from '../src/adapters/node.js';
 import { denoUpgradeHandler } from '../src/adapters/ws-deno.js';
 import { defineEndpoint } from '../src/endpoint.js';
@@ -125,6 +127,7 @@ function fakeServer(): ServerContext<any, any> {
 }
 
 class FakeDenoSocket {
+  binaryType: 'blob' | 'arraybuffer' = 'blob';
   sent: string[] = [];
   closedWith?: { code?: number; reason?: string };
   private listeners = new Map<string, Array<(event: never) => void>>();
@@ -267,5 +270,260 @@ describe('denoUpgradeHandler', () => {
         denoGlobal: { listen: () => {} },
       }),
     ).toThrow(/no upgradeWebSocket seam/);
+  });
+});
+
+describe('adversarial review: Node body backpressure and request-target discipline', () => {
+  async function startNode(
+    fetchFn: (req: Request) => Response | Promise<Response>,
+    http2Opt = false,
+  ) {
+    const server = serveNode(
+      { fetch: fetchFn },
+      { port: 0, hostname: '127.0.0.1', http2: http2Opt },
+    ) as unknown as {
+      once: (e: string, fn: () => void) => void;
+      address: () => { port: number };
+      close: (cb: () => void) => void;
+    };
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    return {
+      port: server.address().port,
+      close: () => new Promise<void>((resolve) => server.close(resolve)),
+    };
+  }
+
+  test('HTTP/2 :path //evil.example is rejected 400, app never runs; :authority surfaces as host', async () => {
+    let calls = 0;
+    const { port, close } = await startNode((req) => {
+      calls += 1;
+      return Response.json({
+        host: req.headers.get('host'),
+        url: req.url,
+      });
+    }, true);
+    try {
+      const session = http2.connect(`http://127.0.0.1:${port}`);
+      try {
+        const evil = session.request({
+          ':path': '//evil.example/echo',
+          ':method': 'GET',
+          ':authority': `127.0.0.1:${port}`,
+        });
+        const evilStatus = await new Promise<number>((resolve) =>
+          evil.on('response', (h) => resolve(h[':status'] as number)),
+        );
+        evil.resume();
+        await new Promise<void>((resolve) => evil.on('end', resolve));
+        expect(evilStatus).toBe(400);
+        expect(calls).toBe(0);
+
+        const ok = session.request({
+          ':path': '/echo',
+          ':method': 'GET',
+          ':authority': 'example.test:8443',
+        });
+        let data = '';
+        ok.setEncoding('utf8');
+        ok.on('data', (chunk: string) => {
+          data += chunk;
+        });
+        await new Promise<void>((resolve) => ok.on('end', resolve));
+        expect(JSON.parse(data)).toEqual({
+          host: 'example.test:8443',
+          url: 'http://example.test:8443/echo',
+        });
+      } finally {
+        session.close();
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test('HTTP/1.1 absolute-form target is rejected 400', async () => {
+    let calls = 0;
+    const { port, close } = await startNode(() => {
+      calls += 1;
+      return new Response('ok');
+    });
+    try {
+      const raw = await new Promise<string>((resolve) => {
+        const socket = net.createConnection(port, '127.0.0.1', () => {
+          socket.write(
+            'GET http://evil.example/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n',
+          );
+        });
+        let data = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk: string) => {
+          data += chunk;
+        });
+        socket.on('close', () => resolve(data));
+        socket.on('error', () => resolve(data));
+      });
+      expect(raw).toContain('400');
+      expect(calls).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test('streaming echo of a large body works and keep-alive is preserved', async () => {
+    const { port, close } = await startNode(async (req) => {
+      const body = await req.text();
+      return Response.json({ length: body.length });
+    });
+    try {
+      const agent = new http.Agent({ keepAlive: true });
+      const post = (payload: string) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: '/echo',
+              method: 'POST',
+              agent,
+              headers: { 'content-length': Buffer.byteLength(payload) },
+            },
+            (res) => {
+              let data = '';
+              res.setEncoding('utf8');
+              res.on('data', (c: string) => {
+                data += c;
+              });
+              res.on('end', () => resolve({ status: res.statusCode!, body: data }));
+            },
+          );
+          req.on('error', reject);
+          // Write in slices so the pull-based stream is exercised.
+          const slice = 16 * 1024;
+          for (let i = 0; i < payload.length; i += slice) {
+            req.write(payload.slice(i, i + slice));
+          }
+          req.end();
+        });
+      const big = 'x'.repeat(256 * 1024);
+      expect(await post(big)).toEqual({
+        status: 200,
+        body: JSON.stringify({ length: big.length }),
+      });
+      expect((await post('again')).status).toBe(200);
+      agent.destroy();
+    } finally {
+      await close();
+    }
+  });
+
+  test('early response with unread body: response delivered, socket destroyed, body not buffered', async () => {
+    const { port, close } = await startNode(() =>
+      Response.json({ early: true }),
+    );
+    try {
+      const result = await new Promise<{ data: string; closed: boolean }>(
+        (resolve) => {
+          const socket = net.createConnection(port, '127.0.0.1', () => {
+            socket.write(
+              'POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\n' +
+                'Content-Length: 1000000\r\n\r\npartial-body',
+            );
+          });
+          let data = '';
+          socket.setEncoding('utf8');
+          socket.on('data', (chunk: string) => {
+            data += chunk;
+          });
+          socket.on('close', () => resolve({ data, closed: true }));
+          socket.on('error', () => resolve({ data, closed: true }));
+          setTimeout(() => {
+            socket.destroy();
+            resolve({ data, closed: false });
+          }, 3000);
+        },
+      );
+      expect(result.data).toContain('200');
+      expect(result.data).toContain('early');
+      expect(result.closed).toBe(true); // server destroyed the unread-body socket
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe('adversarial review: Deno WS binary frames and attach-gate bound', () => {
+  async function attachedMux(opts: Record<string, unknown> = {}) {
+    const mux = new StreamMultiplexer(fakeServer());
+    mux.register('/chat/send', {
+      handler: (_actor, event) =>
+        reply({ echo: (event.input as { text: string }).text }),
+    });
+    const socket = new FakeDenoSocket();
+    const { denoGlobal } = fakeDeno(socket);
+    const handler = denoUpgradeHandler(mux, {
+      actorFor: () => actor,
+      denoGlobal,
+      ...opts,
+    } as never);
+    const pending = handler(
+      new Request('https://example.com/chat', {
+        headers: { upgrade: 'websocket' },
+      }),
+    );
+    return { mux, socket, pending };
+  }
+  const frameJson = (id: string) =>
+    JSON.stringify({ id, routeKey: '/chat/send', input: { text: id } });
+
+  test('binaryType set to arraybuffer; Blob and ArrayBuffer frames deliver bytes, not "[object Blob]"', async () => {
+    const { socket, pending } = await attachedMux();
+    await pending;
+    expect(socket.binaryType).toBe('arraybuffer');
+    socket.emit('message', { data: new Blob([frameJson('blob')]) });
+    socket.emit('message', {
+      data: new TextEncoder().encode(frameJson('buffer')).buffer,
+    });
+    await until(() => socket.frames().length === 2);
+    expect(socket.frames().map((f: { id: string }) => f.id)).toEqual([
+      'blob',
+      'buffer',
+    ]);
+  });
+
+  test('unknown data type closes 1003 instead of String(data)', async () => {
+    const { socket, pending } = await attachedMux();
+    await pending;
+    socket.emit('message', { data: { nope: true } });
+    await until(() => socket.closedWith?.code === 1003);
+    expect(socket.frames()).toEqual([]);
+  });
+
+  test('attach-gate buffer is capped in count and bytes; overflow closes 1009', async () => {
+    for (const opts of [
+      { maxAttachBufferedMessages: 2 },
+      { maxAttachBufferedBytes: 10 },
+    ]) {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const { mux, socket, pending } = await attachedMux({
+        ...opts,
+        authorize: async () => {
+          await gate;
+          return true;
+        },
+      });
+      await tick(20);
+      for (let i = 0; i < 5; i++) {
+        socket.emit('message', { data: frameJson(`m${i}`) });
+      }
+      await until(() => socket.closedWith?.code === 1009);
+      release();
+      await pending;
+      await tick(20);
+      expect(socket.frames()).toEqual([]); // buffered messages dropped
+      expect(mux.connectionCount()).toBe(0);
+    }
   });
 });
