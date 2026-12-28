@@ -49,6 +49,12 @@ export interface Commerce {
   readonly store: CommerceStore;
   /** Append a verified provider event. Duplicates are acknowledged, not reprocessed. */
   ingest(event: CommerceEvent): Promise<'inserted' | 'duplicate'>;
+  /** Alias per design contract: ingest a verified provider event. */
+  handleVerifiedEvent(event: CommerceEvent): Promise<'inserted' | 'duplicate'>;
+  /** Alias per design contract: replay the ledger into entitlements. */
+  replay(now?: number): Promise<DerivationResult>;
+  /** Alias per design contract. */
+  checkEntitlement(uid: string, capability: string, now?: number): Promise<boolean>;
   /** Replay the ledger into current entitlements. */
   derive(now?: number): Promise<DerivationResult>;
   entitlementsFor(uid: string, now?: number): Promise<readonly Entitlement[]>;
@@ -85,10 +91,14 @@ export function createCommerce(options: CommerceOptions): Commerce {
     catalog,
     store,
     ingest: (event: CommerceEvent) => store.appendEvent(event, now()),
+    handleVerifiedEvent: (event: CommerceEvent) => store.appendEvent(event, now()),
     derive,
+    replay: derive,
     entitlementsFor: async (uid: string, at?: number) =>
       (await derive(at)).entitlements.filter((e) => e.uid === uid),
     hasEntitlement: async (uid: string, capability: string, at?: number) =>
+      (await derive(at)).entitlements.some((e) => e.uid === uid && e.capability === capability),
+    checkEntitlement: async (uid: string, capability: string, at?: number) =>
       (await derive(at)).entitlements.some((e) => e.uid === uid && e.capability === capability),
     createIntent: async (mandate: AgentMandate, request: IntentRequest, opts: { spentInPeriodMinor?: number; approvedByUid?: string } = {}) => {
       const derivation = await derive();

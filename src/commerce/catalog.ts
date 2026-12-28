@@ -147,3 +147,6 @@ export function createCatalog(items: readonly CatalogItem[]): Catalog {
       byPriceMap.get(`${provider}:${priceId}`),
   });
 }
+
+/** Design-contract alias (docs/commerce.design.md §10). */
+export const defineCatalog = createCatalog;

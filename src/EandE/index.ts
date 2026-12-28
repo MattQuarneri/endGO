@@ -412,6 +412,14 @@ export function mountEandE(app: MountableApp, service: EandEService, options: Ea
       return Response.json(result, { status: result.accepted > 0 ? 200 : 403 });
     },
   });
+  app.end(`${prefix}/events`, {
+    POST: async (ctx: Ctx) => {
+      const body = await readJson(ctx);
+      if (typeof body.vid !== 'string' || !Array.isArray(body.events)) return bad('vid_and_events_required');
+      const result = await service.ingestUsage(body.vid, body.events as UsageEvent[]);
+      return Response.json(result, { status: result.accepted > 0 ? 200 : 403 });
+    },
+  });
   app.end(`${prefix}/offers`, {
     GET: async (ctx: Ctx) => {
       const url = new URL(ctx.request.raw.url);
@@ -493,3 +501,7 @@ export function mountEandE(app: MountableApp, service: EandEService, options: Ea
     },
   });
 }
+
+/** Design-contract alias (docs/eande.design.md §8). */
+export const createEandE = createEandEService;
+export type EandE = EandEService;
