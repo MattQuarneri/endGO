@@ -254,7 +254,15 @@ function toWebRequest(nodeReq: NodeIncomingMessage): ConvertedRequest {
   markRequestTransport(request, nodeReq.httpVersionMajor === 2 ? 'http2' : 'http1');
   return {
     request,
-    hasUnreadBody: () => declaredBody && !bodyEnded,
+    // HTTP/2 DATA frames need no content-length/transfer-encoding
+    // declaration, so an un-ended body-capable h2 request is unread
+    // by definition after an early response.
+    hasUnreadBody: () =>
+      !bodyEnded &&
+      (declaredBody ||
+        (nodeReq.httpVersionMajor === 2 &&
+          method !== 'GET' &&
+          method !== 'HEAD')),
   };
 }
 
