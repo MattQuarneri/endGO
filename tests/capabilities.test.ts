@@ -157,9 +157,28 @@ describe('fail-closed holes found in review (2026-12-18)', () => {
     const op = operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1' });
     expect(() => reconcileCapabilities(
       [{ endpoint: '/billing', grpc: { require: 'native' } }],
-      declaredManifest('node'),
+      declaredManifest('aws-ecs-alb'),
       op,
     )).toThrow(/ENDGO_TRANSPORTS/);
+  });
+
+  test('node does not pass native grpc or trailers requirements it cannot serve', () => {
+    const m = declaredManifest('node');
+    expect(m.features.trailers).toBe(false);
+    expect(m.transports.grpc.modes).not.toContain('native');
+    expect(() => reconcileCapabilities(
+      [{ endpoint: '/billing', grpc: { require: 'native' } }],
+      m,
+    )).toThrow(/requires grpc mode native/);
+    expect(() => reconcileCapabilities(
+      [{ endpoint: '/billing', require: ['trailers'] }],
+      m,
+    )).toThrow(/does not provide/);
+    const r = reconcileCapabilities(
+      [{ endpoint: '/billing', grpc: { prefer: 'native', fallback: 'grpc-web' } }],
+      m,
+    );
+    expect(r.grpcMode).toBe('grpc-web');
   });
 
   test('unknown runtime fails closed instead of inheriting the node profile', () => {
@@ -170,7 +189,7 @@ describe('fail-closed holes found in review (2026-12-18)', () => {
     const r = reconcileCapabilities([
       { endpoint: '/a', grpc: { require: 'native' } },
       { endpoint: '/b', grpc: { require: 'grpc-web' } },
-    ], declaredManifest('node'));
+    ], declaredManifest('aws-ecs-alb'));
     expect(r.grpcModes).toEqual({ '/a': 'native', '/b': 'grpc-web' });
     expect(r.grpcMode).toBeNull();
     expect(r.decisions.join(' ')).toContain('disagree on mode');
@@ -225,9 +244,11 @@ describe('connection transports in the manifest (tcp/udp, honest claims)', () =>
     expectSupport('node', 'native', 'native');
     expectSupport('bun', 'native', 'beta');
     expectSupport('deno', 'native', 'beta');
-    // Cloudflare inbound TCP is a beta platform path, not an endGO shell;
+    // Cloudflare inbound TCP is a beta platform path, but no endGO
+    // shell implements it, so the adapter claim is none (a beta claim
+    // would satisfy a requirement the shell fails closed on).
     // UDP is none. Fastly has no profile at all (pinned below).
-    expectSupport('cloudflare-workers', 'beta', 'none');
+    expectSupport('cloudflare-workers', 'none', 'none');
     expectSupport('aws-lambda', 'none', 'none');
     expectSupport('aws-ecs-alb', 'none', 'none');
     expectSupport('gcp-cloud-run', 'none', 'none');
@@ -269,12 +290,17 @@ describe('connection transports in the manifest (tcp/udp, honest claims)', () =>
     );
     expect(r.enabled).toContain('tcp');
     expect(r.enabled).toContain('udp');
-    // Beta satisfies with a recorded decision (Cloudflare TCP, Bun UDP).
+    // Beta satisfies with a recorded decision (Bun UDP).
     const beta = reconcileCapabilities(
-      [{ endpoint: 'echo', require: ['tcp'] }],
-      declaredManifest('cloudflare-workers'),
+      [{ endpoint: 'echo', require: ['udp'] }],
+      declaredManifest('bun'),
     );
     expect(beta.decisions.join(' ')).toContain('beta');
+    // Cloudflare TCP is none, not beta: the shell fails closed there.
+    expect(() => reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['tcp'] }],
+      declaredManifest('cloudflare-workers'),
+    )).toThrow(/does not provide/);
     expect(() => reconcileCapabilities(
       [{ endpoint: 'echo', require: ['udp'] }],
       declaredManifest('cloudflare-workers'),

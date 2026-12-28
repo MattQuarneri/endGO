@@ -788,11 +788,27 @@ describe('TCP shell over a fake host', () => {
       }),
     ).rejects.toThrow(/no manifest/);
 
+    // Cloudflare TCP is manifest 'none' (beta platform path, no
+    // shell): reconciliation refuses before bind, even with a host.
+    const cfHost = new FakeTcpHost();
+    await expect(
+      serveTcp(echoTcp(), {
+        port: 0,
+        host: cfHost,
+        manifest: declaredManifest('cloudflare-workers'),
+      }),
+    ).rejects.toThrow(/does not provide/);
+    expect(cfHost.listenCalls).toBe(0);
+
     // Beta satisfaction is recorded on the handle.
+    const betaManifest = declaredManifest('node');
     const betaHandle = await serveTcp(echoTcp(), {
       port: 0,
       host: new FakeTcpHost(),
-      manifest: declaredManifest('cloudflare-workers'),
+      manifest: {
+        ...betaManifest,
+        transports: { ...betaManifest.transports, tcp: 'beta' as const },
+      },
     });
     expect(betaHandle.decisions.join(' ')).toContain('beta');
     await betaHandle.close();

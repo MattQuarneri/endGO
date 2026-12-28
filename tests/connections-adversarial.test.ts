@@ -891,3 +891,14 @@ describe('low findings: topic-to-nobody, effects after close, bun phantom, node 
     await handle.close();
   });
 });
+
+describe('low: explicit host assertion is recorded honestly', () => {
+  test('handle.decisions names the composition-root host assertion', async () => {
+    const handle = await serveTcp(echoTcp(), {
+      port: 0,
+      host: new FakeTcpHost(),
+    });
+    expect(handle.decisions.join(' ')).toContain('explicit host seam');
+    await handle.close();
+  });
+});

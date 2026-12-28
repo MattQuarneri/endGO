@@ -439,7 +439,13 @@ function reconcileBeforeBind(
       options.manifest,
       options.operator ?? {},
     );
-    return reconciled.decisions;
+    return hasExplicitHost
+      ? [
+          ...reconciled.decisions,
+          `endpoint ${endpoint.id}: explicit host seam supplied by the composition root; ` +
+            'the seam is operator-asserted, the manifest claim above still had to reconcile',
+        ]
+      : reconciled.decisions;
   }
   if (hasExplicitHost) {
     if (options.operator) {
@@ -454,7 +460,10 @@ function reconcileBeforeBind(
           `[${endpoint.require.join(', ')}] but no manifest was supplied to reconcile them`,
       );
     }
-    return [];
+    return [
+      `endpoint ${endpoint.id}: explicit host seam supplied by the composition root; ` +
+        `${endpoint.transport} is proven by binding, not by a manifest claim`,
+    ];
   }
   try {
     const manifest = probeRuntime();

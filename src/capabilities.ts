@@ -167,10 +167,15 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // Native gRPC is a public-beta Spectrum -> Container path, not a
       // Worker capability; grpc-web/connect transcoding is the Worker mode.
       t.grpc = { support: 'beta', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
-      // Inbound TCP is a beta Spectrum -> Worker connect() platform path;
-      // the endGO TCP shell does not implement it and fails closed there.
-      // UDP is not available. Neither is a native claim.
-      t.tcp = 'beta'; t.udp = 'none';
+      // Inbound TCP is a beta Spectrum -> Worker connect() platform
+      // path, but the endGO TCP shell does not implement it and fails
+      // closed there — so the adapter claim is 'none', not 'beta': a
+      // beta claim would satisfy a tcp requirement the shell cannot
+      // serve (same rule as Node websocket below). An explicit host
+      // seam supplied by the composition root is the only way in,
+      // and that assertion is recorded, not manifest-satisfied.
+      // UDP is not available.
+      t.tcp = 'none'; t.udp = 'none';
       f.requestBodyStreaming = true; f.responseStreaming = true;
       e.model = 'request-scoped'; e.backgroundAfterResponse = true; e.scaleToZero = true;
       break;
@@ -222,8 +227,15 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // No endGO WebSocket shell on Node yet (upgrade event, bring your
       // own framing): claim none so requirements fail at boot.
       t.websocket = { support: 'none', over: [], hibernation: false };
-      t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
-      f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // The Node HTTP/2 shell terminates h2c, but trailers are not
+      // surfaced to handlers and native gRPC binding modes are
+      // capability step (c), still ahead (Matthew's mode calls open).
+      // Claiming native/trailers would pass requirements the shell
+      // cannot serve, so Node is translated-only until step (c) lands
+      // — same honesty rule as Bun/Deno. Container profiles above
+      // keep their declared platform-ingress native claims.
+      t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       // TCP/UDP via node:net/node:dgram shells; HTTP/2 via explicit serveNode http2 option.
       t.tcp = 'native'; t.udp = 'native';
       break;
