@@ -5,6 +5,8 @@
 export {
   StreamMultiplexer,
   adaptWebSocket,
+  WS_PENDING_DEFAULTS,
+  type WsAdaptOptions,
   type WsAttachOptions,
   type WsSocket,
 } from './multiplexer.js';

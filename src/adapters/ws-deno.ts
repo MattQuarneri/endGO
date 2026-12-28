@@ -13,6 +13,7 @@ import {
 import type { Requestor } from '../types.js';
 import {
   StreamMultiplexer,
+  wsMessageByteLength,
   type WsAttachOptions,
   type WsSocket,
 } from '../ws/multiplexer.js';
@@ -29,13 +30,15 @@ export interface DenoWsOptions extends Omit<WsAttachOptions, 'path'> {
   /** Origin allowlist check; return false to reject before upgrade. */
   readonly checkOrigin?: (request: Request) => boolean;
   /**
-   * Max inbound messages buffered while the multiplexer attach gate
-   * (authorize / conn.open) runs, before handlers register.
-   * Default 64. Past the bound the socket is closed 1009 and the
-   * buffered messages are dropped — never unbounded buffering.
+   * Max inbound messages retained while the multiplexer attach gate
+   * (authorize / conn.open) runs, before handlers register — and,
+   * after attach, pending decode behind a slow Blob. Counted at
+   * message-event time, before queueing. Default 64. Past the bound
+   * the socket is closed 1009 promptly and retained messages are
+   * dropped — never unbounded buffering.
    */
   readonly maxAttachBufferedMessages?: number;
-  /** Byte bound for the same attach-gate buffer. Default 1 MiB. */
+  /** Byte bound for the same retained-message buffer. Default 1 MiB. */
   readonly maxAttachBufferedBytes?: number;
   /**
    * Deno-global-shaped host; defaults to the runtime global.
@@ -56,8 +59,10 @@ function positiveIntOption(value: number | undefined, fallback: number, label: s
  * Adapt a Deno WebSocket to the multiplexer socket seam, buffering
  * inbound messages/close that arrive before the multiplexer registers
  * its handlers (attach runs the conn.open gate first), then flushing
- * them in arrival order. The buffer is bounded in count and bytes;
- * past the bound the socket closes 1009 and buffered messages drop.
+ * them in arrival order. Retention is bounded in count and bytes,
+ * reserved at message-event time (including messages queued behind
+ * a slow Blob read); past the bound the socket closes 1009 promptly
+ * and retained messages drop.
  *
  * Binary frames: the shell sets binaryType 'arraybuffer' before
  * attaching. A Blob delivered anyway (host ignored the setting) is
@@ -71,19 +76,26 @@ function bufferedDenoSocket(
 ): WsSocket {
   const bufferedMessages: Array<string | Uint8Array> = [];
   let bufferedBytes = 0;
+  // Reserved at message-event time: buffered pre-attach messages
+  // plus anything queued behind a slow Blob decode. The cap is
+  // enforced against this, not at delivery time.
+  let reservedMessages = 0;
+  let reservedBytes = 0;
   let bufferedClose: { code?: number; reason?: string } | null = null;
   let messageFn: ((data: string | Uint8Array) => void) | null = null;
   let closeFn: ((code?: number, reason?: string) => void) | null = null;
   let dead = false;
   // Serializes async Blob reads so delivery stays in arrival order.
   let chain: Promise<void> = Promise.resolve();
-  const encoder = new TextEncoder();
+  let chainPending = 0;
 
   const fail = (code: number, reason: string): void => {
     if (dead) return;
     dead = true;
     bufferedMessages.length = 0;
     bufferedBytes = 0;
+    reservedMessages = 0;
+    reservedBytes = 0;
     try {
       socket.close(code, reason);
     } catch {
@@ -96,49 +108,69 @@ function bufferedDenoSocket(
   const deliver = (data: string | Uint8Array, byteLength: number): void => {
     if (dead) return;
     if (messageFn) {
+      reservedMessages -= 1;
+      reservedBytes -= byteLength;
       messageFn(data);
       return;
     }
-    if (
-      bufferedMessages.length + 1 > limits.maxMessages ||
-      bufferedBytes + byteLength > limits.maxBytes
-    ) {
-      fail(1009, 'attach buffer limit exceeded');
-      return;
-    }
+    // Reservation already counted this message; it stays reserved
+    // while buffered until the attach flush releases it.
     bufferedMessages.push(data);
     bufferedBytes += byteLength;
   };
 
+  const process = async (data: unknown, byteLength: number): Promise<void> => {
+    if (dead) return;
+    if (typeof data === 'string') {
+      deliver(data, byteLength);
+    } else if (data instanceof Uint8Array) {
+      deliver(data, byteLength);
+    } else if (data instanceof ArrayBuffer) {
+      deliver(new Uint8Array(data), byteLength);
+    } else if (ArrayBuffer.isView(data)) {
+      const bytes = new Uint8Array(
+        data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+      );
+      deliver(bytes, byteLength);
+    } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      deliver(new Uint8Array(await data.arrayBuffer()), byteLength);
+    } else {
+      fail(1003, 'unsupported WebSocket data type');
+    }
+  };
+
   socket.addEventListener('message', (event: { data?: unknown }) => {
+    if (dead) return;
     const data = event.data;
-    chain = chain.then(async () => {
-      if (dead) return;
-      if (typeof data === 'string') {
-        deliver(data, encoder.encode(data).length);
-      } else if (data instanceof Uint8Array) {
-        deliver(data, data.length);
-      } else if (data instanceof ArrayBuffer) {
-        deliver(new Uint8Array(data), data.byteLength);
-      } else if (ArrayBuffer.isView(data)) {
-        const bytes = new Uint8Array(
-          data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
-        );
-        deliver(bytes, bytes.length);
-      } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-        // Count the Blob against the attach bound before reading it.
-        if (!messageFn && bufferedBytes + data.size > limits.maxBytes) {
-          fail(1009, 'attach buffer limit exceeded');
-          return;
-        }
-        const bytes = new Uint8Array(await data.arrayBuffer());
-        deliver(bytes, bytes.length);
-      } else {
-        fail(1003, 'unsupported WebSocket data type');
-      }
-    }).catch(() => {
-      fail(1011, 'WebSocket message decode failed');
-    });
+    // Reserve before chaining: a flood behind one slow Blob hits
+    // the cap at event time and closes 1009 promptly, instead of
+    // accumulating in the chain until the Blob finishes.
+    const byteLength = wsMessageByteLength(data);
+    if (
+      reservedMessages + 1 > limits.maxMessages ||
+      reservedBytes + byteLength > limits.maxBytes
+    ) {
+      fail(1009, 'attach buffer limit exceeded');
+      return;
+    }
+    reservedMessages += 1;
+    reservedBytes += byteLength;
+    const isBlob = typeof Blob !== 'undefined' && data instanceof Blob;
+    if (!isBlob && chainPending === 0) {
+      void process(data, byteLength).catch(() => {
+        fail(1011, 'WebSocket message decode failed');
+      });
+      return;
+    }
+    chainPending += 1;
+    chain = chain
+      .then(() => process(data, byteLength))
+      .catch(() => {
+        fail(1011, 'WebSocket message decode failed');
+      })
+      .finally(() => {
+        chainPending -= 1;
+      });
   });
   socket.addEventListener('close', (event: { code?: number; reason?: string }) => {
     if (dead) return;
@@ -151,8 +183,11 @@ function bufferedDenoSocket(
     close: (code, reason) => socket.close(code, reason),
     onMessage: (fn) => {
       messageFn = fn;
-      for (const message of bufferedMessages.splice(0)) fn(message);
+      const flushed = bufferedMessages.splice(0);
+      reservedMessages -= flushed.length;
+      reservedBytes -= bufferedBytes;
       bufferedBytes = 0;
+      for (const message of flushed) fn(message);
     },
     onClose: (fn) => {
       closeFn = fn;

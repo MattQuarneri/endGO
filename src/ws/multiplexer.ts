@@ -51,6 +51,42 @@ export interface WsSocket {
   onClose?(fn: (code?: number, reason?: string) => void): void;
 }
 
+/** Pending-decode buffering defaults (finite; see WsAdaptOptions). */
+export const WS_PENDING_DEFAULTS = Object.freeze({
+  maxPendingMessages: 64,
+  maxPendingBytes: 1024 * 1024,
+});
+
+export interface WsAdaptOptions {
+  /**
+   * Max inbound messages retained pending decode/delivery — counted
+   * at message-event time, including messages queued behind a slow
+   * Blob read. Default 64. Past the bound the socket is closed 1009
+   * promptly, never unbounded retention.
+   */
+  readonly maxPendingMessages?: number;
+  /** Byte bound for the same pending queue. Default 1 MiB. */
+  readonly maxPendingBytes?: number;
+}
+
+function positiveIntOption(value: number | undefined, fallback: number, label: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new TypeError(`adaptWebSocket: ${label} must be a positive integer`);
+  }
+  return value;
+}
+
+/** Byte size of a raw WebSocket message, known at event time. */
+export function wsMessageByteLength(data: unknown): number {
+  if (typeof data === 'string') return new TextEncoder().encode(data).length;
+  if (data instanceof Uint8Array) return data.length;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (ArrayBuffer.isView(data)) return data.byteLength;
+  if (typeof Blob !== 'undefined' && data instanceof Blob) return data.size;
+  return 0;
+}
+
 /**
  * Adapts a web-standard WebSocket (Bun/Workers/Deno) to
  * {@link WsSocket}. Binary frames are delivered as bytes: binaryType
@@ -58,56 +94,132 @@ export interface WsSocket {
  * anyway is read via arrayBuffer() in arrival order, and unknown
  * data types close the socket 1003 — binary is never coerced with
  * String(data) ("[object Blob]").
+ *
+ * Retention is bounded: every message reserves against the pending
+ * count/byte caps at message-event time, before it queues behind a
+ * slow Blob read, so a flood behind one slow decode closes 1009
+ * promptly instead of accumulating unboundedly in the chain.
  */
-export function adaptWebSocket(ws: {
-  send(data: string | Uint8Array): void;
-  close(code?: number, reason?: string): void;
-  addEventListener(type: string, fn: (event: any) => void): void;
-  binaryType?: string;
-}): WsSocket {
+export function adaptWebSocket(
+  ws: {
+    send(data: string | Uint8Array): void;
+    close(code?: number, reason?: string): void;
+    addEventListener(type: string, fn: (event: any) => void): void;
+    binaryType?: string;
+  },
+  opts: WsAdaptOptions = {},
+): WsSocket {
+  const maxMessages = positiveIntOption(
+    opts.maxPendingMessages,
+    WS_PENDING_DEFAULTS.maxPendingMessages,
+    'maxPendingMessages',
+  );
+  const maxBytes = positiveIntOption(
+    opts.maxPendingBytes,
+    WS_PENDING_DEFAULTS.maxPendingBytes,
+    'maxPendingBytes',
+  );
   try {
     if ('binaryType' in ws) ws.binaryType = 'arraybuffer';
   } catch {
     /* Blob handling below still delivers bytes */
   }
   let chain: Promise<void> = Promise.resolve();
+  let chainPending = 0;
+  let reservedMessages = 0;
+  let reservedBytes = 0;
   let dead = false;
+  let messageFn: ((data: string | Uint8Array) => void) | null = null;
+  let listening = false;
+
+  const fail = (code: number, reason: string): void => {
+    if (dead) return;
+    dead = true;
+    reservedMessages = 0;
+    reservedBytes = 0;
+    try {
+      ws.close(code, reason);
+    } catch {
+      /* host already gone */
+    }
+  };
+
+  const deliver = (data: string | Uint8Array, byteLength: number): void => {
+    if (dead) return;
+    reservedMessages -= 1;
+    reservedBytes -= byteLength;
+    messageFn?.(data);
+  };
+
+  const process = async (data: unknown, byteLength: number): Promise<void> => {
+    if (dead) return;
+    if (typeof data === 'string') deliver(data, byteLength);
+    else if (data instanceof Uint8Array) deliver(data, byteLength);
+    else if (data instanceof ArrayBuffer) deliver(new Uint8Array(data), byteLength);
+    else if (ArrayBuffer.isView(data)) {
+      deliver(
+        new Uint8Array(
+          data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+        ),
+        byteLength,
+      );
+    } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      deliver(new Uint8Array(await data.arrayBuffer()), byteLength);
+    } else {
+      fail(1003, 'unsupported WebSocket data type');
+    }
+  };
+
+  const onRawMessage = (data: unknown): void => {
+    if (dead) return;
+    // Reserve before chaining: the cap is enforced at event time,
+    // not whenever a slow Blob ahead in the chain finishes reading.
+    const byteLength = wsMessageByteLength(data);
+    if (
+      reservedMessages + 1 > maxMessages ||
+      reservedBytes + byteLength > maxBytes
+    ) {
+      fail(1009, 'pending message limit exceeded');
+      return;
+    }
+    reservedMessages += 1;
+    reservedBytes += byteLength;
+    const isBlob = typeof Blob !== 'undefined' && data instanceof Blob;
+    if (!isBlob && chainPending === 0) {
+      // Nothing retained ahead: deliver synchronously, reservation
+      // released in deliver(), so a fast burst cannot trip the cap.
+      void process(data, byteLength).catch(() => {
+        fail(1011, 'WebSocket message decode failed');
+      });
+      return;
+    }
+    chainPending += 1;
+    chain = chain
+      .then(() => process(data, byteLength))
+      .catch(() => {
+        fail(1011, 'WebSocket message decode failed');
+      })
+      .finally(() => {
+        chainPending -= 1;
+      });
+  };
+
   return {
     send: (data) => ws.send(data),
     close: (code, reason) => ws.close(code, reason),
-    onMessage: (fn) =>
-      ws.addEventListener('message', (event: any) => {
-        const data = event.data;
-        chain = chain.then(async () => {
-          if (dead) return;
-          if (typeof data === 'string') fn(data);
-          else if (data instanceof Uint8Array) fn(data);
-          else if (data instanceof ArrayBuffer) fn(new Uint8Array(data));
-          else if (ArrayBuffer.isView(data)) {
-            fn(new Uint8Array(
-              data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
-            ));
-          } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-            fn(new Uint8Array(await data.arrayBuffer()));
-          } else {
-            dead = true;
-            try {
-              ws.close(1003, 'unsupported WebSocket data type');
-            } catch {
-              /* host already gone */
-            }
-          }
-        }).catch(() => {
-          dead = true;
-          try {
-            ws.close(1011, 'WebSocket message decode failed');
-          } catch {
-            /* host already gone */
-          }
-        });
-      }),
+    onMessage: (fn) => {
+      messageFn = fn;
+      if (listening) return;
+      listening = true;
+      ws.addEventListener('message', (event: any) => onRawMessage(event.data));
+    },
     onClose: (fn) =>
-      ws.addEventListener('close', (event: any) => fn(event.code, event.reason)),
+      ws.addEventListener('close', (event: any) => {
+        dead = true;
+        reservedMessages = 0;
+        reservedBytes = 0;
+        fn(event.code, event.reason);
+      }),
   };
 }
 

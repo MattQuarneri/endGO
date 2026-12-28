@@ -9,6 +9,7 @@ import type { Requestor } from '../types.js';
 import {
   adaptWebSocket,
   StreamMultiplexer,
+  type WsAdaptOptions,
   type WsAttachOptions,
 } from '../ws/multiplexer.js';
 
@@ -20,7 +21,7 @@ export interface BunUpgradeServer {
   ): boolean;
 }
 
-export interface BunWsOptions extends Omit<WsAttachOptions, 'path'> {
+export interface BunWsOptions extends Omit<WsAttachOptions, 'path'>, WsAdaptOptions {
   /** Resolves the verified actor for a handshake request. */
   readonly actorFor: (request: Request) => Requestor | Promise<Requestor>;
   /** Origin allowlist check; return false to reject before upgrade. */
@@ -71,7 +72,7 @@ export function bunWebSocketHandlers(multiplexer: StreamMultiplexer) {
         path: string;
         opts: BunWsOptions;
       };
-      await multiplexer.attach(adaptWebSocket(ws), actor, {
+      await multiplexer.attach(adaptWebSocket(ws, opts), actor, {
         ...opts,
         path,
       });

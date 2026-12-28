@@ -257,8 +257,10 @@ subpath exports, never imported by the root entry:
   `endgo/adapters/ws-bun`, `endgo/adapters/ws-cloudflare`, and
   `endgo/adapters/ws-deno` (`denoUpgradeHandler`, HTTP/1.1 upgrade,
   fail-closed without `Deno.upgradeWebSocket`, `binaryType:
-  'arraybuffer'` + Blob-safe binary frames, attach-gate buffering
-  capped at 64 messages / 1 MiB default with close 1009 past it).
+  'arraybuffer'` + Blob-safe binary frames, attach-gate/pending
+  buffering capped at 64 messages / 1 MiB default, reserved at
+  message-event time behind slow Blob reads, close 1009 past it;
+  `adaptWebSocket` carries the same pending cap).
   Node and Fastly
   have no WebSocket shell (gaps — Node manifest `websocket: none`,
   so a `websocket` requirement there fails reconciliation).

@@ -9,7 +9,7 @@ import { endGO } from '../src/endGO.js';
 import { reply } from '../src/effects.js';
 import { createInitialRequestor } from '../src/requestor.js';
 import type { ServerContext } from '../src/types.js';
-import { StreamMultiplexer } from '../src/ws/index.js';
+import { adaptWebSocket, StreamMultiplexer } from '../src/ws/index.js';
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 async function until(fn: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -524,6 +524,105 @@ describe('adversarial review: Deno WS binary frames and attach-gate bound', () =
       await tick(20);
       expect(socket.frames()).toEqual([]); // buffered messages dropped
       expect(mux.connectionCount()).toBe(0);
+    }
+  });
+});
+
+describe('look-again: WS pending cap reserved at event time behind a slow Blob', () => {
+  class SlowBlob extends Blob {
+    constructor(
+      parts: BlobPart[],
+      private readonly gate: Promise<void>,
+    ) {
+      super(parts);
+    }
+    override async arrayBuffer(): Promise<ArrayBuffer> {
+      await this.gate;
+      return super.arrayBuffer();
+    }
+  }
+
+  test('Deno attach gate: flood behind slow Blob closes 1009 promptly', async () => {
+    let releaseBlob!: () => void;
+    const blobGate = new Promise<void>((r) => {
+      releaseBlob = r;
+    });
+    let releaseAuthorize!: () => void;
+    const authorizeGate = new Promise<void>((r) => {
+      releaseAuthorize = r;
+    });
+    const mux = new StreamMultiplexer(fakeServer());
+    mux.register('/chat/send', {
+      handler: (_actor, event) =>
+        reply({ echo: (event.input as { text: string }).text }),
+    });
+    const socket = new FakeDenoSocket();
+    const { denoGlobal } = fakeDeno(socket);
+    const handler = denoUpgradeHandler(mux, {
+      actorFor: () => actor,
+      denoGlobal,
+      maxAttachBufferedMessages: 2,
+      authorize: async () => {
+        await authorizeGate;
+        return true;
+      },
+    } as never);
+    const pending = handler(
+      new Request('https://example.com/chat', {
+        headers: { upgrade: 'websocket' },
+      }),
+    );
+    await tick(20); // upgrade done, attach gate held by authorize
+    const frame = (id: string) =>
+      JSON.stringify({ id, routeKey: '/chat/send', input: { text: id } });
+    socket.emit('message', { data: new SlowBlob([frame('slow')], blobGate) });
+    socket.emit('message', { data: frame('queued') });
+    // Third message exceeds the reserved cap while the Blob is
+    // still unread: 1009 now, not after the Blob resolves.
+    socket.emit('message', { data: frame('overflow') });
+    expect(socket.closedWith?.code).toBe(1009);
+    releaseBlob();
+    releaseAuthorize();
+    await pending;
+    await tick(20);
+    expect(socket.frames()).toEqual([]);
+  });
+
+  test('adaptWebSocket: flood behind slow Blob closes 1009 promptly (count and bytes)', async () => {
+    for (const opts of [{ maxPendingMessages: 2 }, { maxPendingBytes: 10 }]) {
+      let releaseBlob!: () => void;
+      const blobGate = new Promise<void>((r) => {
+        releaseBlob = r;
+      });
+      const listeners = new Map<string, Array<(event: never) => void>>();
+      let closedWith: number | undefined;
+      const ws = {
+        binaryType: 'blob',
+        send: () => {},
+        close: (code?: number) => {
+          closedWith = code;
+        },
+        addEventListener: (type: string, fn: (event: never) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+      };
+      const delivered: Array<string | Uint8Array> = [];
+      const adapted = adaptWebSocket(ws, opts);
+      adapted.onMessage?.((data) => delivered.push(data));
+      const emit = (data: unknown) => {
+        for (const fn of listeners.get('message') ?? []) {
+          fn({ data } as never);
+        }
+      };
+      emit(new SlowBlob(['12345678'], blobGate));
+      emit('queued-message');
+      emit('overflow-message');
+      expect(closedWith).toBe(1009);
+      releaseBlob();
+      await tick(20);
+      expect(delivered).toEqual([]);
     }
   });
 });

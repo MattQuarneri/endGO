@@ -168,8 +168,10 @@ honors the same contract:
    frames get a `FRAME_TOO_LARGE` error frame), TCP
    `maxMessageBytes` per framed message, UDP `maxDatagramBytes` per
    datagram, plus finite inbound-buffer, outbound-queue, connection,
-   queue, session, per-event emit, attach-gate (Deno WebSocket:
-   64 messages / 1 MiB default, close 1009 past the bound), and
+   queue, session, per-event emit, attach-gate/pending-decode
+   (WebSocket shells: 64 messages / 1 MiB default, reserved at
+   message-event time including behind a slow Blob read, close
+   1009 past the bound), and
    open/idle-time bounds on the connection shells. Oversize
    input is rejected (error frame/response, connection close, or
    datagram drop + telemetry) — never truncated into a
@@ -253,7 +255,13 @@ sockets to the same multiplexer. Binary frames are bytes, never
 coerced: the Deno shell sets `binaryType: 'arraybuffer'` (in the
 seam) and a Blob delivered anyway is read via `arrayBuffer()` in
 arrival order; unknown data types close 1003. The portable
-`adaptWebSocket` (Bun/Cloudflare) follows the same rule. Node (upgrade
+`adaptWebSocket` (Bun/Cloudflare) follows the same rule. Both
+reserve against the pending count/byte cap at message-event time,
+before queueing behind a slow Blob decode, so a flood behind one
+slow read closes 1009 promptly instead of accumulating in the
+decode chain (`maxAttachBufferedMessages`/`maxAttachBufferedBytes`
+on Deno, `maxPendingMessages`/`maxPendingBytes` on
+`adaptWebSocket` and the Bun/Cloudflare options). Node (upgrade
 event, bring-your-own framing) and Fastly have **no WebSocket
 shell** — gaps, stated as gaps; the Node profile claims
 `websocket: none`, so a `websocket` requirement there fails

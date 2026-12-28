@@ -9,6 +9,7 @@ import type { Requestor } from '../types.js';
 import {
   adaptWebSocket,
   StreamMultiplexer,
+  type WsAdaptOptions,
   type WsAttachOptions,
 } from '../ws/multiplexer.js';
 
@@ -20,7 +21,7 @@ export interface WorkersWebSocket {
   addEventListener(type: string, fn: (event: any) => void): void;
 }
 
-export interface CloudflareWsOptions extends Omit<WsAttachOptions, 'path'> {
+export interface CloudflareWsOptions extends Omit<WsAttachOptions, 'path'>, WsAdaptOptions {
   readonly actorFor: (request: Request) => Requestor | Promise<Requestor>;
   readonly checkOrigin?: (request: Request) => boolean;
   /**
@@ -70,7 +71,7 @@ export async function cloudflareUpgradeHandler(
   const actor = await opts.actorFor(request);
   const url = new URL(request.url);
   const attached = await multiplexer.attach(
-    adaptWebSocket(pair.server),
+    adaptWebSocket(pair.server, opts),
     actor,
     { ...opts, path: url.pathname, headers: request.headers }
   );
