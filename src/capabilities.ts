@@ -31,6 +31,10 @@ export interface CapabilityManifest {
       readonly modes: readonly GrpcMode[];
       readonly streaming: { readonly client: boolean; readonly server: boolean; readonly bidi: boolean };
     };
+    /** Raw TCP shell support (endgo/connections serveTcp). */
+    readonly tcp: Support;
+    /** Raw UDP shell support (endgo/connections serveUdp). */
+    readonly udp: Support;
   };
   readonly features: {
     readonly trailers: boolean;
@@ -52,7 +56,7 @@ export interface CapabilityManifest {
 }
 
 export type CapabilityName =
-  | 'http1' | 'http2' | 'http3' | 'websocket' | 'grpc'
+  | 'http1' | 'http2' | 'http3' | 'websocket' | 'grpc' | 'tcp' | 'udp'
   | 'trailers' | 'requestBodyStreaming' | 'responseStreaming'
   | 'fullDuplex' | 'earlyHints' | 'backgroundAfterResponse';
 
@@ -82,12 +86,14 @@ export interface ReconciledCapabilities {
 }
 
 export const KNOWN_CAPABILITIES: readonly CapabilityName[] = [
-  'http1', 'http2', 'http3', 'websocket', 'grpc',
+  'http1', 'http2', 'http3', 'websocket', 'grpc', 'tcp', 'udp',
   'trailers', 'requestBodyStreaming', 'responseStreaming',
   'fullDuplex', 'earlyHints', 'backgroundAfterResponse',
 ];
 
-export const KNOWN_TRANSPORTS = ['http1', 'http2', 'http3', 'websocket', 'grpc'] as const;
+export const KNOWN_TRANSPORTS = [
+  'http1', 'http2', 'http3', 'websocket', 'grpc', 'tcp', 'udp',
+] as const;
 
 /** ENDGO_CAPABILITY_REQUEST_BODY_STREAMING -> requestBodyStreaming. */
 const ENV_CAPABILITY_NAMES: Readonly<Record<string, CapabilityName>> = Object.fromEntries(
@@ -124,6 +130,7 @@ function baseManifest(adapter: string): Mutable<CapabilityManifest> {
       http1: 'none', http2: 'none', http3: 'none',
       websocket: { support: 'none', over: [], hibernation: false },
       grpc: { support: 'none', modes: [], streaming: { client: false, server: false, bidi: false } },
+      tcp: 'none', udp: 'none',
     },
     features: {
       trailers: false, requestBodyStreaming: false, responseStreaming: false,
@@ -160,6 +167,10 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // Native gRPC is a public-beta Spectrum -> Container path, not a
       // Worker capability; grpc-web/connect transcoding is the Worker mode.
       t.grpc = { support: 'beta', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
+      // Inbound TCP is a beta Spectrum -> Worker connect() platform path;
+      // the endGO TCP shell does not implement it and fails closed there.
+      // UDP is not available. Neither is a native claim.
+      t.tcp = 'beta'; t.udp = 'none';
       f.requestBodyStreaming = true; f.responseStreaming = true;
       e.model = 'request-scoped'; e.backgroundAfterResponse = true; e.scaleToZero = true;
       break;
@@ -167,6 +178,7 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'ingress';
       t.websocket = { support: 'ingress', over: ['http1'], hibernation: false };
       t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: false, bidi: false } };
+      t.tcp = 'none'; t.udp = 'none';
       f.responseStreaming = true;
       e.model = 'request-scoped'; e.scaleToZero = true;
       break;
@@ -175,6 +187,8 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       t.websocket = { support: 'native', over: ['http1'], hibernation: false };
       t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
       f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // ALB ingress is HTTP; no raw TCP/UDP shell claim for this profile.
+      t.tcp = 'none'; t.udp = 'none';
       break;
     case 'gcp-cloud-run':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';
@@ -182,6 +196,8 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
       f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       e.maxRequestMs = 3_600_000; e.scaleToZero = true;
+      // Cloud Run ingress is HTTP; no raw TCP/UDP shell claim.
+      t.tcp = 'none'; t.udp = 'none';
       break;
     case 'azure-container-apps':
       t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'none';
@@ -189,6 +205,8 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       t.grpc = { support: 'ingress', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
       f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
       e.maxRequestMs = 240_000; e.scaleToZero = true;
+      // No verified raw TCP/UDP shell claim for this profile; fail closed.
+      t.tcp = 'none'; t.udp = 'none';
       break;
     case 'bun':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'beta';
@@ -196,12 +214,18 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // HTTP/2 without trailers: native gRPC does not ride it (yet).
       t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
       f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // TCP via Bun.listen shell; UDP via Bun.udpSocket seam, beta until loopback receive/send is verified (unverified 2026-12-28).
+      t.tcp = 'native'; t.udp = 'beta';
       break;
     case 'node':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'none';
-      t.websocket = { support: 'native', over: ['http1'], hibernation: false };
+      // No endGO WebSocket shell on Node yet (upgrade event, bring your
+      // own framing): claim none so requirements fail at boot.
+      t.websocket = { support: 'none', over: [], hibernation: false };
       t.grpc = { support: 'native', modes: ['native', 'grpc-web', 'connect'], streaming: { client: true, server: true, bidi: true } };
       f.trailers = true; f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // TCP/UDP via node:net/node:dgram shells; HTTP/2 via explicit serveNode http2 option.
+      t.tcp = 'native'; t.udp = 'native';
       break;
     case 'deno':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'none';
@@ -210,13 +234,16 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       // expressible through Deno.serve alone.
       t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: true, bidi: false } };
       f.requestBodyStreaming = true; f.responseStreaming = true; f.fullDuplex = true;
+      // TCP via Deno.listen shell; UDP via Deno.listenDatagram, an unstable API (--unstable-net), hence beta.
+      t.tcp = 'native'; t.udp = 'beta';
       break;
     default:
       throw new CapabilityError(adapter, null, 'manifest', `unknown adapter profile: ${adapter}`);
   }
   for (const path of [
     'transports.http1', 'transports.http2', 'transports.http3',
-    'transports.websocket', 'transports.grpc', 'features', 'execution',
+    'transports.websocket', 'transports.grpc', 'transports.tcp',
+    'transports.udp', 'features', 'execution',
   ]) declare(m, path);
   return m;
 }
@@ -256,6 +283,14 @@ export function probeRuntime(env: Record<string, unknown> = globalThis as Record
   }
   if (isBun) {
     probed(m, 'transports.http1');
+    if (typeof (env.Bun as { listen?: unknown }).listen !== 'function') {
+      (m.transports as Mutable<CapabilityManifest['transports']>).tcp = 'none';
+    }
+    probed(m, 'transports.tcp');
+    if (typeof (env.Bun as { udpSocket?: unknown }).udpSocket !== 'function') {
+      (m.transports as Mutable<CapabilityManifest['transports']>).udp = 'none';
+    }
+    probed(m, 'transports.udp');
     const version = (env.Bun as { version?: string }).version ?? '';
     // HTTP/2 in Bun.serve landed in the 1.4 line; older Bun is http1-only.
     const [major, minor] = version.split('.').map(Number);
@@ -266,6 +301,16 @@ export function probeRuntime(env: Record<string, unknown> = globalThis as Record
     probed(m, 'transports.http2');
   }
   if (isDeno) {
+    if (typeof (env.Deno as { listen?: unknown }).listen !== 'function') {
+      (m.transports as Mutable<CapabilityManifest['transports']>).tcp = 'none';
+    }
+    probed(m, 'transports.tcp');
+    // listenDatagram is unstable (--unstable-net): absent without the
+    // flag, in which case UDP is none, not beta.
+    if (typeof (env.Deno as { listenDatagram?: unknown }).listenDatagram !== 'function') {
+      (m.transports as Mutable<CapabilityManifest['transports']>).udp = 'none';
+    }
+    probed(m, 'transports.udp');
     const upgrade = typeof (env.Deno as { upgradeWebSocket?: unknown }).upgradeWebSocket === 'function';
     if (!upgrade) {
       (m.transports as Mutable<CapabilityManifest['transports']>).websocket =
@@ -334,6 +379,8 @@ function supportOf(m: CapabilityManifest, cap: CapabilityName): Support | boolea
     case 'http3': return m.transports.http3;
     case 'websocket': return m.transports.websocket.support;
     case 'grpc': return m.transports.grpc.support;
+    case 'tcp': return m.transports.tcp;
+    case 'udp': return m.transports.udp;
     case 'backgroundAfterResponse': return m.execution.backgroundAfterResponse;
     default: return m.features[cap];
   }
@@ -398,6 +445,12 @@ export function reconcileCapabilities(
 
   for (const req of requirements) {
     for (const cap of req.require ?? []) {
+      if (!KNOWN_CAPABILITIES.includes(cap)) {
+        throw new CapabilityError(
+          cap, req.endpoint, 'requirements',
+          `endpoint ${req.endpoint} requires unknown capability "${cap}"; known capabilities: ${KNOWN_CAPABILITIES.join(', ')}`,
+        );
+      }
       if (!available(manifest, cap)) {
         throw new CapabilityError(
           cap, req.endpoint, 'manifest',
@@ -410,7 +463,7 @@ export function reconcileCapabilities(
           `endpoint ${req.endpoint} requires ${cap}, but operator config narrowed it off`,
         );
       }
-      if (transportAllow && ['http1', 'http2', 'http3', 'websocket', 'grpc'].includes(cap) && !transportAllow.has(cap)) {
+      if (transportAllow && (KNOWN_TRANSPORTS as readonly string[]).includes(cap) && !transportAllow.has(cap)) {
         throw new CapabilityError(
           cap, req.endpoint, 'operator',
           `endpoint ${req.endpoint} requires ${cap}, but ENDGO_TRANSPORTS does not enable it`,

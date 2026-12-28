@@ -5,6 +5,8 @@ import {
   operatorConfigFromEnv,
   reconcileCapabilities,
   CapabilityError,
+  KNOWN_ADAPTERS,
+  KNOWN_TRANSPORTS,
 } from '../src/capabilities.js';
 import { createSdep, parseSdepStatement } from '../src/sdep.js';
 
@@ -97,7 +99,7 @@ describe('reconcileCapabilities', () => {
   test('operator off narrows and blocks a requiring endpoint', () => {
     expect(() => reconcileCapabilities(
       [{ endpoint: '/live', require: ['websocket'] }],
-      declaredManifest('node'),
+      declaredManifest('bun'),
       { capabilities: { websocket: 'off' } },
     )).toThrow(/narrowed it off/);
   });
@@ -106,7 +108,7 @@ describe('reconcileCapabilities', () => {
     const op = operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1,http2' });
     expect(() => reconcileCapabilities(
       [{ endpoint: '/live', require: ['websocket'] }],
-      declaredManifest('node'),
+      declaredManifest('bun'),
       op,
     )).toThrow(/ENDGO_TRANSPORTS/);
   });
@@ -208,5 +210,131 @@ describe('SDEP META CAPABILITIES surfacing', () => {
       { subject: 'test', scopes: [] },
     );
     expect((result as { data: Record<string, unknown> }).data.deployment).toBeUndefined();
+  });
+});
+
+describe('connection transports in the manifest (tcp/udp, honest claims)', () => {
+  test('tcp/udp support per profile matches the shell matrix', () => {
+    const expectSupport = (adapter: string, tcp: string, udp: string) => {
+      const m = declaredManifest(adapter);
+      expect(m.transports.tcp).toBe(tcp as never);
+      expect(m.transports.udp).toBe(udp as never);
+      expect(m.provenance['transports.tcp']).toBe('declared');
+      expect(m.provenance['transports.udp']).toBe('declared');
+    };
+    expectSupport('node', 'native', 'native');
+    expectSupport('bun', 'native', 'beta');
+    expectSupport('deno', 'native', 'beta');
+    // Cloudflare inbound TCP is a beta platform path, not an endGO shell;
+    // UDP is none. Fastly has no profile at all (pinned below).
+    expectSupport('cloudflare-workers', 'beta', 'none');
+    expectSupport('aws-lambda', 'none', 'none');
+    expectSupport('aws-ecs-alb', 'none', 'none');
+    expectSupport('gcp-cloud-run', 'none', 'none');
+    expectSupport('azure-container-apps', 'none', 'none');
+  });
+
+  test('http3 is ingress/beta only, never native, on every profile', () => {
+    for (const adapter of KNOWN_ADAPTERS) {
+      expect(declaredManifest(adapter).transports.http3).not.toBe('native');
+    }
+    expect(declaredManifest('node').transports.http3).toBe('none');
+    expect(declaredManifest('deno').transports.http3).toBe('none');
+    expect(declaredManifest('bun').transports.http3).toBe('beta');
+    expect(declaredManifest('cloudflare-workers').transports.http3).toBe('ingress');
+  });
+
+  test('node claims no websocket shell; bun/deno/workers do', () => {
+    expect(declaredManifest('node').transports.websocket.support).toBe('none');
+    expect(declaredManifest('bun').transports.websocket.support).toBe('native');
+    expect(declaredManifest('deno').transports.websocket.support).toBe('native');
+    expect(declaredManifest('cloudflare-workers').transports.websocket.support).toBe('native');
+    expect(() => reconcileCapabilities(
+      [{ endpoint: '/live', require: ['websocket'] }],
+      declaredManifest('node'),
+    )).toThrow(/does not provide/);
+  });
+
+  test('no fastly-compute profile; probeRuntime fail-closes on unknown hosts', () => {
+    expect(() => declaredManifest('fastly-compute')).toThrow(CapabilityError);
+    expect(KNOWN_ADAPTERS).not.toContain('fastly-compute' as never);
+  });
+
+  test('tcp/udp are known transports and reconcile like other transports', () => {
+    expect(KNOWN_TRANSPORTS).toContain('tcp');
+    expect(KNOWN_TRANSPORTS).toContain('udp');
+    const r = reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['tcp', 'udp'] }],
+      declaredManifest('node'),
+    );
+    expect(r.enabled).toContain('tcp');
+    expect(r.enabled).toContain('udp');
+    // Beta satisfies with a recorded decision (Cloudflare TCP, Bun UDP).
+    const beta = reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['tcp'] }],
+      declaredManifest('cloudflare-workers'),
+    );
+    expect(beta.decisions.join(' ')).toContain('beta');
+    expect(() => reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['udp'] }],
+      declaredManifest('cloudflare-workers'),
+    )).toThrow(/does not provide/);
+  });
+
+  test('ENDGO_TRANSPORTS / ENDGO_CAPABILITY_* handle tcp/udp, env never widens', () => {
+    const op = operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'tcp,udp' });
+    expect(op.transports).toEqual(['tcp', 'udp']);
+    expect(() => operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'tpc' }))
+      .toThrow(/unknown transport/);
+    expect(() => operatorConfigFromEnv({ ENDGO_CAPABILITY_TPC: 'on' }))
+      .toThrow(/unknown capability/);
+    // =on cannot create UDP on Workers.
+    expect(() => reconcileCapabilities(
+      [], declaredManifest('cloudflare-workers'),
+      operatorConfigFromEnv({ ENDGO_CAPABILITY_UDP: 'on' }),
+    )).toThrow(/never assert a capability into existence/);
+    // =off narrows Node UDP and blocks a requiring endpoint.
+    expect(() => reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['udp'] }],
+      declaredManifest('node'),
+      operatorConfigFromEnv({ ENDGO_CAPABILITY_UDP: 'off' }),
+    )).toThrow(/narrowed it off/);
+    // Allowlist without tcp blocks a tcp endpoint.
+    expect(() => reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['tcp'] }],
+      declaredManifest('node'),
+      operatorConfigFromEnv({ ENDGO_TRANSPORTS: 'http1' }),
+    )).toThrow(/ENDGO_TRANSPORTS/);
+  });
+
+  test('probeRuntime downgrades tcp/udp when host seams are absent', () => {
+    const bunNoListen = probeRuntime({ Bun: { serve: () => {}, version: '1.4.4' } });
+    expect(bunNoListen.transports.tcp).toBe('none');
+    expect(bunNoListen.transports.udp).toBe('none');
+    const bunFull = probeRuntime({
+      Bun: { serve: () => {}, listen: () => {}, udpSocket: () => {}, version: '1.4.4' },
+    });
+    expect(bunFull.transports.tcp).toBe('native');
+    expect(bunFull.transports.udp).toBe('beta');
+    expect(bunFull.provenance['transports.tcp']).toBe('probed');
+    const denoStable = probeRuntime({
+      Deno: { serve: () => {}, listen: () => {}, upgradeWebSocket: () => {} },
+    });
+    expect(denoStable.transports.tcp).toBe('native');
+    expect(denoStable.transports.udp).toBe('none');
+    const denoUnstable = probeRuntime({
+      Deno: {
+        serve: () => {}, listen: () => {}, listenDatagram: () => {},
+        upgradeWebSocket: () => {},
+      },
+    });
+    expect(denoUnstable.transports.udp).toBe('beta');
+  });
+
+  test('unknown requirement capability fails closed', () => {
+    expect(() => reconcileCapabilities(
+      [{ endpoint: 'echo', require: ['tpc' as never] }],
+      declaredManifest('node'),
+    )).toThrow(/unknown capability/);
   });
 });

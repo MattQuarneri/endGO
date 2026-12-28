@@ -74,6 +74,8 @@ export {
   capabilitySummary,
   CapabilityError,
   KNOWN_ADAPTERS,
+  KNOWN_CAPABILITIES,
+  KNOWN_TRANSPORTS,
   type Support,
   type Provenance,
   type GrpcMode,

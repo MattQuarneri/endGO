@@ -657,9 +657,12 @@ export type EventKind =
 /** Transport that produced an event. */
 export type TransportKind =
   | 'http1'
+  | 'http2'
   | 'ws'
   | 'grpc'
   | 'http3'
+  | 'tcp'
+  | 'udp'
   | 'stdio'
   | 'internal';
 
@@ -694,7 +697,7 @@ export interface EndGOEvent<
   /** Lazily decoded & schema-validated logical input (RPC / MCP / validated HTTP). */
   readonly input: TInput;
   readonly signal: AbortSignal;
-  /** Raw HTTP Request when transport === 'http1' (kept out of pure event code). */
+  /** Raw HTTP Request when transport is http1/http2 (kept out of pure event code). */
   readonly rawRequest?: Request;
 }
 
