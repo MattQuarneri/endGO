@@ -54,7 +54,13 @@ export class CommerceError extends Error {
   }
 }
 
-const PLACEHOLDER = /placeholder|xxx|todo|changeme/i;
+// Placeholder bindings that must never reach a live catalog, including
+// the design doc's `pri_…` spelling and sandbox-looking `pri_test...`
+// ids (a test price bound in production grants real entitlements for
+// test payments). Real provider price ids are opaque alphanumerics and
+// contain none of these markers.
+const PLACEHOLDER =
+  /placeholder|xxx|todo|changeme|…|\.\.\.|^pri_test|([_-])test([_-]|$)|example|dummy|fake|sample|your[_-]/i;
 
 function fail(code: string, message: string): never {
   throw new CommerceError(code, message);
@@ -62,16 +68,18 @@ function fail(code: string, message: string): never {
 
 /**
  * Validate a catalog at boot. Throws CommerceError (fail closed) on:
- * duplicate SKUs, non-integer/negative prices, missing currency,
- * physical items bound to Paddle, missing/placeholder provider price
- * bindings, subscriptions without grants, and grant-less digital
- * items that are agent-purchasable (an agent must never sell nothing).
+ * duplicate SKUs, duplicate provider price bindings, non-integer/
+ * negative prices, missing currency, physical items bound to ANY
+ * provider (v1 is digital-only; Shopify is parked, so no half-built
+ * fulfillment path can ship), missing/placeholder provider price
+ * bindings, and grant-less non-physical items.
  */
 export function validateCatalog(items: readonly CatalogItem[]): readonly CatalogItem[] {
   if (!Array.isArray(items) || items.length === 0) {
     fail('catalog_empty', 'commerce catalog must declare at least one item');
   }
   const seen = new Set<string>();
+  const seenPrices = new Set<string>();
   for (const item of items) {
     if (!item || typeof item.sku !== 'string' || item.sku.trim() === '') {
       fail('catalog_sku', 'catalog item is missing a sku');
@@ -85,13 +93,14 @@ export function validateCatalog(items: readonly CatalogItem[]): readonly Catalog
       fail('catalog_provider', `catalog item ${item.sku} has unknown provider: ${String(item.provider)}`);
     }
     // The hard constraint: Paddle is a merchant of record for digital
-    // goods and services only. A physical item bound to Paddle is a
-    // boot error, never a runtime surprise at checkout.
-    if (item.kind === 'physical' && item.provider === 'paddle') {
+    // goods and services only, and v1 ships no physical provider at
+    // all (Shopify is parked). A physical item bound to ANY provider
+    // is a boot error, never a runtime surprise at checkout.
+    if (item.kind === 'physical') {
       fail(
-        'physical_on_paddle',
-        `catalog item ${item.sku} is physical but bound to Paddle; ` +
-          'Paddle supports digital goods/services only. Bind physical items to the parked Shopify seam.',
+        'physical_parked',
+        `catalog item ${item.sku} is physical but v1 is digital-only; ` +
+          'Paddle supports digital goods/services only and the Shopify physical seam is parked.',
       );
     }
     if (!Number.isInteger(item.priceMinor) || item.priceMinor < 0) {
@@ -114,13 +123,25 @@ export function validateCatalog(items: readonly CatalogItem[]): readonly Catalog
         );
       }
     }
+    if (item.providerPriceId) {
+      // One provider price maps to exactly one SKU; a duplicate binding
+      // would let a payment for the cheap item grant the expensive one.
+      const priceKey = `${item.provider}:${item.providerPriceId}`;
+      if (seenPrices.has(priceKey)) {
+        fail('catalog_duplicate_price', `duplicate provider price binding: ${priceKey}`);
+      }
+      seenPrices.add(priceKey);
+    }
     if (
       item.maxQuantityPerOrder !== undefined &&
       (!Number.isInteger(item.maxQuantityPerOrder) || item.maxQuantityPerOrder < 1)
     ) {
       fail('catalog_quantity', `catalog item ${item.sku} maxQuantityPerOrder must be a positive integer`);
     }
-    if (item.grantTtlMs !== undefined && !(item.grantTtlMs > 0)) {
+    if (
+      item.grantTtlMs !== undefined &&
+      !(Number.isFinite(item.grantTtlMs) && item.grantTtlMs > 0)
+    ) {
       fail('catalog_ttl', `catalog item ${item.sku} grantTtlMs must be positive`);
     }
   }

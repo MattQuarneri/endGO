@@ -20,6 +20,7 @@
 import { CommerceError } from './catalog.js';
 import type { CommerceEvent, CommerceStore, SubscriptionStatus } from './ledger.js';
 import type { CheckoutRequest, CheckoutResult, CommerceProvider } from './intents.js';
+import { readBodyCapped } from './body.js';
 
 /** Structural fetch seam: the subset of fetch this provider needs. */
 export interface FetchSeamResponse {
@@ -189,6 +190,8 @@ function buyerFrom(data: Obj) {
     vid: str(custom.vid),
     email: str(obj(data.customer).email) ?? str(data.email),
     providerCustomerId: str(data.customer_id),
+    orderRef: str(custom.order_ref),
+    agentId: str(custom.agent_id),
   };
 }
 
@@ -217,10 +220,12 @@ export function normalizePaddleEvent(payload: unknown): CommerceEvent {
     eventId: str(root.event_id) ?? '',
     provider: 'paddle' as const,
     rawType,
-    occurredAt: timeMs(root.occurred_at) ?? Date.now(),
+    // Missing/invalid occurred_at stays absent: derivation must not
+    // treat it as the newest event (it sorts before timed events).
+    occurredAt: timeMs(root.occurred_at),
     buyer: buyerFrom(data),
     items: itemsFrom(data),
-    currency: str(data.currency_code),
+    currency: str(data.currency_code)?.toUpperCase(),
   };
   if (rawType === 'transaction.completed' || rawType === 'transaction.paid') {
     const totals = obj(obj(data.details).totals);
@@ -228,11 +233,25 @@ export function normalizePaddleEvent(payload: unknown): CommerceEvent {
       ...base,
       type: 'purchase.completed',
       sourceId: str(data.id),
+      subscriptionId: str(data.subscription_id),
       amountMinor: minor(totals.grand_total) ?? minor(totals.total),
     };
   }
   if (rawType.startsWith('subscription.')) {
-    const statusRaw = str(data.status) ?? rawType.slice('subscription.'.length);
+    // The event type wins over data.status for lifecycle suffixes:
+    // a subscription.canceled whose payload still says "active" (stale
+    // snapshot) is a cancellation, never a grant. created/updated
+    // carry no lifecycle claim, so they fall back to data.status.
+    const EVENT_STATUS: Record<string, SubscriptionStatus> = {
+      'subscription.canceled': 'canceled',
+      'subscription.past_due': 'past_due',
+      'subscription.paused': 'paused',
+      'subscription.trialing': 'trialing',
+      'subscription.activated': 'active',
+      'subscription.resumed': 'active',
+    };
+    const statusRaw =
+      EVENT_STATUS[rawType] ?? str(data.status) ?? rawType.slice('subscription.'.length);
     const status: SubscriptionStatus = SUB_STATUSES.includes(statusRaw)
       ? (statusRaw as SubscriptionStatus)
       : 'incomplete';
@@ -252,7 +271,17 @@ export function normalizePaddleEvent(payload: unknown): CommerceEvent {
   }
   if (rawType === 'adjustment.created' || rawType === 'adjustment.updated') {
     const action = str(data.action);
-    const approved = str(data.status) === undefined || str(data.status) === 'approved';
+    // Only an explicitly approved adjustment moves money state. A
+    // missing status is pending, never approved.
+    const approved = str(data.status) === 'approved';
+    if (action === 'chargeback_warning') {
+      return {
+        ...base,
+        type: 'purchase.chargeback_warning',
+        sourceId: str(data.transaction_id),
+        amountMinor: minor(obj(data.totals).total),
+      };
+    }
     const totals = obj(data.totals);
     const amountMinor = minor(totals.total);
     if (approved && action === 'refund') {
@@ -374,10 +403,11 @@ export function paddleWebhookHandler(
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
   const now = options.now ?? (() => Date.now());
   return async (request: Request): Promise<Response> => {
-    const rawBody = await request.text();
-    if (new TextEncoder().encode(rawBody).length > maxBodyBytes) {
+    const capped = await readBodyCapped(request, maxBodyBytes);
+    if (!capped.ok) {
       return Response.json({ error: 'body_too_large' }, { status: 413 });
     }
+    const rawBody = capped.text;
     const verdict = await verifyPaddleSignature(
       rawBody,
       request.headers.get('paddle-signature'),
