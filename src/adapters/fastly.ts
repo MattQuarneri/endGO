@@ -76,7 +76,7 @@ export function serveFastly<TEnv = Record<string, unknown>>(
     host = validateFastlyGlobal(globalThis);
   } catch {
     throw new Error(
-      'Fastly Compute runtime is not available (no addEventListener host global). Use export default app for Cloudflare Workers, serveDeno from "endGO/adapters/deno" for Deno, serveBun from "endGO/adapters/bun" for Bun, or serveNode from "endGO/adapters/node" for Node.js.'
+      'Fastly Compute runtime is not available (no addEventListener host global). Use export default app for Cloudflare Workers, serveDeno from "endgo/adapters/deno" for Deno, serveBun from "endgo/adapters/bun" for Bun, or serveNode from "endgo/adapters/node" for Node.js.'
     );
   }
   const hostKey = (globalThis as { addEventListener?: unknown }).addEventListener;

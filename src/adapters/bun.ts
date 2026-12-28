@@ -34,7 +34,7 @@ export function serveBun(
     bunGlobal = validateBunGlobal((globalThis as { Bun?: unknown }).Bun);
   } catch {
     throw new Error(
-      'Bun runtime is not available. Use app.fetch for Cloudflare Workers/Deno or serveNode from "endGO/adapters/node" for Node.js.'
+      'Bun runtime is not available. Use export default app for Cloudflare Workers, serveDeno/denoFetchHandler from "endgo/adapters/deno" for Deno, serveFastly from "endgo/adapters/fastly" for Fastly Compute, or serveNode from "endgo/adapters/node" for Node.js.'
     );
   }
 

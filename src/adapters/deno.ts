@@ -72,7 +72,7 @@ export function serveDeno<TEnv = Record<string, unknown>>(
     denoGlobal = validateDenoGlobal((globalThis as { Deno?: unknown }).Deno);
   } catch {
     throw new Error(
-      'Deno runtime is not available. Use export default app for Cloudflare Workers, serveFastly from "endGO/adapters/fastly" for Fastly Compute, serveBun from "endGO/adapters/bun" for Bun, or serveNode from "endGO/adapters/node" for Node.js.'
+      'Deno runtime is not available. Use export default app for Cloudflare Workers, serveFastly from "endgo/adapters/fastly" for Fastly Compute, serveBun from "endgo/adapters/bun" for Bun, or serveNode from "endgo/adapters/node" for Node.js.'
     );
   }
 

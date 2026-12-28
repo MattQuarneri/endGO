@@ -556,7 +556,7 @@ export class endGO<
     }
 
     throw new Error(
-      'endGO.listen() requires the Bun runtime. Use `export default app` (app.fetch) for Cloudflare Workers/Deno, or `serveNode(app, options)` from "endGO/adapters/node" for Node.js.'
+      'endGO.listen() requires the Bun runtime (app.listen/serveBun). Use `export default app` for Cloudflare Workers, serveDeno/denoFetchHandler from "endgo/adapters/deno" for Deno, serveFastly from "endgo/adapters/fastly" for Fastly Compute, or `serveNode(app, options)` from "endgo/adapters/node" for Node.js.'
     );
   }
 
