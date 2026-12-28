@@ -22,6 +22,8 @@
     "paths": {
       "node:fs/promises": ["./src/platform/node-fs-promises.d.ts"],
       "node:http": ["./src/platform/node-http.d.ts"],
+      "node:net": ["./src/platform/node-net.d.ts"],
+      "node:dgram": ["./src/platform/node-dgram.d.ts"],
       "bun:sqlite": ["./src/platform/bun-sqlite.d.ts"]
     }
   },

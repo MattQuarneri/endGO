@@ -10,8 +10,12 @@ import { Database } from 'bun:sqlite';
 
 import { serveBun } from '../src/adapters/bun.js';
 import type {
+  BunConnectionGlobalLike,
   BunGlobalLike,
   BunServeLike,
+  BunTcpListenerLike,
+  BunTcpSocketLike,
+  BunUdpSocketLike,
   SqliteDatabaseConstructor,
   SqliteDatabaseLike,
   SqliteModuleLike,
@@ -30,8 +34,26 @@ const databaseInstanceCheck: AssertAssignable<InstanceType<typeof Database>, Sql
 const bunGlobal: BunGlobalLike = Bun;
 const bunServe: BunServeLike = Bun.serve;
 
+// Bun.listen / Bun.udpSocket -> connection seams (endgo/connections).
+const bunConnectionGlobal: BunConnectionGlobalLike = Bun;
+const bunConnectionCheck: AssertAssignable<typeof Bun, BunConnectionGlobalLike> = true;
+const bunTcpListenerCheck: AssertAssignable<
+  Bun.TCPSocketListener<unknown>,
+  BunTcpListenerLike
+> = true;
+const bunTcpSocketCheck: AssertAssignable<Bun.Socket<unknown>, BunTcpSocketLike> = true;
+const bunUdpSocketCheck: AssertAssignable<
+  Awaited<ReturnType<typeof Bun.udpSocket>>,
+  BunUdpSocketLike
+> = true;
+
 export {
+  bunConnectionCheck,
+  bunConnectionGlobal,
   bunGlobal,
+  bunTcpListenerCheck,
+  bunTcpSocketCheck,
+  bunUdpSocketCheck,
   bunServe,
   databaseConstructor,
   databaseInstanceCheck,

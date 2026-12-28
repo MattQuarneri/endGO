@@ -8,7 +8,11 @@
 // file is type-only evidence: it is never emitted or shipped.
 import { denoFetchHandler, serveDeno, type DenoFetchApp } from '../src/adapters/deno.js';
 import type {
+  DenoConnLike,
+  DenoConnectionGlobalLike,
+  DenoDatagramConnLike,
   DenoGlobalLike,
+  DenoListenerLike,
   DenoServeHandlerLike,
   DenoServerLike,
 } from '../src/platform/seams.js';
@@ -39,4 +43,24 @@ const serverFromOptions: Deno.HttpServer = Deno.serve({
 });
 const serverCheck: AssertAssignable<Deno.HttpServer, DenoServerLike> = true;
 
-export { defaultExport, denoGlobal, handler, seamHandlerCheck, serverFromOptions, serverCheck, serveDeno };
+// Deno.listen / listenDatagram / upgradeWebSocket -> connection seams.
+// listenDatagram is unstable (--unstable-net); its type is still checked
+// here so the seam cannot drift from the real surface.
+const denoConnectionGlobal: DenoConnectionGlobalLike = Deno;
+const denoListenerCheck: AssertAssignable<Deno.Listener, DenoListenerLike> = true;
+const denoConnCheck: AssertAssignable<Deno.Conn, DenoConnLike> = true;
+const denoDatagramCheck: AssertAssignable<Deno.DatagramConn, DenoDatagramConnLike> = true;
+
+export {
+  defaultExport,
+  denoConnCheck,
+  denoConnectionGlobal,
+  denoDatagramCheck,
+  denoGlobal,
+  denoListenerCheck,
+  handler,
+  seamHandlerCheck,
+  serverFromOptions,
+  serverCheck,
+  serveDeno,
+};

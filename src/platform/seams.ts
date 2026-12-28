@@ -214,6 +214,255 @@ export interface FastlyGlobalLike {
   addEventListener: (type: 'fetch', listener: FastlyFetchListenerLike) => void;
 }
 
+
+// ---------------------------------------------------------------------------
+// Connection seams (TCP/UDP shells, endgo/connections)
+//
+// The neutral host seam is endGO-owned: a composition root supplies a
+// TcpHostLike/UdpHostLike (tests, an unknown platform), or the shell
+// resolves Bun.listen/Bun.udpSocket, Deno.listen/listenDatagram, or
+// node:net/node:dgram through the platform seams below and adapts them
+// to the neutral shape. Nothing platform-shaped crosses into handlers:
+// no socket object, no peer address as identity or env (a UDP sender
+// address is only a reply destination / session-affinity key, and an
+// untrusted claim at that — see docs/connection-adapters.design.md §2.8).
+// ---------------------------------------------------------------------------
+
+export interface ConnectionAddress {
+  readonly hostname?: string;
+  readonly port: number;
+}
+
+export interface TcpConnectionLike {
+  /** Returns false (or a promise of false) when the host buffer is full. */
+  write: (data: Uint8Array) => boolean | void | Promise<boolean | void>;
+  /** Graceful half-close of our side after queued writes flush. */
+  end: () => void | Promise<void>;
+  destroy?: () => void;
+  pause?: () => void;
+  resume?: () => void;
+  onData: (fn: (chunk: Uint8Array) => void) => void;
+  /** Peer half-close (FIN): no more input, writes may still flush. */
+  onEnd?: (fn: () => void) => void;
+  onClose: (fn: () => void) => void;
+  onError?: (fn: (err: unknown) => void) => void;
+  onDrain?: (fn: () => void) => void;
+}
+
+export interface TcpListenerLike {
+  readonly address: ConnectionAddress;
+  close: () => void | Promise<void>;
+  /** Post-bind listener errors (accept loop failure), if the host has any. */
+  onError?: (fn: (err: unknown) => void) => void;
+}
+
+export interface TcpHostLike {
+  listen: (
+    options: { port: number; hostname?: string },
+    onConnection: (connection: TcpConnectionLike) => void,
+  ) => TcpListenerLike | Promise<TcpListenerLike>;
+}
+
+export interface UdpSenderLike {
+  readonly hostname: string;
+  readonly port: number;
+}
+
+export interface UdpSocketLike {
+  readonly address: ConnectionAddress;
+  send: (data: Uint8Array, target: UdpSenderLike) => void | Promise<void>;
+  close: () => void | Promise<void>;
+  onError?: (fn: (err: unknown) => void) => void;
+}
+
+export interface UdpHostLike {
+  bind: (
+    options: { port: number; hostname?: string },
+    onMessage: (
+      data: Uint8Array,
+      sender: UdpSenderLike,
+      meta?: { truncated?: boolean },
+    ) => void,
+  ) => UdpSocketLike | Promise<UdpSocketLike>;
+}
+
+// Node net/dgram seams (checked against @types/node in the scoped
+// platform-node conformance program).
+
+export interface NodeNetSocketLike {
+  write: (data: Uint8Array) => boolean;
+  end: () => unknown;
+  destroy: () => unknown;
+  pause: () => unknown;
+  resume: () => unknown;
+  on: {
+    (event: 'data', listener: (chunk: Uint8Array) => void): unknown;
+    (event: 'end' | 'close' | 'drain', listener: () => void): unknown;
+    (event: 'error', listener: (err: Error) => void): unknown;
+  };
+}
+
+export interface NodeNetServerLike {
+  listen: (port: number, hostname: string | undefined, callback: () => void) => unknown;
+  close: (callback?: (err?: Error) => void) => unknown;
+  address: () => { address: string; port: number; family: string } | string | null;
+  on: (event: 'error', listener: (err: Error) => void) => unknown;
+}
+
+export interface NodeNetModuleLike {
+  createServer: (
+    options: { allowHalfOpen: boolean },
+    onConnection: (socket: NodeNetSocketLike) => void,
+  ) => NodeNetServerLike;
+}
+
+export interface NodeDgramSocketLike {
+  bind: (port: number, hostname: string | undefined, callback: () => void) => unknown;
+  send: (
+    data: Uint8Array,
+    port: number,
+    address: string,
+    callback: (err: Error | null) => void,
+  ) => unknown;
+  close: (callback?: () => void) => unknown;
+  address: () => { address: string; port: number; family: string };
+  on: {
+    (
+      event: 'message',
+      listener: (msg: Uint8Array, rinfo: { address: string; port: number }) => void,
+    ): unknown;
+    (event: 'error', listener: (err: Error) => void): unknown;
+    (event: 'close', listener: () => void): unknown;
+  };
+}
+
+export interface NodeDgramModuleLike {
+  createSocket: (type: 'udp4' | 'udp6') => NodeDgramSocketLike;
+}
+
+// Bun listen/udpSocket seams (checked against bun-types in the scoped
+// platform-bun conformance program).
+
+export interface BunTcpSocketLike {
+  write: (data: Uint8Array) => number;
+  end: () => unknown;
+  terminate?: () => unknown;
+  pause?: () => unknown;
+  resume?: () => unknown;
+  /** Per-socket slot the adapter uses to route handler callbacks. */
+  data?: unknown;
+}
+
+export interface BunTcpHandlersLike {
+  open?: (socket: BunTcpSocketLike) => void;
+  data: (socket: BunTcpSocketLike, data: Uint8Array) => void;
+  end?: (socket: BunTcpSocketLike) => void;
+  close?: (socket: BunTcpSocketLike) => void;
+  drain?: (socket: BunTcpSocketLike) => void;
+  error?: (socket: BunTcpSocketLike, error: unknown) => void;
+}
+
+export interface BunTcpListenerLike {
+  readonly port: number;
+  readonly hostname: string;
+  stop: (closeActiveConnections?: boolean) => unknown;
+}
+
+export interface BunUdpSocketLike {
+  readonly port: number;
+  readonly hostname: string;
+  send: (data: Uint8Array, port: number, address: string) => boolean | number;
+  close: () => void;
+}
+
+export interface BunUdpHandlersLike {
+  data: (
+    socket: BunUdpSocketLike,
+    data: Uint8Array,
+    port: number,
+    address: string,
+    flags?: { truncated?: boolean },
+  ) => void;
+  error?: (socket: BunUdpSocketLike, error: unknown) => void;
+}
+
+export interface BunConnectionGlobalLike {
+  // Bun's types require hostname for listen (no implicit default in
+  // the typed surface); the adapter passes '0.0.0.0' explicitly.
+  listen: (options: {
+    hostname: string;
+    port: number;
+    socket: BunTcpHandlersLike;
+  }) => BunTcpListenerLike;
+  udpSocket: (options: {
+    hostname?: string;
+    port: number;
+    socket: BunUdpHandlersLike;
+  }) => Promise<BunUdpSocketLike>;
+}
+
+// Deno listen/listenDatagram/upgradeWebSocket seams (checked with
+// deno check in type-tests/platform-deno.ts). listenDatagram is an
+// unstable API (--unstable-net), hence optional: absent means UDP
+// fails closed with guidance, never a silent fallback.
+
+export interface DenoConnLike {
+  read: (buffer: Uint8Array) => Promise<number | null>;
+  write: (data: Uint8Array) => Promise<number>;
+  close: () => void;
+  closeWrite?: () => Promise<void>;
+}
+
+export interface DenoAddrLike {
+  readonly hostname?: string;
+  readonly port?: number;
+  readonly transport?: string;
+}
+
+export interface DenoListenerLike {
+  readonly addr: DenoAddrLike;
+  accept: () => Promise<DenoConnLike>;
+  close: () => void;
+}
+
+export interface DenoDatagramConnLike {
+  readonly addr: DenoAddrLike;
+  // The sender address shape is validated at runtime; Deno's Addr union
+  // (net/unix) is deliberately not narrowed here.
+  receive: () => Promise<readonly [Uint8Array, unknown]>;
+  send: (
+    data: Uint8Array,
+    addr: { hostname: string; port: number; transport: 'udp' },
+  ) => Promise<number>;
+  close: () => void;
+}
+
+export interface DenoWebSocketLike {
+  send: (data: string | Uint8Array) => void;
+  close: (code?: number, reason?: string) => void;
+  // Host event objects are a platform union (message/close/error);
+  // the ws shell's adaptWebSocket seam uses the same shape.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  addEventListener: (type: string, fn: (event: any) => void) => void;
+}
+
+export interface DenoConnectionGlobalLike {
+  listen: (options: {
+    hostname?: string;
+    port: number;
+    transport: 'tcp';
+  }) => DenoListenerLike;
+  listenDatagram?: (options: {
+    hostname?: string;
+    port: number;
+    transport: 'udp';
+  }) => DenoDatagramConnLike;
+  upgradeWebSocket?: (request: Request) => {
+    socket: DenoWebSocketLike;
+    response: Response;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Runtime shape validation
 //
@@ -549,6 +798,365 @@ export function validateFastlyFetchEvent(event: unknown): FastlyFetchEventLike {
       waitUntil.call(event, promise);
     },
   };
+}
+
+
+function validateConnectionAddress(value: unknown, label: string): ConnectionAddress {
+  if (!isRecord(value)) {
+    throw shapeError(label, `expected an address object, got ${describe(value)}`);
+  }
+  let port: unknown;
+  let hostname: unknown;
+  try {
+    port = value.port;
+    hostname = value.hostname;
+  } catch (e) {
+    throw shapeError(label, `reading address threw (${errorDetail(e)})`);
+  }
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw shapeError(label, `expected integer port 0-65535, got ${describe(port)}`);
+  }
+  if (hostname !== undefined && typeof hostname !== 'string') {
+    throw shapeError(label, `expected string hostname, got ${describe(hostname)}`);
+  }
+  return Object.freeze(
+    hostname === undefined ? { port } : { hostname, port },
+  ) as ConnectionAddress;
+}
+
+export function validateUdpSender(value: unknown): UdpSenderLike {
+  const label = 'udp sender';
+  if (!isRecord(value)) {
+    throw shapeError(label, `expected a sender object, got ${describe(value)}`);
+  }
+  let hostname: unknown;
+  let port: unknown;
+  try {
+    hostname = value.hostname;
+    port = value.port;
+  } catch (e) {
+    throw shapeError(label, `reading sender threw (${errorDetail(e)})`);
+  }
+  if (typeof hostname !== 'string' || hostname.length === 0) {
+    throw shapeError(label, `expected non-empty sender hostname, got ${describe(hostname)}`);
+  }
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw shapeError(label, `expected integer sender port 1-65535, got ${describe(port)}`);
+  }
+  return Object.freeze({ hostname, port });
+}
+
+export function validateTcpConnection(value: unknown): TcpConnectionLike {
+  const label = 'tcp connection';
+  const fns = captureFunctions(value, label, ['write', 'end', 'onData', 'onClose']);
+  const optional: Record<string, AnyFunction | undefined> = {};
+  for (const member of ['destroy', 'pause', 'resume', 'onEnd', 'onError', 'onDrain']) {
+    let fn: unknown;
+    try {
+      fn = (value as Record<string, unknown>)[member];
+    } catch (e) {
+      throw shapeError(label, `reading '${member}' threw (${errorDetail(e)})`);
+    }
+    if (fn !== undefined && typeof fn !== 'function') {
+      throw shapeError(label, `expected '${member}' to be a function or absent, got ${describe(fn)}`);
+    }
+    optional[member] = fn as AnyFunction | undefined;
+  }
+  const write = fns.write as (this: unknown, data: Uint8Array) => unknown;
+  const end = fns.end as (this: unknown) => unknown;
+  const onData = fns.onData as (this: unknown, fn: (chunk: Uint8Array) => void) => unknown;
+  const onClose = fns.onClose as (this: unknown, fn: () => void) => unknown;
+  const wrapped: TcpConnectionLike = {
+    write: (data) => {
+      const result: unknown = write.call(value, data);
+      if (result === undefined || typeof result === 'boolean') return result;
+      if (isThenable(result)) {
+        return Promise.resolve(result).then((resolved) => {
+          if (resolved !== undefined && typeof resolved !== 'boolean') {
+            throw shapeError(`${label} write()`, `expected boolean/void, got ${describe(resolved)}`);
+          }
+          return resolved as boolean | void;
+        });
+      }
+      throw shapeError(`${label} write()`, `expected boolean/void/promise, got ${describe(result)}`);
+    },
+    end: () => {
+      const result: unknown = end.call(value);
+      if (result === undefined) return undefined;
+      return requireThenable(result, `${label} end()`) as Promise<void>;
+    },
+    onData: (fn) => {
+      onData.call(value, fn);
+    },
+    onClose: (fn) => {
+      onClose.call(value, fn);
+    },
+  };
+  if (optional.destroy) {
+    const destroy = optional.destroy as (this: unknown) => unknown;
+    wrapped.destroy = () => {
+      destroy.call(value);
+    };
+  }
+  if (optional.pause) {
+    const pause = optional.pause as (this: unknown) => unknown;
+    wrapped.pause = () => {
+      pause.call(value);
+    };
+  }
+  if (optional.resume) {
+    const resume = optional.resume as (this: unknown) => unknown;
+    wrapped.resume = () => {
+      resume.call(value);
+    };
+  }
+  if (optional.onEnd) {
+    const onEnd = optional.onEnd as (this: unknown, fn: () => void) => unknown;
+    wrapped.onEnd = (fn) => {
+      onEnd.call(value, fn);
+    };
+  }
+  if (optional.onError) {
+    const onError = optional.onError as (this: unknown, fn: (err: unknown) => void) => unknown;
+    wrapped.onError = (fn) => {
+      onError.call(value, fn);
+    };
+  }
+  if (optional.onDrain) {
+    const onDrain = optional.onDrain as (this: unknown, fn: () => void) => unknown;
+    wrapped.onDrain = (fn) => {
+      onDrain.call(value, fn);
+    };
+  }
+  return wrapped;
+}
+
+export function validateTcpListener(value: unknown): TcpListenerLike {
+  const label = 'tcp listener';
+  const fns = captureFunctions(value, label, ['close']);
+  let address: unknown;
+  try {
+    address = (value as Record<string, unknown>).address;
+  } catch (e) {
+    throw shapeError(label, `reading 'address' threw (${errorDetail(e)})`);
+  }
+  const capturedAddress = validateConnectionAddress(address, `${label} address`);
+  const close = fns.close as (this: unknown) => unknown;
+  let onErrorFn: unknown;
+  try {
+    onErrorFn = (value as Record<string, unknown>).onError;
+  } catch (e) {
+    throw shapeError(label, `reading 'onError' threw (${errorDetail(e)})`);
+  }
+  if (onErrorFn !== undefined && typeof onErrorFn !== 'function') {
+    throw shapeError(label, `expected 'onError' to be a function or absent, got ${describe(onErrorFn)}`);
+  }
+  const wrapped: TcpListenerLike = {
+    address: capturedAddress,
+    close: () => {
+      const result: unknown = close.call(value);
+      if (result === undefined) return undefined;
+      return requireThenable(result, `${label} close()`) as Promise<void>;
+    },
+  };
+  if (onErrorFn) {
+    const onError = onErrorFn as (this: unknown, fn: (err: unknown) => void) => unknown;
+    wrapped.onError = (fn) => {
+      onError.call(value, fn);
+    };
+  }
+  return wrapped;
+}
+
+export function validateUdpSocket(value: unknown): UdpSocketLike {
+  const label = 'udp socket';
+  const fns = captureFunctions(value, label, ['send', 'close']);
+  let address: unknown;
+  let onErrorFn: unknown;
+  try {
+    address = (value as Record<string, unknown>).address;
+    onErrorFn = (value as Record<string, unknown>).onError;
+  } catch (e) {
+    throw shapeError(label, `reading socket threw (${errorDetail(e)})`);
+  }
+  if (onErrorFn !== undefined && typeof onErrorFn !== 'function') {
+    throw shapeError(label, `expected 'onError' to be a function or absent, got ${describe(onErrorFn)}`);
+  }
+  const capturedAddress = validateConnectionAddress(address, `${label} address`);
+  const send = fns.send as (this: unknown, data: Uint8Array, target: UdpSenderLike) => unknown;
+  const close = fns.close as (this: unknown) => unknown;
+  const wrapped: UdpSocketLike = {
+    address: capturedAddress,
+    send: (data, target) => {
+      const result: unknown = send.call(value, data, target);
+      if (result === undefined) return undefined;
+      return requireThenable(result, `${label} send()`) as Promise<void>;
+    },
+    close: () => {
+      const result: unknown = close.call(value);
+      if (result === undefined) return undefined;
+      return requireThenable(result, `${label} close()`) as Promise<void>;
+    },
+  };
+  if (onErrorFn) {
+    const onError = onErrorFn as (this: unknown, fn: (err: unknown) => void) => unknown;
+    wrapped.onError = (fn) => {
+      onError.call(value, fn);
+    };
+  }
+  return wrapped;
+}
+
+export function validateTcpHost(value: unknown): TcpHostLike {
+  const fns = captureFunctions(value, 'tcp host', ['listen']);
+  const listen = fns.listen as (
+    this: unknown,
+    options: { port: number; hostname?: string },
+    onConnection: (connection: TcpConnectionLike) => void,
+  ) => unknown;
+  return {
+    listen: async (options, onConnection) => {
+      const listener: unknown = await listen.call(value, options, onConnection);
+      return validateTcpListener(listener);
+    },
+  };
+}
+
+export function validateUdpHost(value: unknown): UdpHostLike {
+  const fns = captureFunctions(value, 'udp host', ['bind']);
+  const bind = fns.bind as (
+    this: unknown,
+    options: { port: number; hostname?: string },
+    onMessage: (
+      data: Uint8Array,
+      sender: UdpSenderLike,
+      meta?: { truncated?: boolean },
+    ) => void,
+  ) => unknown;
+  return {
+    bind: async (options, onMessage) => {
+      const socket: unknown = await bind.call(value, options, onMessage);
+      return validateUdpSocket(socket);
+    },
+  };
+}
+
+export function validateNodeNetModule(mod: unknown): NodeNetModuleLike {
+  const fns = captureFunctions(mod, 'net module', ['createServer']);
+  const createServer = fns.createServer as (
+    this: unknown,
+    options: { allowHalfOpen: boolean },
+    onConnection: (socket: NodeNetSocketLike) => void,
+  ) => unknown;
+  return {
+    createServer: (options, onConnection) => {
+      const server: unknown = createServer.call(mod, options, onConnection);
+      captureFunctions(server, 'net server', ['listen', 'close', 'address', 'on']);
+      return server as NodeNetServerLike;
+    },
+  };
+}
+
+export function validateNodeDgramModule(mod: unknown): NodeDgramModuleLike {
+  const fns = captureFunctions(mod, 'dgram module', ['createSocket']);
+  const createSocket = fns.createSocket as (this: unknown, type: 'udp4' | 'udp6') => unknown;
+  return {
+    createSocket: (type) => {
+      const socket: unknown = createSocket.call(mod, type);
+      captureFunctions(socket, 'dgram socket', ['bind', 'send', 'close', 'address', 'on']);
+      return socket as NodeDgramSocketLike;
+    },
+  };
+}
+
+export function validateBunConnectionGlobal(value: unknown): BunConnectionGlobalLike {
+  const fns = captureFunctions(value, 'Bun global (connections)', ['listen', 'udpSocket']);
+  const listen = fns.listen as (this: unknown, options: unknown) => unknown;
+  const udpSocket = fns.udpSocket as (this: unknown, options: unknown) => unknown;
+  return {
+    listen: (options) => {
+      const listener: unknown = listen.call(value, options);
+      captureFunctions(listener, 'Bun.listen() result', ['stop']);
+      return listener as BunTcpListenerLike;
+    },
+    udpSocket: async (options) => {
+      const socket: unknown = await requireThenable(
+        udpSocket.call(value, options),
+        'Bun.udpSocket()',
+      );
+      captureFunctions(socket, 'Bun.udpSocket() result', ['send', 'close']);
+      return socket as BunUdpSocketLike;
+    },
+  };
+}
+
+export function validateDenoConnectionGlobal(value: unknown): DenoConnectionGlobalLike {
+  const fns = captureFunctions(value, 'Deno global (connections)', ['listen']);
+  const listen = fns.listen as (this: unknown, options: unknown) => unknown;
+  let listenDatagramFn: unknown;
+  let upgradeFn: unknown;
+  try {
+    listenDatagramFn = (value as Record<string, unknown>).listenDatagram;
+    upgradeFn = (value as Record<string, unknown>).upgradeWebSocket;
+  } catch (e) {
+    throw shapeError('Deno global (connections)', `reading members threw (${errorDetail(e)})`);
+  }
+  for (const [name, fn] of [
+    ['listenDatagram', listenDatagramFn],
+    ['upgradeWebSocket', upgradeFn],
+  ] as const) {
+    if (fn !== undefined && typeof fn !== 'function') {
+      throw shapeError(
+        'Deno global (connections)',
+        `expected '${name}' to be a function or absent, got ${describe(fn)}`,
+      );
+    }
+  }
+  const wrapped: DenoConnectionGlobalLike = {
+    listen: (options) => {
+      const listener: unknown = listen.call(value, options);
+      captureFunctions(listener, 'Deno.listen() result', ['accept', 'close']);
+      return listener as DenoListenerLike;
+    },
+  };
+  if (listenDatagramFn) {
+    const listenDatagram = listenDatagramFn as (this: unknown, options: unknown) => unknown;
+    wrapped.listenDatagram = (options) => {
+      const conn: unknown = listenDatagram.call(value, options);
+      captureFunctions(conn, 'Deno.listenDatagram() result', ['receive', 'send', 'close']);
+      return conn as DenoDatagramConnLike;
+    };
+  }
+  if (upgradeFn) {
+    const upgrade = upgradeFn as (this: unknown, request: Request) => unknown;
+    wrapped.upgradeWebSocket = (request) => {
+      const result: unknown = upgrade.call(value, request);
+      if (!isRecord(result)) {
+        throw shapeError('Deno.upgradeWebSocket() result', `expected an object, got ${describe(result)}`);
+      }
+      let socket: unknown;
+      let response: unknown;
+      try {
+        socket = result.socket;
+        response = result.response;
+      } catch (e) {
+        throw shapeError('Deno.upgradeWebSocket() result', `reading result threw (${errorDetail(e)})`);
+      }
+      captureFunctions(socket, 'Deno.upgradeWebSocket() socket', [
+        'send',
+        'close',
+        'addEventListener',
+      ]);
+      if (!(response instanceof Response)) {
+        throw shapeError(
+          'Deno.upgradeWebSocket() result',
+          `expected a Response, got ${describe(response)}`,
+        );
+      }
+      return { socket: socket as DenoWebSocketLike, response };
+    };
+  }
+  return wrapped;
 }
 
 /**
