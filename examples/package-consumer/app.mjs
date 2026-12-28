@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { endGO } from 'endgo';
+import http2 from 'node:http2';
+import net from 'node:net';
+import { defineEndpoint, endGO, reply } from 'endgo';
 import { serveNode } from 'endgo/adapters/node';
+import { denoUpgradeHandler } from 'endgo/adapters/ws-deno';
+import { defineConnectionEndpoint, serveTcp, serveUdp } from 'endgo/connections';
 import { RegExRouter } from 'endgo/routers';
+
+assert.equal(typeof denoUpgradeHandler, 'function');
 
 const app = new endGO({ Router: new RegExRouter() });
 
@@ -20,10 +27,32 @@ app.end('/echo', {
     return server.reply(200, { echo: value });
   },
 });
+app.register(
+  defineEndpoint({
+    id: 'transport',
+    path: '/transport',
+    signature: 'ACTOR_EVT_SRV',
+    eventHandler: (_actor, event) => reply({ transport: event.transport }),
+  }),
+);
+
+function frame(payload) {
+  const bytes = new TextEncoder().encode(payload);
+  const out = new Uint8Array(bytes.length + 4);
+  new DataView(out.buffer).setUint32(0, bytes.length, false);
+  out.set(bytes, 4);
+  return out;
+}
 
 const server = serveNode(app, { port: 0, hostname: '127.0.0.1' });
+const serverListening = once(server, 'listening');
+const h2Server = serveNode(app, { port: 0, hostname: '127.0.0.1', http2: true });
+const h2Listening = once(h2Server, 'listening');
+let tcpHandle;
+let udpHandle;
 try {
-  await once(server, 'listening');
+  await serverListening;
+  await h2Listening;
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const base = `http://127.0.0.1:${address.port}`;
@@ -41,11 +70,102 @@ try {
   assert.equal(echo.status, 200);
   assert.deepEqual(await echo.json(), { echo: { message: 'hello' } });
 
-  console.log('Installed tarball: Node server, middleware, router, and JSON body passed');
+  // HTTP/2 (h2c compat shell): event transport is labeled http2.
+  const h2Address = h2Server.address();
+  assert.ok(h2Address && typeof h2Address !== 'string');
+  const session = http2.connect(`http://127.0.0.1:${h2Address.port}`);
+  try {
+    const req = session.request({ ':path': '/transport', ':method': 'GET' });
+    let data = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      data += chunk;
+    });
+    const headers = await new Promise((resolve) => req.on('response', resolve));
+    await once(req, 'end');
+    assert.equal(headers[':status'], 200);
+    assert.deepEqual(JSON.parse(data), { transport: 'http2' });
+  } finally {
+    session.close();
+  }
+
+  // TCP shell: length-prefixed framed echo over a real loopback socket.
+  tcpHandle = await serveTcp(
+    defineConnectionEndpoint({
+      id: 'echo',
+      transport: 'tcp',
+      eventHandler: (_actor, event) =>
+        event.kind === 'msg.received' ? reply(event.payload) : undefined,
+    }),
+    { port: 0, hostname: '127.0.0.1' },
+  );
+  const tcpClient = net.createConnection(tcpHandle.port, '127.0.0.1');
+  try {
+    await once(tcpClient, 'connect');
+    const received = once(tcpClient, 'data');
+    tcpClient.write(frame('tcp-hello'));
+    const [chunk] = await received;
+    assert.deepEqual(chunk, Buffer.from(frame('tcp-hello')));
+  } finally {
+    tcpClient.end();
+  }
+
+  // UDP shell: one datagram in, one datagram back to the sender.
+  udpHandle = await serveUdp(
+    defineConnectionEndpoint({
+      id: 'echo-udp',
+      transport: 'udp',
+      eventHandler: (_actor, event) => reply(event.payload),
+    }),
+    { port: 0, hostname: '127.0.0.1' },
+  );
+  let udpVerified = false;
+  const udpClient = dgram.createSocket('udp4');
+  try {
+    const outcome = await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('UDP echo timed out')),
+        5000,
+      );
+      udpClient.once('message', (message, sender) => {
+        clearTimeout(timer);
+        resolve({ message, sender });
+      });
+      udpClient.send('udp-hello', udpHandle.port, '127.0.0.1', (error) => {
+        if (error) {
+          clearTimeout(timer);
+          resolve({ error });
+        }
+      });
+    });
+    if (outcome.error?.code === 'EPERM') {
+      // Some sandboxes block the UDP send syscall outright. That is an
+      // environment limit, not a shell result: skip with the reason
+      // stated, never silently pass.
+      console.log('UDP loopback skipped: sandbox blocks UDP send (EPERM)');
+    } else if (outcome.error) {
+      throw outcome.error;
+    } else {
+      assert.equal(outcome.message.toString(), 'udp-hello');
+      assert.equal(outcome.sender.port, udpHandle.port);
+      udpVerified = true;
+    }
+  } finally {
+    udpClient.close();
+  }
+
+  console.log(
+    'Installed tarball: Node HTTP/1.1 + HTTP/2 servers, middleware, router, ' +
+      `JSON body, TCP shell${udpVerified ? ' and UDP shell' : ''} passed`,
+  );
 } finally {
-  if (server.listening) {
-    await new Promise((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve()))
-    );
+  await tcpHandle?.close();
+  await udpHandle?.close();
+  for (const s of [server, h2Server]) {
+    if (s.listening) {
+      await new Promise((resolve, reject) =>
+        s.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
   }
 }

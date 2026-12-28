@@ -29,13 +29,25 @@ try {
     'dist/index.d.ts',
     'dist/adapters/node.js',
     'dist/adapters/node.d.ts',
+    'dist/adapters/ws-deno.js',
+    'dist/adapters/ws-deno.d.ts',
+    'dist/connections/index.js',
+    'dist/connections/index.d.ts',
     'dist/routers/index.js',
     'dist/routers/index.d.ts',
+    // The agent skill and guide ship inside the npm package.
+    'skills/endgo/SKILL.md',
+    'docs/agent-guide.md',
+    'docs/README.md',
+    'docs/connection-adapters.design.md',
   ]) {
     assert.ok(paths.has(required), `Package is missing ${required}`);
   }
   assert.ok([...paths].every((path) =>
-    path.startsWith('dist/') || ['package.json', 'README.md', 'LICENSE'].includes(path)
+    path.startsWith('dist/') ||
+    path.startsWith('skills/') ||
+    path.startsWith('docs/') ||
+    ['package.json', 'README.md', 'LICENSE'].includes(path)
   ));
 
   await writeFile(join(workDir, 'package.json'), '{"private":true,"type":"module"}\n');

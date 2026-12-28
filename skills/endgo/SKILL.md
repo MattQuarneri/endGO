@@ -34,18 +34,20 @@ vars stay `ENDGO_*`.
    - Fastly: `serveFastly(app)` — never `export default app`
      (fetch-event dispatch; default export receives no requests)
    - Bun: `app.listen(port)` or `serveBun(app, { port, hostname })`
-   - Node: `serveNode(app, { port }, cb)`
+   - Node: `serveNode(app, { port }, cb)`; HTTP/2 is the explicit
+     opt-in `serveNode(app, { port, http2: true })` (h2c)
    - TCP/UDP: `endgo/connections` — `defineConnectionEndpoint(...)`,
-     `serveTcp(endpoint, { port, hostname?, host? })`,
-     `serveUdp(endpoint, { port, hostname?, host? })` (explicit
-     structural host/seam options; Node real via `node:net`/`dgram`
-     seams, Bun/Deno structural seams, Cloudflare TCP beta/not
-     implemented and Cloudflare/Fastly UDP + Fastly TCP none — fail
-     closed). Contract + current→target matrix:
+     `serveTcp(endpoint, { port, hostname?, host?, manifest? })`,
+     `serveUdp(endpoint, { port, hostname?, host?, manifest? })`
+     (explicit structural host/seam options, finite caps, atomic
+     effects, reconcile-before-bind; Node/Bun/Deno hosts ship,
+     Bun/Deno UDP `beta`, Cloudflare TCP beta/not implemented and
+     Cloudflare/Fastly UDP + Fastly TCP none — fail closed).
+     Contract + matrix:
      [connection-adapters.design.md](../../docs/connection-adapters.design.md).
-     WebSocket shells exist for Bun/Cloudflare only today (Deno
-     upgrade seam target; Node/Fastly gaps); HTTP/3 is ingress-only,
-     never a native claim; gRPC is an HTTP/2 binding.
+     WebSocket shells: `endgo/adapters/ws-{bun,cloudflare,deno}`
+     (Node/Fastly gaps); HTTP/3 is ingress-only, never a native
+     claim; gRPC is an HTTP/2 binding, step (c) ahead.
 3. **Declare capabilities before code.** State endpoint requirements,
    `probeRuntime()` + `reconcileCapabilities(reqs, manifest,
    operatorConfigFromEnv(env))` at boot. Env

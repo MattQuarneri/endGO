@@ -58,17 +58,17 @@ export const chatSend = defineEndpoint({
 
 Transport shells are explicit subpath exports, never imported by the root entry:
 
-- **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer` (multiplexed `{ id, routeKey, shape, payload }` frames, envelope routing, policy gate, atomic effects, dedicated `ACTOR_STREAM_BIDI` streams), `StreamPolicy` evaluation, and the injectable frame codec. Bun and Cloudflare upgrade seams live in `src/adapters/ws-bun.ts` / `src/adapters/ws-cloudflare.ts`.
+- **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer` (multiplexed `{ id, routeKey, shape, payload }` frames, envelope routing, policy gate, atomic effects, dedicated `ACTOR_STREAM_BIDI` streams), `StreamPolicy` evaluation, and the injectable frame codec. Upgrade seams are package exports: `endgo/adapters/ws-bun`, `endgo/adapters/ws-cloudflare`, `endgo/adapters/ws-deno` (Node/Fastly have no WebSocket shell).
 - **`endgo/rpc`** — typed RPC over the same operations: `createRpcClient<typeof routes>()` infers params/input/output from a route manifest; `createRpcHandler` / `registerRpcRoutes` serve it; transports are HTTP unary, multiplexed WebSocket frames, internal invoke, or `auto` (WS with HTTP fallback on connection failure).
 - **`endgo/sdep`** — the SDEP deployment control plane (`POST /v1/sdep`) and data-plane dispatch over the unified core. See [docs/sdep.implementation.md](./docs/sdep.implementation.md) and [docs/sdep.openAPI.json](./docs/sdep.openAPI.json).
 - **`endgo/connections`** — TCP/UDP connection shells:
   `defineConnectionEndpoint()`, `serveTcp()`, `serveUdp()` with
-  explicit structural host/seam options, feeding the same unified
-  core. Node is the real implementation (`node:net`/`node:dgram`
-  seams), Bun/Deno structural seams, Cloudflare inbound TCP beta/not
+  explicit structural host/seam options, finite caps, atomic
+  effects, feeding the same unified core. Node/Bun/Deno hosts ship
+  (Bun/Deno UDP manifest `beta`), Cloudflare inbound TCP beta/not
   implemented and Cloudflare/Fastly UDP + Fastly TCP none — fail
-  closed. Contract, shell obligations, and the current→target
-  platform matrix (HTTP/1.1/2/3, WebSockets, TCP, UDP ×
+  closed. Contract, shell obligations, and the platform matrix
+  (HTTP/1.1/2/3, WebSockets, TCP, UDP ×
   Bun/Node/Deno/Cloudflare/Fastly):
   [docs/connection-adapters.design.md](./docs/connection-adapters.design.md).
 - **`endgo/mcp`** — MCP **catalog seam only** for now: operation-descriptor projection, provider/transform interfaces, hidden-means-uncallable enforcement via `evaluateMcpAccess`, and the `ACTOR_EVT_SRV` event binding. There is no MCP wire server yet; the entry-point/naming/schema decisions (meta-MCP D1–D9) are still open.
@@ -220,7 +220,7 @@ See the `platforms/` directory README for quick-start guides.
   and what's not built yet.
 - [docs/connection-adapters.design.md](./docs/connection-adapters.design.md) —
   connection- and platform-agnostic adapter abstractions: shell
-  contract, per-connection/per-platform current→target matrix,
+  contract, per-connection/per-platform matrix,
   `endgo/connections`, capability-manifest integration, cloudC
   provider/catalog/plan abstractions, honest limits.
 - [skills/endgo/SKILL.md](./skills/endgo/SKILL.md) — agent skill file:

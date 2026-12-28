@@ -1,6 +1,6 @@
 # Published package smoke demo
 
-This demo builds endGO, packs it like npm would, installs the tarball in a fresh temporary project, and runs a real Node HTTP server. It checks the public package exports, middleware, router, JSON request body, and response. The temporary project is removed after the check.
+This demo builds endGO, packs it like npm would, installs the tarball in a fresh temporary project, and runs real Node HTTP/1.1 and HTTP/2 (h2c) servers plus TCP and UDP connection shells on loopback. It checks the public package exports (including `endgo/connections` and the shipped agent skill/guide), middleware, router, JSON request body, and responses. The temporary project is removed after the check.
 
 From the repository root:
 

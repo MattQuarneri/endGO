@@ -15,7 +15,8 @@ Subpath exports are `endgo/middleware`, `endgo/routers`, `endgo/cloudC`,
 `endgo/sdep`, `endgo/ws`, `endgo/rpc`, `endgo/mcp`,
 `endgo/capabilities`, `endgo/auth`, `endgo/cache`, `endgo/structures`,
 `endgo/connections` (TCP/UDP shells, §5),
-and `endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`.
+`endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`, and
+the WebSocket upgrade seams `endgo/adapters/ws-{bun,cloudflare,deno}`.
 Zero runtime dependencies; platform type packages are devDependencies
 only and never reach shipped `.d.ts` files.
 
@@ -225,20 +226,23 @@ UDP; gRPC as an HTTP/2 binding) is a shell feeding the same Unified
 Event Model envelope router, policy gate, and effects execution, on
 every platform (Bun, Node, Deno, Cloudflare, Fastly) reached through
 structural seams. The full contract — shell obligations, the
-current→target platform matrix, and honest limits — is
+platform matrix, and honest limits — is
 [connection-adapters.design.md](./connection-adapters.design.md);
 the summary below matches its matrix. Transport shells are explicit
 subpath exports, never imported by the root entry:
 
 - **HTTP/1.1** — the core `app.fetch` binding above: native serve on
   Bun/Node/Deno, ingress-terminated on Cloudflare/Fastly.
-- **HTTP/2** — runtime/ingress-terminated (Bun 1.4 line without
-  trailers or WS-over-h2; Deno via `Deno.serve`, no trailers;
-  Cloudflare/Fastly ingress). Node's shell is HTTP/1.1 today; an
-  optional `node:http2` seam is the target, and is what makes native
-  gRPC (real HTTP/2 + trailers) expressible there. gRPC otherwise
-  rides translated `grpc-web`/`connect` modes; binding-mode
-  implementation is capability step (c), still ahead (§11).
+- **HTTP/2** — runtime/ingress-terminated on Bun (1.4 line without
+  trailers or WS-over-h2), Deno (`Deno.serve`, no trailers), and
+  Cloudflare/Fastly ingress; those events are labeled `http1`
+  because the fetch surface exposes no version. Node terminates
+  HTTP/2 in process behind the explicit opt-in
+  `serveNode(app, { port, http2: true })` (cleartext h2c, default
+  stays HTTP/1.1; TLS/ALPN is the ingress's job) and labels events
+  `http2`. gRPC rides translated `grpc-web`/`connect` modes;
+  binding-mode implementation is capability step (c), still ahead
+  (§11).
 - **HTTP/3** — **ingress-only, never a native claim** (Cloudflare
   ingress; Bun experimental, manifest-declared `beta`). Node/Deno:
   none. Capability claims come from the manifest, §4.
@@ -246,21 +250,28 @@ subpath exports, never imported by the root entry:
   (multiplexed `{ id, routeKey, shape, payload }` frames, envelope
   routing, policy gate, atomic effects, dedicated
   `ACTOR_STREAM_BIDI` streams), `StreamPolicy`, injectable frame
-  codec. Bun/Cloudflare upgrade seams are in
-  `src/adapters/ws-bun.ts` / `ws-cloudflare.ts` (not package exports).
-  Those are the **only** WebSocket upgrade shells today: Deno gets an
-  upgrade seam as a target; Node and Fastly have no WebSocket shell
-  (gaps — a `websocket` requirement there fails reconciliation).
-- **`endgo/connections`** — TCP/UDP shells (target contract in
+  codec. Upgrade seams are package exports:
+  `endgo/adapters/ws-bun`, `endgo/adapters/ws-cloudflare`, and
+  `endgo/adapters/ws-deno` (`denoUpgradeHandler`, HTTP/1.1 upgrade,
+  fail-closed without `Deno.upgradeWebSocket`). Node and Fastly
+  have no WebSocket shell (gaps — Node manifest `websocket: none`,
+  so a `websocket` requirement there fails reconciliation).
+- **`endgo/connections`** — TCP/UDP shells (contract in
   [connection-adapters.design.md](./connection-adapters.design.md) §4):
-  `defineConnectionEndpoint({ transport, framing, maxMessageBytes,
-  eventHandler })`, `serveTcp(endpoint, { port, hostname?, host? })`,
-  `serveUdp(endpoint, { port, hostname?, host? })` with explicit
-  structural host/seam options and fail-closed startup where no seam
-  exists. Node is the real implementation (`node:net`/`node:dgram`
-  seams); Bun/Deno are structural seams; Cloudflare inbound TCP is
-  beta and not implemented, Cloudflare/Fastly UDP and Fastly TCP are
-  none — all fail closed, never silently degrade.
+  `defineConnectionEndpoint({ id, transport, framing?,
+  maxMessageBytes? /* TCP */ , maxDatagramBytes? /* UDP */,
+  authorize?, actor?/actorFor?, eventHandler })`,
+  `serveTcp(endpoint, { port, hostname?, host?, manifest?,
+  operator?, onTelemetry? })`, `serveUdp(...)` likewise. Finite
+  caps everywhere (defaults in `CONNECTION_DEFAULTS`), atomic
+  effect batches, sequential dispatch per connection/socket,
+  reconcile-before-bind, fail-closed startup where no seam exists.
+  Node/Bun/Deno hosts ship (Bun/Deno UDP manifest `beta` —
+  loopback unverified in sandbox; Deno UDP needs
+  `--unstable-net`); Cloudflare inbound TCP is beta and not
+  implemented, Cloudflare/Fastly UDP and Fastly TCP are none — all
+  fail closed, never silently degrade. Undeclared `authorize`
+  means public to the visitor actor: declare it.
 - **`endgo/rpc`** — typed RPC over the same operations:
   `createRpcClient<typeof routes>()` infers params/input/output from a
   route manifest; `createRpcHandler` / `registerRpcRoutes` serve it;
@@ -454,12 +465,14 @@ npm run smoke:package # packed-tarball consumer smoke
 - **Trusted client address** — Deno `remoteAddr` / Fastly
   `client.address` are not surfaced to handlers (no core surface yet;
   forwarding-header-derived `request.resolved.ip` is what exists).
-- **Connection gaps** — WebSocket shells exist for Bun/Cloudflare
-  only (Deno upgrade seam is a target; Node/Fastly gaps); TCP/UDP
-  shells are the `endgo/connections` target contract (Node real,
-  Bun/Deno structural seams, Cloudflare TCP beta/not implemented,
-  Cloudflare/Fastly UDP and Fastly TCP none, fail closed); HTTP/3
-  is ingress-only, never native. Matrix:
+- **Connection gaps** — WebSocket shells exist for
+  Bun/Cloudflare/Deno (Node/Fastly gaps); TCP shells ship for
+  Node/Bun/Deno, UDP for Node (`native`) and Bun/Deno (`beta`,
+  loopback unverified in sandbox, Deno needs `--unstable-net`);
+  Cloudflare TCP beta/not implemented, Cloudflare/Fastly UDP and
+  Fastly TCP none, fail closed; HTTP/3 is ingress-only, never
+  native; runtime/ingress HTTP/2 events are labeled `http1`.
+  Matrix:
   [connection-adapters.design.md](./connection-adapters.design.md) §5.
 - **SDEP vs SDP placement** — where SDEP sits against SDP (and SDDL
   convergence) is an open call.
