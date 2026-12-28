@@ -14,6 +14,8 @@ env vars stay `ENDGO_*`. This guide and the agent skill
 Subpath exports are `endgo/middleware`, `endgo/routers`, `endgo/cloudC`,
 `endgo/sdep`, `endgo/ws`, `endgo/rpc`, `endgo/mcp`,
 `endgo/capabilities`, `endgo/auth`, `endgo/cache`, `endgo/structures`,
+`endgo/commerce`, `endgo/commerce/paddle`, `endgo/EandE` (exact case;
+§8.5),
 `endgo/connections` (TCP/UDP shells, §5),
 `endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`, and
 the WebSocket upgrade seams `endgo/adapters/ws-{bun,cloudflare,deno}`.
@@ -417,6 +419,80 @@ cache.manifest();                            // honest backing/coherence declara
 `endgo/structures` is the cloudC LEGO set, each with snapshot/restore
 over a Cache backing: `LruTable`, `Dag` (idempotent workflows),
 `RingDht`, `BstMap`, `MinQueue`, `Cursor`, `Scheduler`.
+
+## 8.5 Digital commerce + EandE (engage & entitle)
+
+Packaged digital commerce: `endgo/commerce` (core),
+`endgo/commerce/paddle` (Paddle provider), and `endgo/EandE`
+(engage & entitle service; exact-case subpath). Design:
+[commerce.design.md](./commerce.design.md) and
+[eande.design.md](./eande.design.md). Decisions baked in (2026-12-28):
+Paddle is digital-only (merchant of record for digital
+goods/services/subscriptions — a physical catalog item bound to
+Paddle is a **boot error**), Shopify is parked for physical goods
+behind a documented seam with no fake implementation, Stripe is the
+second provider as a documented seam only, focus is digital
+goods/services.
+
+```ts
+import { createCommerce } from 'endgo/commerce';
+import { createPaddleProvider, mountPaddleWebhook } from 'endgo/commerce/paddle';
+import { createEandEService, mountEandE } from 'endgo/EandE';
+
+const commerce = createCommerce({
+  catalog: [{
+    sku: 'app.pro', kind: 'digital', provider: 'paddle',
+    providerPriceId: 'pri_...', grants: ['app.pro'],
+    priceMinor: 2000, currency: 'USD', agentPurchasable: true,
+  }],
+  providers: { paddle: createPaddleProvider({ apiKey }) },
+  // store: cloudC-shaped CommerceStore; in-memory reference by default
+});
+mountPaddleWebhook(app, '/commerce/webhooks/paddle', {
+  secrets: webhookSecrets, // rotation list; empty fails closed
+  store: commerce.store,
+});
+const eande = createEandEService({ commerce, provider, mailer });
+mountEandE(app, eande, { resolveUid }); // no resolver = uid endpoints 401
+```
+
+Invariants:
+
+- **Webhooks are the only grant/revoke path.** Browser checkout
+  events are UX hints. The webhook handler is thin: raw body →
+  verify `Paddle-Signature` (ts/h1 HMAC-SHA256, rotation list,
+  300s replay window) → append to the ledger → 200. Entitlements
+  are a pure replayable derivation over the append-only,
+  event-id-deduplicated ledger; out-of-order delivery converges
+  because derivation orders by provider `occurredAt`.
+- **Catalog is truth.** Mandate caps and amount-tamper checks price
+  from the catalog; unmapped provider prices and below-catalog
+  amounts grant nothing (ledger-recorded, noted). Product →
+  capability mapping lives in the catalog `grants`.
+- **Subscription policy is explicit:** active/trialing grant;
+  `past_due` revokes immediately by default (`policy.pastDue:
+  'grace'` grants to period end); scheduled cancel keeps access to
+  period end; refund/chargeback revoke source-scoped (partial
+  refund keeps grants until ≥100% cumulative); chargeback flags the
+  buyer disputed, reversal restores.
+- **Agents never hold credentials.** `commerce.createIntent(mandate,
+  { sku })` checks the human-granted mandate (per-purchase/period
+  caps, SKU allowlist, recurring opt-in, expiry/revocation) and
+  returns a human-approved checkout link; above the approval
+  threshold no checkout exists until the buyer approves.
+  `customData` (Paddle.js, camelCase) carries vid/uid/order_ref;
+  the API/webhook spelling is `custom_data` — pinned by tests.
+- **EandE engagement is consent-gated server-side:** no stored
+  consent, no tracking; usage ingest is bounded and PII-minimized;
+  offers are deterministic and explainable (reasons, no randomness);
+  purchase recovery links VID → UID or redeems a hashed, single-use
+  email claim token via a mailer seam; subscription
+  initiate/cancel and policy-checked refunds go through the
+  provider seam with an audit ledger.
+- **Storage seam, no fakes:** `CommerceStore` is cloudC-shaped
+  (append/list ledger + named records); the in-memory reference
+  ships, durable D1/KV/SQLite bindings implement the same interface.
+
 
 ## 9. Portability discipline (modifying endGO itself)
 

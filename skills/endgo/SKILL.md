@@ -109,6 +109,17 @@ vars stay `ENDGO_*`.
   deliver declared persistence/coherence. Fix declaration or
   deployment; do not add a bypass flag.
 
+- **Sell digital goods / add entitlements:** `endgo/commerce` core +
+  `endgo/commerce/paddle` provider + `endgo/EandE` engage & entitle
+  (exact-case subpath; agent-guide §8.5). Paddle is digital-only — a
+  physical item bound to Paddle fails at catalog boot; Shopify is
+  parked for physical, Stripe is a documented seam only. Webhooks
+  are the only grant/revoke path (thin verify → ledger → 200;
+  entitlements derive by ledger replay). Agents buy only under a
+  mandate (caps, SKU allowlist, approval threshold) and receive a
+  human-approved checkout link, never credentials. EandE tracking
+  is consent-gated server-side; offers are deterministic/explainable.
+
 ## Guardrails
 
 - **Fail closed everywhere:** unknown runtime, unknown env name,
@@ -152,6 +163,9 @@ vars stay `ENDGO_*`.
   contract, `endgo/connections`, cloudC adapter abstractions
 - [SDEP_Unified_Event_model_implemented_by_endGO.md](../../docs/SDEP_Unified_Event_model_implemented_by_endGO.md) —
   canonical handler model
+- [commerce.design.md](../../docs/commerce.design.md) /
+  [eande.design.md](../../docs/eande.design.md) — digital commerce +
+  engage & entitle design (agent-guide §8.5 for usage)
 - [identity.design.md](../../docs/identity.design.md) /
   [zero-trust.design.md](../../docs/zero-trust.design.md) /
   [cloudc-auth.design.md](../../docs/cloudc-auth.design.md) — auth design
