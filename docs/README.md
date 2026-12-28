@@ -65,6 +65,8 @@ followed them; where that happens the table says so.
 | [zero-trust.design.md](./zero-trust.design.md) | Zero-trust principles mapped to mechanisms; §7 records the nine auth decisions | design — AuthAuthority + Guard implemented in `src/auth/`; header predates the code |
 | [cloudc-auth.design.md](./cloudc-auth.design.md) | Better Auth on the CloudC abstraction | design — binding not built; runnable example in [examples/better-auth/](../examples/better-auth/README.md) |
 | [test-plan.design.md](./test-plan.design.md) | Auth/identity/zero-trust test plan; endGO testing endGO, manifest as oracle | design — suite implemented in [examples/test-suite/](../examples/test-suite/README.md) |
+| [commerce.design.md](./commerce.design.md) | Digital commerce core (`endgo/commerce`, `endgo/commerce/paddle`): catalog, provider seam (Paddle first, Stripe second), ledger, entitlement derivation, agent mandates, Paddle webhooks; physical via Shopify parked | design — v1 build contract, 2026-12-28 |
+| [eande.design.md](./eande.design.md) | endGO/EandE engage & entitle service (`endgo/EandE`): consent-gated tracking, bounded usage ingest, deterministic offers, entitlement checks, purchase recovery, subscription initiate/cancel, refund/chargeback policy | design — v1 build contract, 2026-12-28 |
 | [endGO Feature Spec - 202612.md](./endGO%20Feature%20Spec%20-%20202612.md) | December 2026 feature contracts F1–F13, decisions Q1–Q10 | spec (working draft) |
 | [endGO Implementation Plan - 202612.md](./endGO%20Implementation%20Plan%20-%20202612.md) | Delivery gates for the feature spec | plan (working draft) |
 
