@@ -68,7 +68,14 @@ wrong.
   owner's store. (User empowerment is the differentiator: the visitor
   can see and revoke what is tracked.)
 - Consent state is itself an auditable record: `{vid, category,
-  granted|withdrawn, at, source}`.
+  granted|withdrawn, at, source}`. Implemented categories are
+  `tracking` (usage-ingest gate) and `personalization` (usage-based
+  offers); the boolean form sets both.
+- **Mounted VID endpoints fail closed** without a `resolveVid`
+  binding (the host's signed VID cookie/token verification seam):
+  consent/usage/offers-with-vid/VID-recovery return 401, and a vid
+  claimed in the body/query that does not match the resolved vid is
+  refused. Request bodies are capped (content-length + streaming).
 
 ## 3. Bounded usage ingest
 

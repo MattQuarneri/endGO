@@ -183,6 +183,7 @@ describe('EandE mounted endpoints', () => {
     const app = new endGO();
     mountEandE(app as never, service, {
       resolveUid: ({ request }) => request.raw.headers.get('x-test-uid') ?? undefined,
+      resolveVid: () => 'vid_9',
     });
     const usageBeforeConsent = await app.fetch(
       new Request('https://example.com/eande/usage', {

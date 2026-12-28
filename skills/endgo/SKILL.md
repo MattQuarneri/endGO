@@ -117,8 +117,11 @@ vars stay `ENDGO_*`.
   are the only grant/revoke path (thin verify → ledger → 200;
   entitlements derive by ledger replay). Agents buy only under a
   mandate (caps, SKU allowlist, approval threshold) and receive a
-  human-approved checkout link, never credentials. EandE tracking
-  is consent-gated server-side; offers are deterministic/explainable.
+  human-approved checkout link, never credentials. Mandates/intents
+  persist; period spend is ledger-derived; approval above threshold
+  is a separate recorded owner step before checkout. EandE tracking
+  is consent-gated server-side (mounted VID endpoints need a
+  `resolveVid` binding); offers are deterministic/explainable.
 
 ## Guardrails
 

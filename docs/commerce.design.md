@@ -297,6 +297,20 @@ type AgentMandate = {
   (approve everything) — but the mechanism always exists.
 - Every intent, approval, and outcome is audit-logged with agent
   identity. A compromised agent is capped by its mandate, not by trust.
+- **Persistence + re-evaluation (adversarial-review hardening):**
+  mandates, intents, and approvals persist in the commerce store.
+  Period spend derives from persisted intents plus the purchase
+  ledger, never from a caller-supplied total (a caller value may only
+  raise the floor). Approval above the threshold is a separate
+  recorded step by the mandate owner — never the requesting agent,
+  never a same-call parameter — and checkout re-evaluates the stored
+  intent against the stored mandate (revocation/expiry/caps/price/
+  disputed/approval), so caller-fabricated objects cannot mint a
+  checkout. Mandate terms change only via the owner action
+  (`registerMandate`); differing caller terms refuse as
+  `mandate_mismatch`, and `requireRegisteredMandate` refuses
+  first-seen mandates outright. Mandate numbers must be finite and a
+  mandate currency, when set, must match the catalog currency.
 - Mandate creation/modification and refund issuance are **human-only**
   surfaces, never exposed to agents. MCP projection of the agent
   operations (`commerce.catalog.list`, `commerce.intent.create`,

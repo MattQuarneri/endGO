@@ -49,7 +49,9 @@ function event(partial: Partial<CommerceEvent>): CommerceEvent {
 
 async function ledgerOf(events: CommerceEvent[]) {
   const store = new InMemoryCommerceStore();
-  for (const e of events) await store.appendEvent(e, NOW);
+  // Ingest at occurrence time (a webhook cannot be received before it
+  // occurred; future-dated events are clamped to ingest in derivation).
+  for (const e of events) await store.appendEvent(e, e.occurredAt ?? NOW);
   return store.listEvents();
 }
 
@@ -65,21 +67,18 @@ describe('commerce catalog boot validation', () => {
     ).toThrow(/physical.*Paddle|Paddle.*digital/i);
   });
 
-  test('physical on parked Shopify seam is catalog-legal but checkout fails closed', async () => {
-    const commerce = createCommerce({
-      catalog: [...catalog, {
-        sku: 'shirt', kind: 'physical', provider: 'shopify',
-        grants: [], priceMinor: 3000, currency: 'USD', agentPurchasable: true,
-      }],
-      providers: { shopify: parkedProvider('shopify') },
-      now: () => NOW,
-    });
-    const mandate: AgentMandate = {
-      id: 'm1', agentId: 'a1', buyerUid: 'u1', maxPerPurchaseMinor: 99999,
-      maxPerPeriodMinor: 99999, periodMs: DAY, allowRecurring: true,
-      approvalThresholdMinor: 99999, expiresAt: NOW + DAY,
-    };
-    await expect(commerce.createIntent(mandate, { sku: 'shirt' })).rejects.toThrow(/seam only/);
+  test('physical on ANY provider is a boot error in v1 (Shopify parked)', () => {
+    for (const provider of ['paddle', 'stripe', 'shopify'] as const) {
+      expect(() =>
+        createCommerce({
+          catalog: [...catalog, {
+            sku: 'shirt', kind: 'physical', provider,
+            grants: [], priceMinor: 3000, currency: 'USD', agentPurchasable: true,
+          }],
+        }),
+      ).toThrow(/physical|digital-only/i);
+    }
+    expect(parkedProvider('shopify').id).toBe('shopify');
   });
 
   test('duplicate sku, placeholder price, grant-less digital all fail closed', () => {
@@ -237,8 +236,13 @@ describe('commerce agent mandates + intents', () => {
     allowRecurring: false, approvalThresholdMinor: 1500, expiresAt: NOW + 30 * DAY,
     ...over,
   });
-  const commerce = () =>
-    createCommerce({ catalog, providers: { paddle: fakeProvider }, now: () => NOW, idGen: () => 'intent_1' });
+  const commerce = () => {
+    let n = 0;
+    return createCommerce({
+      catalog, providers: { paddle: fakeProvider }, now: () => NOW,
+      idGen: () => `intent_${++n}`,
+    });
+  };
 
   test('under threshold: ready with checkout link, priced from catalog truth', async () => {
     const intent = await commerce().createIntent(
@@ -249,36 +253,41 @@ describe('commerce agent mandates + intents', () => {
     expect(intent.checkout?.checkoutUrl).toContain('checkout.example');
   });
 
-  test('above threshold: no checkout until buyer approves', async () => {
-    const pending = await commerce().createIntent(mandate(), { sku: 'app.pro' });
+  test('above threshold: no checkout until buyer approves in a separate recorded step', async () => {
+    const c = commerce();
+    const pending = await c.createIntent(mandate(), { sku: 'app.pro' });
     expect(pending.status).toBe('awaiting_approval');
     expect(pending.checkout).toBeUndefined();
-    const approved = await commerce().createIntent(
-      mandate(), { sku: 'app.pro' }, { approvedByUid: 'u1' },
-    );
+    // Checkout before approval refuses; approval alone creates none.
+    await expect(c.checkoutIntent(pending.id)).rejects.toThrow(/approval/);
+    const approved = await c.approveIntent(pending.id, 'u1');
     expect(approved.status).toBe('ready');
-    expect(approved.checkout).toBeDefined();
+    expect(approved.checkout).toBeUndefined();
+    const checkedOut = await c.checkoutIntent(pending.id);
+    expect(checkedOut.status).toBe('ready');
+    expect(checkedOut.checkout).toBeDefined();
   });
 
   test('caps, allowlist, recurring, expiry, revocation, tamper all refuse', async () => {
-    const c = commerce();
-    expect((await c.createIntent(mandate({ maxPerPurchaseMinor: 100 }), { sku: 'app.pro' })).reason)
+    // Fresh commerce per mandate: stored mandate terms are truth, so
+    // presenting different terms for the same id refuses (mismatch).
+    expect((await commerce().createIntent(mandate({ maxPerPurchaseMinor: 100 }), { sku: 'app.pro' })).reason)
       .toBe('over_per_purchase_cap');
-    expect((await c.createIntent(mandate(), { sku: 'app.pro' }, { spentInPeriodMinor: 5000 })).reason)
+    expect((await commerce().createIntent(mandate(), { sku: 'app.pro' }, { spentInPeriodMinor: 5000 })).reason)
       .toBe('over_period_cap');
-    expect((await c.createIntent(mandate({ allowedSkus: ['app.plus'] }), { sku: 'app.pro' })).reason)
+    expect((await commerce().createIntent(mandate({ allowedSkus: ['app.plus'] }), { sku: 'app.pro' })).reason)
       .toBe('sku_not_allowed');
-    expect((await c.createIntent(mandate(), { sku: 'app.plus' })).reason)
+    expect((await commerce().createIntent(mandate(), { sku: 'app.plus' })).reason)
       .toBe('recurring_not_allowed');
-    expect((await c.createIntent(mandate({ expiresAt: NOW - 1 }), { sku: 'app.pro' })).reason)
+    expect((await commerce().createIntent(mandate({ expiresAt: NOW - 1 }), { sku: 'app.pro' })).reason)
       .toBe('mandate_expired');
-    expect((await c.createIntent(mandate({ revoked: true }), { sku: 'app.pro' })).reason)
+    expect((await commerce().createIntent(mandate({ revoked: true }), { sku: 'app.pro' })).reason)
       .toBe('mandate_revoked');
-    expect((await c.createIntent(mandate(), { sku: 'app.pro', claimedAmountMinor: 1 })).reason)
+    expect((await commerce().createIntent(mandate(), { sku: 'app.pro', claimedAmountMinor: 1 })).reason)
       .toBe('amount_mismatch_catalog_truth');
-    expect((await c.createIntent(mandate(), { sku: 'app.gift' })).reason)
+    expect((await commerce().createIntent(mandate(), { sku: 'app.gift' })).reason)
       .toBe('not_agent_purchasable');
-    expect((await c.createIntent(mandate({ allowRecurring: true, approvalThresholdMinor: 5000 }), { sku: 'app.plus' })).status)
+    expect((await commerce().createIntent(mandate({ allowRecurring: true, approvalThresholdMinor: 5000 }), { sku: 'app.plus' })).status)
       .toBe('ready');
   });
 });

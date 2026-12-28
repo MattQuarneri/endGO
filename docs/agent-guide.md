@@ -429,7 +429,7 @@ Packaged digital commerce: `endgo/commerce` (core),
 [eande.design.md](./eande.design.md). Decisions baked in (2026-12-28):
 Paddle is digital-only (merchant of record for digital
 goods/services/subscriptions — a physical catalog item bound to
-Paddle is a **boot error**), Shopify is parked for physical goods
+**any** provider is a **boot error** in v1), Shopify is parked for physical goods
 behind a documented seam with no fake implementation, Stripe is the
 second provider as a documented seam only, focus is digital
 goods/services.
@@ -442,7 +442,7 @@ import { createEandEService, mountEandE } from 'endgo/EandE';
 const commerce = createCommerce({
   catalog: [{
     sku: 'app.pro', kind: 'digital', provider: 'paddle',
-    providerPriceId: 'pri_...', grants: ['app.pro'],
+    providerPriceId: 'pri_01k9boundpriceid', grants: ['app.pro'],
     priceMinor: 2000, currency: 'USD', agentPurchasable: true,
   }],
   providers: { paddle: createPaddleProvider({ apiKey }) },
@@ -453,7 +453,7 @@ mountPaddleWebhook(app, '/commerce/webhooks/paddle', {
   store: commerce.store,
 });
 const eande = createEandEService({ commerce, provider, mailer });
-mountEandE(app, eande, { resolveUid }); // no resolver = uid endpoints 401
+mountEandE(app, eande, { resolveUid, resolveVid }); // missing resolvers = 401 (fail closed)
 ```
 
 Invariants:
@@ -466,9 +466,15 @@ Invariants:
   event-id-deduplicated ledger; out-of-order delivery converges
   because derivation orders by provider `occurredAt`.
 - **Catalog is truth.** Mandate caps and amount-tamper checks price
-  from the catalog; unmapped provider prices and below-catalog
-  amounts grant nothing (ledger-recorded, noted). Product →
-  capability mapping lives in the catalog `grants`.
+  from the catalog; unmapped provider prices, below-catalog or
+  unverifiable amounts, and currency mismatches grant nothing
+  (ledger-recorded, noted). Kind/event matching is strict: a
+  subscription SKU in a one-time transaction grants nothing (never
+  lifetime), a digital SKU in a subscription event grants nothing.
+  Identity conflicts (uid/vid/email hints disagreeing, a source
+  re-presented under another uid) quarantine — grant nothing, record
+  the conflict. Product → capability mapping lives in catalog
+  `grants`.
 - **Subscription policy is explicit:** active/trialing grant;
   `past_due` revokes immediately by default (`policy.pastDue:
   'grace'` grants to period end); scheduled cancel keeps access to
@@ -477,17 +483,28 @@ Invariants:
   buyer disputed, reversal restores.
 - **Agents never hold credentials.** `commerce.createIntent(mandate,
   { sku })` checks the human-granted mandate (per-purchase/period
-  caps, SKU allowlist, recurring opt-in, expiry/revocation) and
-  returns a human-approved checkout link; above the approval
-  threshold no checkout exists until the buyer approves.
+  caps, SKU allowlist, recurring opt-in, expiry/revocation, currency)
+  and returns a human-approved checkout link. Mandates/intents persist
+  in the store; period spend derives from persisted intents + the
+  purchase ledger (never a caller total). Above the approval
+  threshold, approval is a separate recorded step
+  (`approveIntent` by the mandate owner, never the agent) followed by
+  `checkoutIntent`, which re-evaluates the stored intent/mandate.
+  Register mandates via `registerMandate` (owner action);
+  `requireRegisteredMandate: true` refuses first-seen mandates.
   `customData` (Paddle.js, camelCase) carries vid/uid/order_ref;
   the API/webhook spelling is `custom_data` — pinned by tests.
 - **EandE engagement is consent-gated server-side:** no stored
-  consent, no tracking; usage ingest is bounded and PII-minimized;
-  offers are deterministic and explainable (reasons, no randomness);
-  purchase recovery links VID → UID or redeems a hashed, single-use
-  email claim token via a mailer seam; subscription
-  initiate/cancel and policy-checked refunds go through the
+  consent, no tracking (categories: tracking/personalization); usage
+  ingest is bounded, optionally event-allowlisted, timestamp-clamped,
+  and PII-minimized; offers are deterministic and explainable
+  (reasons, no randomness). Mounted VID endpoints require a
+  `resolveVid` binding (signed VID cookie/token seam) and refuse
+  claimed vids that do not match. Purchase recovery links VID → UID
+  (conflicting links refused) or redeems a hashed, single-use email
+  claim token via a mailer seam (cooldown + wrong-guess invalidation);
+  subscription initiate/cancel (ledger-ownership, past_due/paused
+  included) and idempotent policy-checked refunds go through the
   provider seam with an audit ledger.
 - **Storage seam, no fakes:** `CommerceStore` is cloudC-shaped
   (append/list ledger + named records); the in-memory reference
