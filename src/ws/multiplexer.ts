@@ -72,7 +72,7 @@ export interface WsAdaptOptions {
 function positiveIntOption(value: number | undefined, fallback: number, label: string): number {
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value < 1) {
-    throw new TypeError(`adaptWebSocket: ${label} must be a positive integer`);
+    throw new TypeError(`websocket shell: ${label} must be a positive integer`);
   }
   return value;
 }
@@ -239,6 +239,14 @@ export interface WsAttachOptions {
   readonly streamPolicyFor?: (routeKey: string) => StreamPolicy | undefined;
   /** Max frame payload bytes; oversize frames get an error frame. Host-set. */
   readonly maxFrameBytes?: number;
+  /**
+   * Max frames retained in the per-connection dispatch queue
+   * (queued + in-flight) behind a slow handler. Default 64. Past
+   * the bound the socket is closed 1009 — never unbounded queueing.
+   */
+  readonly maxQueuedMessages?: number;
+  /** Byte bound for the same dispatch queue. Default 1 MiB. */
+  readonly maxQueuedBytes?: number;
 }
 
 interface Connection {
@@ -249,6 +257,8 @@ interface Connection {
   readonly path: string;
   inFlight: number;
   queue: Promise<void>;
+  queuedMessages: number;
+  queuedBytes: number;
   closed: boolean;
   unsubscribes: (() => void)[];
   dedicated?: {
@@ -331,6 +341,16 @@ export class StreamMultiplexer {
     actor: Requestor,
     opts: WsAttachOptions
   ): Promise<string | undefined> {
+    const maxQueuedMessages = positiveIntOption(
+      opts.maxQueuedMessages,
+      WS_PENDING_DEFAULTS.maxPendingMessages,
+      'maxQueuedMessages',
+    );
+    const maxQueuedBytes = positiveIntOption(
+      opts.maxQueuedBytes,
+      WS_PENDING_DEFAULTS.maxPendingBytes,
+      'maxQueuedBytes',
+    );
     connCounter += 1;
     const connId = opts.connId ?? `ws-${connCounter}`;
     const sessionId = opts.sessionId ?? connId;
@@ -342,6 +362,8 @@ export class StreamMultiplexer {
       path: opts.path,
       inFlight: 0,
       queue: Promise.resolve(),
+      queuedMessages: 0,
+      queuedBytes: 0,
       closed: false,
       unsubscribes: [],
     };
@@ -372,7 +394,32 @@ export class StreamMultiplexer {
     sessionConns.add(connId);
 
     socket.onMessage?.((data) => {
-      conn.queue = conn.queue.then(() => this.handleFrame(conn, data, opts));
+      if (conn.closed) return;
+      // Reserve at arrival: a flood behind a slow handler hits the
+      // queue cap and closes 1009 instead of retaining frames
+      // unboundedly in the dispatch chain.
+      const byteLength = wsMessageByteLength(data);
+      if (
+        conn.queuedMessages + 1 > maxQueuedMessages ||
+        conn.queuedBytes + byteLength > maxQueuedBytes
+      ) {
+        try {
+          socket.close(1009, 'dispatch queue limit exceeded');
+        } catch {
+          /* host already gone */
+        }
+        void this.handleClose(conn);
+        return;
+      }
+      conn.queuedMessages += 1;
+      conn.queuedBytes += byteLength;
+      conn.queue = conn.queue
+        .then(() => this.handleFrame(conn, data, opts))
+        .catch(() => {})
+        .finally(() => {
+          conn.queuedMessages -= 1;
+          conn.queuedBytes -= byteLength;
+        });
     });
     socket.onClose?.(() => void this.handleClose(conn));
     return connId;

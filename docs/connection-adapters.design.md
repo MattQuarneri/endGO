@@ -261,7 +261,11 @@ before queueing behind a slow Blob decode, so a flood behind one
 slow read closes 1009 promptly instead of accumulating in the
 decode chain (`maxAttachBufferedMessages`/`maxAttachBufferedBytes`
 on Deno, `maxPendingMessages`/`maxPendingBytes` on
-`adaptWebSocket` and the Bun/Cloudflare options). Node (upgrade
+`adaptWebSocket` and the Bun/Cloudflare options). The
+multiplexer's per-connection dispatch queue is likewise bounded
+(`maxQueuedMessages`/`maxQueuedBytes`, same defaults, close 1009
+past the bound) so a flood behind a slow handler cannot retain
+frames unboundedly. Node (upgrade
 event, bring-your-own framing) and Fastly have **no WebSocket
 shell** — gaps, stated as gaps; the Node profile claims
 `websocket: none`, so a `websocket` requirement there fails

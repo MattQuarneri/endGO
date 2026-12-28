@@ -217,3 +217,34 @@ describe('WS runtime adapter seams', () => {
     expect(notUpgrade.status).toBe(426);
   });
 });
+
+describe('look-again: multiplexer dispatch queue is bounded', () => {
+  test('flood behind a slow handler closes 1009 at the queue cap', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const mux = new StreamMultiplexer(fakeServer());
+    mux.register('/chat/send', {
+      handler: async () => {
+        await gate;
+        return reply({ ok: true });
+      },
+    });
+    const socket = new FakeSocket();
+    await mux.attach(socket, actor, {
+      path: '/chat',
+      connId: 'q',
+      maxQueuedMessages: 2,
+    });
+    void socket.receive({ id: '1', routeKey: '/chat/send', input: {} });
+    void socket.receive({ id: '2', routeKey: '/chat/send', input: {} });
+    void socket.receive({ id: '3', routeKey: '/chat/send', input: {} });
+    expect(socket.closedWith?.code).toBe(1009);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mux.connectionCount()).toBe(0);
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(socket.frames()).toEqual([]);
+  });
+});
