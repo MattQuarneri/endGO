@@ -65,11 +65,13 @@ import { createEvent } from '../unified.js';
 import {
   CONNECTION_DEFAULTS,
   ConnectionEffectError,
+  deepFreezeSnapshot,
   encodeConnectionPayload,
   frameConnectionPayload,
   freezeActorSnapshot,
   isConnectionEndpoint,
   planConnectionEffects,
+  snapshotEmitTarget,
   visitorActor,
   type ConnectionEndpoint,
   type PlannedEffect,
@@ -113,9 +115,12 @@ export interface ConnectionTelemetryRecord {
   readonly endpointId: string;
   readonly routeKey: string;
   readonly outcome: string;
+  /** Stable shell code (never an error class name or message). */
   readonly code?: string;
   readonly connectionId?: string;
   readonly bytes?: number;
+  /** Bound port, on the 'listening' record only. */
+  readonly port?: number;
 }
 
 export interface ConnectionStats {
@@ -133,6 +138,10 @@ export interface ConnectionStats {
   readonly invalidEffects: number;
   readonly partialDiscarded: number;
   readonly closed: number;
+  /** Planned effects that failed during apply (partial batch, recorded). */
+  readonly applyFailures: number;
+  /** TCP open-gate and idle timeouts. */
+  readonly timeouts: number;
 }
 
 export interface ServeConnectionOptions<
@@ -149,7 +158,11 @@ export interface ServeConnectionOptions<
   /** Server context for handler ctx; default is a minimal shell context. */
   readonly server?: ServerContext<TEnv, TServices>;
   /**
-   * Operator env for the default shell context (frozen shallow copy).
+   * Operator env for the default shell context. Plain-object env is
+   * deep-cloned and deep-frozen (nested plain data included), so later
+   * mutation cannot leak across connections. Class-instance env is
+   * passed by reference and not frozen — the operator owns it and its
+   * mutations are visible (copying would break private fields).
    * Only ever this explicit value — host/peer info is never added.
    * Mutually exclusive with `server`.
    */
@@ -230,6 +243,8 @@ class ShellTelemetry {
     invalidEffects: 0,
     partialDiscarded: 0,
     closed: 0,
+    applyFailures: 0,
+    timeouts: 0,
   };
   constructor(
     private readonly endpoint: ConnectionEndpoint<any, any>,
@@ -237,7 +252,7 @@ class ShellTelemetry {
   ) {}
   record(
     outcome: string,
-    opts: { code?: string; connectionId?: string; bytes?: number } = {},
+    opts: { code?: string; connectionId?: string; bytes?: number; port?: number } = {},
   ): void {
     if (!this.onTelemetry) return;
     try {
@@ -280,7 +295,7 @@ function minimalServer<TEnv, TServices>(
     const proto = Object.getPrototypeOf(env);
     frozenEnv =
       proto === Object.prototype || proto === null
-        ? Object.freeze({ ...(env as Record<string, unknown>) })
+        ? deepFreezeSnapshot({ ...(env as Record<string, unknown>) })
         : env;
   }
   const listeners = new Map<string, Array<(payload?: unknown) => void | Promise<void>>>();
@@ -484,8 +499,36 @@ function prepare<TEnv, TServices>(
   };
 }
 
-function checkBoundPort(
+function normalizeHostname(hostname: string): string {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  const zone = host.indexOf('%');
+  if (zone !== -1) host = host.slice(0, zone);
+  if (host.startsWith('::ffff:')) host = host.slice('::ffff:'.length);
+  return host;
+}
+
+function isWildcardHost(host: string): boolean {
+  return host === '0.0.0.0' || host === '::' || host === '*';
+}
+
+function isLoopbackHost(host: string): boolean {
+  return host === 'localhost' || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
+/**
+ * Refuse a lying host's bound address: wrong port, or a bind scope
+ * other than the one requested (asked for loopback, bound to all
+ * interfaces is the dangerous direction and is refused). Equivalence
+ * is deliberately narrow: exact match, IPv4-mapped IPv6, wildcard
+ * for wildcard, loopback for 'localhost'. A requested name other
+ * than localhost must be reported back verbatim — pass an IP literal
+ * for a verifiable scope. No hostname requested means the host
+ * default, whatever family/scope that is (documented per platform).
+ */
+function checkBoundAddress(
   requestedPort: number,
+  requestedHostname: string | undefined,
   address: ConnectionAddress,
   label: string,
 ): void {
@@ -497,6 +540,25 @@ function checkBoundPort(
   if (requestedPort !== 0 && address.port !== requestedPort) {
     throw new Error(
       `${label}: host reported bound port ${address.port}, not the requested ${requestedPort}; refusing a lying host`,
+    );
+  }
+  if (requestedHostname === undefined) return;
+  if (address.hostname === undefined) {
+    throw new Error(
+      `${label}: hostname "${requestedHostname}" was requested but the host reported ` +
+        'no bound hostname; refusing to serve on an unproven bind scope',
+    );
+  }
+  const requested = normalizeHostname(requestedHostname);
+  const reported = normalizeHostname(address.hostname);
+  const matches =
+    requested === reported ||
+    (isWildcardHost(requested) && isWildcardHost(reported)) ||
+    (requested === 'localhost' && isLoopbackHost(reported));
+  if (!matches) {
+    throw new Error(
+      `${label}: host reported bound hostname "${address.hostname}", not the requested ` +
+        `"${requestedHostname}"; refusing a lying host (bind scope is not what was asked for)`,
     );
   }
 }
@@ -518,6 +580,32 @@ async function withTimeout<T>(
   }
 }
 
+/**
+ * Await a host close() that may never resolve (lying host, Node
+ * server.close waiting on a live connection). Bounded by the drain
+ * budget; a timeout is telemetered and reported as no error — the
+ * shell has already drained/destroyed what it owns, and hanging
+ * handle.close() forever helps no one. A real close error is
+ * returned for the caller to throw after cleanup.
+ */
+async function closeBounded(
+  closePromise: Promise<void>,
+  timeoutMs: number,
+  telemetry: ShellTelemetry,
+  code: string,
+): Promise<unknown> {
+  const settled = closePromise.then(
+    () => ({ error: undefined as unknown }),
+    (error: unknown) => ({ error }),
+  );
+  const result = await withTimeout(settled, timeoutMs);
+  if (!result.done) {
+    telemetry.record('host-close-timeout', { code });
+    return undefined;
+  }
+  return result.value.error;
+}
+
 // ---------------------------------------------------------------------------
 // Shared dispatch: authorize -> handler -> plan (validate all) -> apply
 // in order. Delivery differs per transport and is injected.
@@ -525,7 +613,26 @@ async function withTimeout<T>(
 
 interface DispatchTarget {
   readonly connectionId: string;
+  /**
+   * Id safe for telemetry. TCP: the connection id. UDP: a per-datagram
+   * id — never the sender-session id, which is derived from the
+   * sender address and must not leak into telemetry.
+   */
+  readonly telemetryConnectionId?: string;
   readonly sessionId: string;
+  /**
+   * Called once authorize passes (or no authorize is declared),
+   * before the handler runs: register/flag the connection or sender
+   * session as authorized for emit fan-out only here, never before.
+   */
+  readonly onAuthorized?: () => void;
+  /**
+   * True when this dispatch's effects must no longer apply: the
+   * connection failed, the shell finished closing, or the datagram
+   * was aborted after a drain timeout. Checked after the handler
+   * returns, so effects never land after close() resolves.
+   */
+  readonly cancelled?: () => boolean;
   /** Deliver the reply bytes; capture mode returns the payload instead. */
   readonly reply: (bytes: Uint8Array) => Promise<void>;
   readonly replyMode: 'wire' | 'capture' | 'undeliverable';
@@ -622,30 +729,50 @@ function createShellCore<TEnv, TServices>(
     target,
     opts,
   ) => {
+    const telemetryId = target.telemetryConnectionId ?? target.connectionId;
     if (opts.authorize && endpoint.authorize) {
       let allowed: boolean;
       try {
         allowed = await endpoint.authorize(actor, event);
       } catch {
         telemetry.stats.denied += 1;
-        telemetry.record('denied', { code: 'AUTHORIZE_ERROR', connectionId: target.connectionId });
+        telemetry.record('denied', { code: 'AUTHORIZE_ERROR', connectionId: telemetryId });
         throw new DispatchError('AUTHORIZE_ERROR', 'authorize threw; denying');
       }
       if (!allowed) {
         telemetry.stats.denied += 1;
-        telemetry.record('denied', { code: 'FORBIDDEN', connectionId: target.connectionId });
+        telemetry.record('denied', { code: 'FORBIDDEN', connectionId: telemetryId });
         throw new DispatchError('FORBIDDEN', 'policy denied');
       }
     }
+    // Authorized (or public): only now may the connection/session
+    // join emit fan-out. A denied sender/connection is never
+    // registered, receives no topic emits, and evicts nobody.
+    target.onAuthorized?.();
     const handler = endpoint.eventHandler;
     if (!handler) {
       throw new DispatchError('NO_HANDLER', 'endpoint has no eventHandler');
     }
+    // Side-channel emits are queued into this event's effect batch,
+    // not delivered during the handler: they validate with the batch
+    // (size, framing, target preflight, per-event emit budget) and
+    // apply in call order ahead of the returned effects. A handler
+    // throw or an invalid returned batch discards them too — the
+    // batch is atomic across both surfaces. (ctx.invoke is a nested
+    // dispatch with its own batch; it commits on its own validation.)
+    const sideQueue: Array<Extract<PlannedEffect, { kind: 'emit' }>> = [];
+    let sideEmitBytes = 0;
     const ctx = createEnrichedServerContext(server, {
       stores,
       connId: target.connectionId,
       sessionId: target.sessionId,
       onEmit: (emitTarget, msg) => {
+        if (target.cancelled?.()) {
+          throw new ConnectionEffectError(
+            'EMIT_UNDELIVERABLE',
+            'connection/shell is closed; side-channel emit discarded',
+          );
+        }
         const bytes = encodeConnectionPayload(msg, 'emit');
         if (bytes.length > endpoint.maxReplyBytes) {
           throw new ConnectionEffectError(
@@ -653,15 +780,20 @@ function createShellCore<TEnv, TServices>(
             `emit payload ${bytes.length} bytes exceeds maxReplyBytes ${endpoint.maxReplyBytes}`,
           );
         }
-        frameConnectionPayload(endpoint.framing, bytes);
-        target.preflightEmit(emitTarget, frameConnectionPayload(endpoint.framing, bytes).length);
-        void target.emit(emitTarget, bytes).catch((e) => {
-          telemetry.stats.emitUndelivered += 1;
-          telemetry.record('emit-undelivered', {
-            code: e instanceof Error ? e.name : 'EMIT_FAILED',
-            connectionId: target.connectionId,
-          });
-        });
+        if (
+          sideQueue.length + 1 > endpoint.maxEmitsPerEvent ||
+          sideEmitBytes + bytes.length > endpoint.maxEmitBytesPerEvent
+        ) {
+          throw new ConnectionEffectError(
+            'EMIT_BUDGET_EXCEEDED',
+            'per-event emit budget exceeded (maxEmitsPerEvent / maxEmitBytesPerEvent)',
+          );
+        }
+        const framed = frameConnectionPayload(endpoint.framing, bytes);
+        const snapshot = snapshotEmitTarget(emitTarget);
+        target.preflightEmit(snapshot, framed.length);
+        sideQueue.push({ kind: 'emit', target: snapshot, bytes });
+        sideEmitBytes += bytes.length;
       },
       invoke: async (routeKey, payload) => {
         if (routeKey !== endpoint.routeKey) {
@@ -692,13 +824,24 @@ function createShellCore<TEnv, TServices>(
     } catch (e) {
       telemetry.stats.handlerErrors += 1;
       telemetry.record('handler-error', {
-        code: e instanceof Error ? e.name : 'HANDLER_ERROR',
-        connectionId: target.connectionId,
+        code: 'HANDLER_ERROR',
+        connectionId: telemetryId,
       });
       server.logger.error(
-        `endgo/connections ${endpoint.id} handler error (${e instanceof Error ? e.name : 'unknown'})`,
+        `endgo/connections ${endpoint.id} handler error (queued side-channel emits discarded)`,
       );
       throw new DispatchError('HANDLER_ERROR', 'handler threw');
+    }
+    if (target.cancelled?.()) {
+      // The connection failed / shell finished closing while the
+      // handler ran (drain timeout, open timeout). Nothing applies,
+      // including queued side-channel emits — counted, never silent.
+      telemetry.stats.dropped += 1;
+      telemetry.record('effects-discarded', {
+        code: 'CONNECTION_CLOSED',
+        connectionId: telemetryId,
+      });
+      throw new DispatchError('CONNECTION_CLOSED', 'effects discarded: connection/shell closed');
     }
     let planned: readonly PlannedEffect[];
     try {
@@ -706,10 +849,14 @@ function createShellCore<TEnv, TServices>(
         maxReplyBytes: endpoint.maxReplyBytes,
         framing: endpoint.framing,
         transport: endpoint.transport,
+        maxEmits: endpoint.maxEmitsPerEvent - sideQueue.length,
+        maxEmitBytes: endpoint.maxEmitBytesPerEvent - sideEmitBytes,
       });
-      // Preflight direct emit targets before applying anything, so an
-      // undeliverable emit fails the whole batch atomically.
-      for (const effect of planned) {
+      // Preflight direct emit targets (side-channel included, again:
+      // a target may have vanished during the handler) before
+      // applying anything, so an undeliverable emit fails the whole
+      // batch atomically.
+      for (const effect of [...sideQueue, ...planned]) {
         if (effect.kind === 'emit') {
           target.preflightEmit(
             effect.target,
@@ -721,37 +868,54 @@ function createShellCore<TEnv, TServices>(
       const code = e instanceof ConnectionEffectError ? e.code : 'INVALID_EFFECTS';
       telemetry.stats.invalidEffects += 1;
       if (code === 'REPLY_TOO_LARGE') telemetry.stats.oversize += 1;
-      telemetry.record('invalid-effects', { code, connectionId: target.connectionId });
+      telemetry.record('invalid-effects', { code, connectionId: telemetryId });
       throw new DispatchError(code, e instanceof Error ? e.message : String(e));
     }
     const replyEffect = normalizeEffects(out).find((e) => e.kind === 'reply');
-    for (const effect of planned) {
-      switch (effect.kind) {
-        case 'reply':
-          if (target.replyMode === 'wire') {
-            await target.reply(effect.bytes);
-            telemetry.stats.replies += 1;
-            telemetry.record('reply', {
-              connectionId: target.connectionId,
-              bytes: effect.bytes.length,
-            });
-          } else if (target.replyMode === 'undeliverable') {
-            telemetry.stats.emitUndelivered += 1;
-            telemetry.record('reply-undeliverable', {
-              connectionId: target.connectionId,
-              bytes: effect.bytes.length,
-            });
-          }
-          break;
-        case 'emit':
-          await target.emit(effect.target, effect.bytes);
-          break;
-        case 'setSession':
-          applySetSession(stores, target.sessionId, effect.patch);
-          break;
-        case 'close':
-          await target.close(effect.code, effect.reason);
-          break;
+    for (const effect of [...sideQueue, ...planned]) {
+      try {
+        switch (effect.kind) {
+          case 'reply':
+            if (target.replyMode === 'wire') {
+              await target.reply(effect.bytes);
+              telemetry.stats.replies += 1;
+              telemetry.record('reply', {
+                connectionId: telemetryId,
+                bytes: effect.bytes.length,
+              });
+            } else if (target.replyMode === 'undeliverable') {
+              telemetry.stats.emitUndelivered += 1;
+              telemetry.record('reply-undeliverable', {
+                connectionId: telemetryId,
+                bytes: effect.bytes.length,
+              });
+            }
+            break;
+          case 'emit':
+            await target.emit(effect.target, effect.bytes);
+            break;
+          case 'setSession':
+            applySetSession(stores, target.sessionId, effect.patch);
+            break;
+          case 'close':
+            await target.close(effect.code, effect.reason);
+            break;
+        }
+      } catch (e) {
+        // Apply-time failure: earlier effects in the batch already
+        // landed (that is recorded, not hidden), later ones do not
+        // run. The failure is counted with a stable code.
+        const code =
+          e instanceof ConnectionEffectError ? e.code : 'APPLY_FAILED';
+        telemetry.stats.applyFailures += 1;
+        if (effect.kind === 'emit' || effect.kind === 'reply') {
+          telemetry.stats.emitUndelivered += 1;
+        }
+        telemetry.record('apply-failed', { code, connectionId: telemetryId });
+        throw new DispatchError(
+          'APPLY_FAILED',
+          `effect ${effect.kind} failed during apply (${code})`,
+        );
       }
     }
     return {
@@ -759,7 +923,6 @@ function createShellCore<TEnv, TServices>(
         replyEffect && replyEffect.kind === 'reply' ? replyEffect.payload : undefined,
     };
   };
-
   return { prepared, makeEvent, resolveActor, runHandler };
 }
 
@@ -769,7 +932,15 @@ function createShellCore<TEnv, TServices>(
 
 class ByteQueue {
   private chunks: Uint8Array[] = [];
+  /** Index of the first live chunk (avoids O(n) shift per consume). */
+  private headIndex = 0;
   private headOffset = 0;
+  /**
+   * Bytes from the queue head already known to contain no newline.
+   * Line framing resumes scanning here instead of rescanning the
+   * whole partial line on every chunk (quadratic on trickle input).
+   */
+  private scannedNoNewline = 0;
   length = 0;
   push(chunk: Uint8Array): void {
     if (chunk.length === 0) return;
@@ -779,9 +950,9 @@ class ByteQueue {
   peek(n: number): Uint8Array {
     const out = new Uint8Array(n);
     let written = 0;
-    for (let i = 0; i < this.chunks.length && written < n; i++) {
+    for (let i = this.headIndex; i < this.chunks.length && written < n; i++) {
       const chunk = this.chunks[i];
-      const start = i === 0 ? this.headOffset : 0;
+      const start = i === this.headIndex ? this.headOffset : 0;
       const take = Math.min(chunk.length - start, n - written);
       out.set(chunk.subarray(start, start + take), written);
       written += take;
@@ -789,20 +960,29 @@ class ByteQueue {
     return out;
   }
   consume(n: number): void {
+    this.scannedNoNewline = Math.max(0, this.scannedNoNewline - n);
     let remaining = n;
-    while (remaining > 0 && this.chunks.length > 0) {
-      const chunk = this.chunks[0];
+    while (remaining > 0 && this.headIndex < this.chunks.length) {
+      const chunk = this.chunks[this.headIndex];
       const available = chunk.length - this.headOffset;
       if (available <= remaining) {
         remaining -= available;
         this.length -= available;
-        this.chunks.shift();
+        this.headIndex += 1;
         this.headOffset = 0;
       } else {
         this.headOffset += remaining;
         this.length -= remaining;
         remaining = 0;
       }
+    }
+    if (this.headIndex === this.chunks.length) {
+      this.chunks = [];
+      this.headIndex = 0;
+      this.headOffset = 0;
+    } else if (this.headIndex > 64 && this.headIndex * 2 > this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex);
+      this.headIndex = 0;
     }
   }
   read(n: number): Uint8Array {
@@ -812,23 +992,31 @@ class ByteQueue {
   }
   indexOfNewline(): number {
     let index = 0;
-    for (let i = 0; i < this.chunks.length; i++) {
+    for (let i = this.headIndex; i < this.chunks.length; i++) {
       const chunk = this.chunks[i];
-      const start = i === 0 ? this.headOffset : 0;
-      for (let j = start; j < chunk.length; j++) {
+      const start = i === this.headIndex ? this.headOffset : 0;
+      const available = chunk.length - start;
+      if (index + available <= this.scannedNoNewline) {
+        index += available;
+        continue;
+      }
+      const scanFrom = start + Math.max(0, this.scannedNoNewline - index);
+      for (let j = scanFrom; j < chunk.length; j++) {
         if (chunk[j] === 0x0a) return index + (j - start);
       }
-      index += chunk.length - start;
+      index += available;
     }
+    this.scannedNoNewline = this.length;
     return -1;
   }
   clear(): void {
     this.chunks = [];
+    this.headIndex = 0;
     this.headOffset = 0;
+    this.scannedNoNewline = 0;
     this.length = 0;
   }
 }
-
 interface TcpConn {
   readonly id: string;
   readonly sessionId: string;
@@ -837,6 +1025,12 @@ interface TcpConn {
   readonly abort: AbortController;
   actor: Requestor | null;
   opened: boolean;
+  /** True only after the conn.open authorize gate passes. */
+  authorized: boolean;
+  /** Writes still allowed while finalize runs conn.close handling. */
+  finalizeWrites: boolean;
+  /** Last complete inbound message (or open); idle deadline anchor. */
+  lastActivityAt: number;
   peerEnded: boolean;
   peerClosed: boolean;
   writable: boolean;
@@ -882,6 +1076,8 @@ export async function serveTcp<
     const { telemetry, stores } = prepared;
     const connections = new Map<string, TcpConn>();
     let closing = false;
+    /** True once handle.close() has finished; no effects apply after. */
+    let shellClosed = false;
     let closePromise: Promise<void> | null = null;
 
     const wake = (conn: TcpConn): void => {
@@ -890,7 +1086,7 @@ export async function serveTcp<
     };
 
     const enqueueWrite = (conn: TcpConn, framed: Uint8Array): Promise<void> => {
-      if (conn.finalized || !conn.writable) {
+      if ((conn.finalized && !conn.finalizeWrites) || !conn.writable) {
         return Promise.reject(new Error('connection is not writable'));
       }
       if (conn.outboundQueuedBytes + framed.length > ep.maxQueuedOutboundBytes) {
@@ -925,19 +1121,31 @@ export async function serveTcp<
 
     const findBySession = (sessionId: string): TcpConn | undefined => {
       for (const conn of connections.values()) {
-        if (conn.sessionId === sessionId && !conn.finalized) return conn;
+        if (
+          conn.sessionId === sessionId &&
+          (!conn.finalized || conn.finalizeWrites)
+        ) {
+          return conn;
+        }
       }
       return undefined;
     };
+
+    /** Live, authorized, writable: eligible for emit delivery. */
+    const emitEligible = (conn: TcpConn): boolean =>
+      conn.authorized &&
+      conn.writable &&
+      !conn.failed &&
+      (!conn.finalized || conn.finalizeWrites);
 
     const preflightEmit = (target: EmitTarget, framedBytes: number): void => {
       if (target.type === 'topic') return;
       const conn =
         target.type === 'connection' ? connections.get(target.id) : findBySession(target.id);
-      if (!conn || conn.finalized || !conn.writable) {
+      if (!conn || !emitEligible(conn)) {
         throw new ConnectionEffectError(
           'EMIT_UNDELIVERABLE',
-          `emit target ${target.type} "${target.id}" has no live connection`,
+          `emit target ${target.type} "${target.id}" has no live authorized connection`,
         );
       }
       if (conn.outboundQueuedBytes + framedBytes > ep.maxQueuedOutboundBytes) {
@@ -951,8 +1159,10 @@ export async function serveTcp<
     const deliverEmit = async (target: EmitTarget, bytes: Uint8Array): Promise<void> => {
       const framed = frameConnectionPayload(ep.framing, bytes);
       if (target.type === 'topic') {
+        let delivered = 0;
         for (const conn of [...connections.values()]) {
-          if (conn.finalized || !conn.writable) continue;
+          // Pending-authorize connections are not subscribers yet.
+          if (!emitEligible(conn)) continue;
           if (conn.outboundQueuedBytes + framed.length > ep.maxQueuedOutboundBytes) {
             // Shed the slow subscriber explicitly; other subscribers
             // still receive the fan-out.
@@ -967,6 +1177,7 @@ export async function serveTcp<
           try {
             await enqueueWrite(conn, framed);
             telemetry.stats.emitted += 1;
+            delivered += 1;
           } catch {
             telemetry.stats.emitUndelivered += 1;
             telemetry.record('emit-undelivered', {
@@ -975,14 +1186,19 @@ export async function serveTcp<
             });
           }
         }
+        if (delivered === 0) {
+          // Broadcast to nobody is counted, never silent.
+          telemetry.stats.emitUndelivered += 1;
+          telemetry.record('emit-undelivered', { code: 'NO_SUBSCRIBERS' });
+        }
         return;
       }
       const conn =
         target.type === 'connection' ? connections.get(target.id) : findBySession(target.id);
-      if (!conn) {
+      if (!conn || !emitEligible(conn)) {
         throw new ConnectionEffectError(
           'EMIT_UNDELIVERABLE',
-          'emit target vanished during delivery',
+          'emit target vanished or lost authorization during delivery',
         );
       }
       await enqueueWrite(conn, framed);
@@ -990,10 +1206,25 @@ export async function serveTcp<
       telemetry.record('emit', { connectionId: conn.id, bytes: bytes.length });
     };
 
-    const makeTarget = (conn: TcpConn, replyMode: DispatchTarget['replyMode']): DispatchTarget => ({
+    const makeTarget = (
+      conn: TcpConn,
+      replyMode: DispatchTarget['replyMode'],
+      opts: { failedAtStart?: boolean } = {},
+    ): DispatchTarget => ({
       connectionId: conn.id,
       sessionId: conn.sessionId,
       replyMode,
+      onAuthorized: () => {
+        if (!conn.failed && (!conn.finalized || conn.finalizeWrites)) {
+          conn.authorized = true;
+        }
+      },
+      // A conn.close handler for an already-failed connection may
+      // still emit to others (its reply is counted undeliverable);
+      // failing during the handler, or the shell finishing close,
+      // discards the batch.
+      cancelled: () =>
+        shellClosed || (conn.failed && !opts.failedAtStart),
       reply: async (bytes) => {
         await enqueueWrite(conn, frameConnectionPayload(ep.framing, bytes));
       },
@@ -1005,7 +1236,7 @@ export async function serveTcp<
     });
 
     const failConnection = (conn: TcpConn, code: string): void => {
-      if (conn.finalized || conn.failed) return;
+      if ((conn.finalized && !conn.finalizeWrites) || conn.failed) return;
       conn.failed = true;
       conn.writable = false;
       telemetry.record('connection-failed', { code, connectionId: conn.id });
@@ -1022,6 +1253,11 @@ export async function serveTcp<
     const finalizeConnection = async (conn: TcpConn): Promise<void> => {
       if (conn.finalized) return;
       conn.finalized = true;
+      // Writes stay open while conn.close handling and stream output
+      // drain, so a close-handler reply actually reaches the wire;
+      // they close before the outbound drain completes. A reply that
+      // still cannot go out is counted undeliverable by runHandler.
+      conn.finalizeWrites = true;
       conn.abort.abort();
       if (conn.opened && ep.eventHandler && conn.actor) {
         try {
@@ -1029,7 +1265,11 @@ export async function serveTcp<
           await core.runHandler(
             conn.actor,
             event,
-            makeTarget(conn, conn.writable && !conn.failed ? 'wire' : 'undeliverable'),
+            makeTarget(
+              conn,
+              conn.writable && !conn.failed ? 'wire' : 'undeliverable',
+              { failedAtStart: conn.failed },
+            ),
             { authorize: false, invokeDepth: 0 },
           );
         } catch {
@@ -1045,10 +1285,14 @@ export async function serveTcp<
         }
         await withTimeout(conn.streamInput.outputDone, prepared.drainTimeoutMs);
       }
+      conn.finalizeWrites = false;
       if (conn.writable && !conn.failed && !conn.peerClosed) {
         await withTimeout(conn.outbound, prepared.drainTimeoutMs);
         try {
-          await conn.socket.end();
+          await withTimeout(
+            Promise.resolve(conn.socket.end()),
+            prepared.drainTimeoutMs,
+          );
         } catch {
           /* peer already gone */
         }
@@ -1109,14 +1353,29 @@ export async function serveTcp<
         connId: conn.id,
         sessionId: conn.sessionId,
         onEmit: (target, msg) => {
+          // Stream handlers have no effect batch to be atomic with;
+          // side-channel delivery is immediate but still validated,
+          // preflighted, recipient-queue-bounded, and refused once
+          // the connection/shell has closed.
+          if (shellClosed || conn.failed) {
+            throw new ConnectionEffectError(
+              'EMIT_UNDELIVERABLE',
+              'connection/shell is closed; side-channel emit discarded',
+            );
+          }
           const bytes = encodeConnectionPayload(msg, 'emit');
           if (bytes.length > ep.maxReplyBytes) {
             throw new ConnectionEffectError('REPLY_TOO_LARGE', 'emit payload exceeds maxReplyBytes');
           }
-          frameConnectionPayload(ep.framing, bytes);
-          preflightEmit(target, frameConnectionPayload(ep.framing, bytes).length);
-          void deliverEmit(target, bytes).catch(() => {
+          const framed = frameConnectionPayload(ep.framing, bytes);
+          const snapshot = snapshotEmitTarget(target);
+          preflightEmit(snapshot, framed.length);
+          void deliverEmit(snapshot, bytes).catch(() => {
             telemetry.stats.emitUndelivered += 1;
+            telemetry.record('emit-undelivered', {
+              code: 'EMIT_FAILED',
+              connectionId: conn.id,
+            });
           });
         },
         invoke: async () => {
@@ -1141,7 +1400,7 @@ export async function serveTcp<
                 }
               })();
         for await (const message of iterable) {
-          if (conn.finalized || conn.failed) return;
+          if ((conn.finalized && !conn.finalizeWrites) || conn.failed) return;
           const bytes =
             message.payload && message.payload.length > 0
               ? new Uint8Array(message.payload)
@@ -1161,7 +1420,7 @@ export async function serveTcp<
         if (!conn.finalized && !conn.failed) {
           telemetry.stats.handlerErrors += 1;
           telemetry.record('handler-error', {
-            code: e instanceof Error ? e.name : 'STREAM_ERROR',
+            code: 'STREAM_ERROR',
             connectionId: conn.id,
           });
           failConnection(conn, 'STREAM_ERROR');
@@ -1171,37 +1430,62 @@ export async function serveTcp<
     };
 
     const processConnection = async (conn: TcpConn): Promise<void> => {
-      try {
-        conn.actor = await core.resolveActor(conn.id);
-        const openEvent = core.makeEvent('conn.open', new Uint8Array(), conn.abort.signal);
-        if (ep.streamHandler) {
-          if (ep.authorize) {
-            let allowed = false;
-            try {
-              allowed = await ep.authorize(conn.actor, openEvent);
-            } catch {
-              allowed = false;
+      // Handshake gate: actor resolution, authorize, and the
+      // conn.open handler must complete within openTimeoutMs, or
+      // the connection is destroyed and its slot freed even if the
+      // gate promise never settles (its late effects are discarded
+      // by the cancelled check in runHandler).
+      const openGate = (async (): Promise<boolean> => {
+        try {
+          conn.actor = await core.resolveActor(conn.id);
+          if (conn.failed) return false;
+          const openEvent = core.makeEvent('conn.open', new Uint8Array(), conn.abort.signal);
+          if (ep.streamHandler) {
+            if (ep.authorize) {
+              let allowed = false;
+              try {
+                allowed = await ep.authorize(conn.actor, openEvent);
+              } catch {
+                allowed = false;
+              }
+              if (!allowed) {
+                telemetry.stats.denied += 1;
+                telemetry.record('denied', { code: 'FORBIDDEN', connectionId: conn.id });
+                failConnection(conn, 'FORBIDDEN');
+                return false;
+              }
             }
-            if (!allowed) {
-              telemetry.stats.denied += 1;
-              telemetry.record('denied', { code: 'FORBIDDEN', connectionId: conn.id });
-              failConnection(conn, 'FORBIDDEN');
-              return;
-            }
+            if (conn.failed) return false;
+            conn.authorized = true;
+            conn.opened = true;
+            await startStreamHandler(conn, conn.actor);
+          } else {
+            await core.runHandler(conn.actor, openEvent, makeTarget(conn, 'wire'), {
+              authorize: true,
+              invokeDepth: 0,
+            });
+            if (conn.failed) return false;
+            conn.opened = true;
           }
-          conn.opened = true;
-          await startStreamHandler(conn, conn.actor);
-        } else {
-          await core.runHandler(conn.actor, openEvent, makeTarget(conn, 'wire'), {
-            authorize: true,
-            invokeDepth: 0,
-          });
-          conn.opened = true;
+          conn.lastActivityAt = Date.now();
+          return true;
+        } catch (e) {
+          if (!conn.failed) {
+            failConnection(conn, e instanceof DispatchError ? e.code : 'OPEN_FAILED');
+          }
+          return false;
         }
-      } catch (e) {
-        if (!conn.failed) {
-          failConnection(conn, e instanceof DispatchError ? e.code : 'OPEN_FAILED');
+      })();
+      if (ep.openTimeoutMs > 0) {
+        const gate = await withTimeout(openGate, ep.openTimeoutMs);
+        if (!gate.done) {
+          telemetry.stats.timeouts += 1;
+          telemetry.record('open-timeout', { code: 'OPEN_TIMEOUT', connectionId: conn.id });
+          failConnection(conn, 'OPEN_TIMEOUT');
+          return;
         }
+        if (!gate.value) return;
+      } else if (!(await openGate)) {
         return;
       }
       if (conn.closeRequested) {
@@ -1233,12 +1517,59 @@ export async function serveTcp<
             }
             return;
           }
+          // Idle deadline anchored at the last complete message (or
+          // open): partial-frame trickle wakes the wait but does not
+          // extend the deadline.
+          let idleExpired = false;
           await new Promise<void>((resolve) => {
-            conn.dataWaiter = resolve;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            conn.dataWaiter = () => {
+              if (timer !== undefined) clearTimeout(timer);
+              resolve();
+            };
+            if (ep.idleTimeoutMs > 0) {
+              const remaining =
+                conn.lastActivityAt + ep.idleTimeoutMs - Date.now();
+              if (remaining <= 0) {
+                idleExpired = true;
+                conn.dataWaiter = null;
+                resolve();
+                return;
+              }
+              timer = setTimeout(() => {
+                idleExpired = true;
+                conn.dataWaiter = null;
+                resolve();
+              }, remaining);
+            }
           });
+          if (
+            idleExpired &&
+            !conn.peerEnded &&
+            !conn.peerClosed &&
+            !conn.closeRequested &&
+            !conn.stopAfterDrain &&
+            !conn.failed
+          ) {
+            telemetry.stats.timeouts += 1;
+            telemetry.record('idle-timeout', {
+              code: 'IDLE_TIMEOUT',
+              connectionId: conn.id,
+            });
+            if (conn.buffer.length > 0) {
+              telemetry.stats.partialDiscarded += 1;
+              telemetry.record('partial-discarded', {
+                connectionId: conn.id,
+                bytes: conn.buffer.length,
+              });
+              conn.buffer.clear();
+            }
+            return; // graceful finalize: conn.close handler + end()
+          }
           continue;
         }
         const payload = extracted.message;
+        conn.lastActivityAt = Date.now();
         telemetry.stats.messages += 1;
         telemetry.record('message', { connectionId: conn.id, bytes: payload.length });
         try {
@@ -1307,6 +1638,21 @@ export async function serveTcp<
       }
     };
 
+    // Gate dispatch until the bound address is validated (below):
+    // connections delivered during listen() are registered and
+    // their bytes buffered within the normal caps, but no actor /
+    // authorize / handler runs before the lying-host check passes.
+    let validated = false;
+    const heldConnections: TcpConn[] = [];
+    const startProcessing = (conn: TcpConn): void => {
+      conn.processing = (async () => {
+        await processConnection(conn);
+        await finalizeConnection(conn);
+      })().catch(() => {
+        // process/finalize handle their own telemetry; never let a
+        // connection task reject into the host.
+      });
+    };
     const onConnection = (rawConnection: TcpConnectionLike): void => {
       if (closing || connections.size >= ep.maxConnections) {
         telemetry.stats.rejected += 1;
@@ -1346,6 +1692,9 @@ export async function serveTcp<
         abort: new AbortController(),
         actor: null,
         opened: false,
+        authorized: false,
+        finalizeWrites: false,
+        lastActivityAt: Date.now(),
         peerEnded: false,
         peerClosed: false,
         writable: true,
@@ -1409,39 +1758,63 @@ export async function serveTcp<
       socket.onDrain?.(() => {
         for (const waiter of conn.drainWaiters.splice(0)) waiter();
       });
-      conn.processing = (async () => {
-        await processConnection(conn);
-        await finalizeConnection(conn);
-      })().catch(() => {
-        // process/finalize handle their own telemetry; never let a
-        // connection task reject into the host.
-      });
+      if (validated) startProcessing(conn);
+      else heldConnections.push(conn);
     };
 
-    let listener: TcpListenerLike;
+    let listener: TcpListenerLike | undefined;
     try {
       listener = await host.listen(
         { port: prepared.port, hostname: prepared.hostname },
         onConnection,
       );
-      checkBoundPort(prepared.port, listener.address, 'serveTcp');
+      checkBoundAddress(prepared.port, prepared.hostname, listener.address, 'serveTcp');
     } catch (e) {
+      // Refused host: held connections are destroyed undispatched
+      // and the listener closed — no live dispatching socket leaks.
+      for (const conn of heldConnections.splice(0)) {
+        telemetry.stats.rejected += 1;
+        telemetry.record('rejected', {
+          code: 'PRE_VALIDATION_REFUSED',
+          connectionId: conn.id,
+        });
+        conn.failed = true;
+        try {
+          if (conn.socket.destroy) conn.socket.destroy();
+          else void Promise.resolve(conn.socket.end()).catch(() => {});
+        } catch {
+          /* host already gone */
+        }
+        connections.delete(conn.id);
+        disposeConnection(stores, conn.id);
+        stores.session.delete(conn.sessionId);
+      }
+      if (listener !== undefined) {
+        const boundListener = listener;
+        await closeBounded(
+          Promise.resolve().then(() => boundListener.close()),
+          prepared.drainTimeoutMs,
+          telemetry,
+          'LISTENER_CLOSE_TIMEOUT',
+        );
+      }
       throw e;
     }
-    listener.onError?.((err) => {
-      telemetry.record('listener-error', {
-        code: err instanceof Error ? err.name : 'LISTENER_ERROR',
-      });
+    validated = true;
+    for (const conn of heldConnections.splice(0)) startProcessing(conn);
+    const boundListener = listener;
+    boundListener.onError?.(() => {
+      telemetry.record('listener-error', { code: 'LISTENER_ERROR' });
       prepared.server.logger.error('endgo/connections tcp listener error');
     });
-    telemetry.record('listening', { bytes: listener.address.port });
+    telemetry.record('listening', { port: boundListener.address.port });
 
     const handle: ConnectionHandle = {
       endpointId: ep.id,
       transport: 'tcp',
-      address: listener.address,
-      port: listener.address.port,
-      hostname: listener.address.hostname,
+      address: boundListener.address,
+      port: boundListener.address.port,
+      hostname: boundListener.address.hostname,
       decisions: prepared.decisions,
       stats: () => telemetry.snapshot(),
       connectionCount: () => connections.size,
@@ -1449,12 +1822,11 @@ export async function serveTcp<
         if (closePromise) return closePromise;
         closePromise = (async () => {
           closing = true;
-          let listenerError: unknown;
-          try {
-            await listener.close();
-          } catch (e) {
-            listenerError = e;
-          }
+          // Start listener close without awaiting it: Node's
+          // server.close() callback waits for live connections, so
+          // awaiting it before draining deadlocks against an idle
+          // client. Drain/destroy first, then await it bounded.
+          const listenerClose = Promise.resolve().then(() => boundListener.close());
           const live = [...connections.values()];
           for (const conn of live) {
             conn.stopAfterDrain = true;
@@ -1474,6 +1846,13 @@ export async function serveTcp<
               prepared.drainTimeoutMs,
             );
           }
+          const listenerError = await closeBounded(
+            listenerClose,
+            prepared.drainTimeoutMs,
+            telemetry,
+            'LISTENER_CLOSE_TIMEOUT',
+          );
+          shellClosed = true;
           activeEndpoints.delete(ep);
           telemetry.record('shutdown');
           if (listenerError) throw listenerError;
@@ -1525,32 +1904,75 @@ export async function serveUdp<
     let queuedBytes = 0;
     let processing: Promise<void> | null = null;
     let closing = false;
+    /** True once handle.close() has finished; no effects apply after. */
+    let shellClosed = false;
     let closePromise: Promise<void> | null = null;
     const queueCapCount = ep.streamPolicy?.maxInFlight ?? 64;
     const queueCapBytes = ep.maxDatagramBytes * queueCapCount;
-    /** Sender-affinity sessions: sessionId -> sender (insertion-ordered LRU). */
+    /**
+     * Authorized sender-affinity sessions: sessionId -> sender
+     * (insertion-ordered LRU). A sender is inserted only after
+     * authorize passes for one of its datagrams.
+     */
     const sessions = new Map<string, UdpSenderLike>();
     const activeAborts = new Set<AbortController>();
     let socket: UdpSocketLike;
 
-    const sessionIdFor = async (sender: UdpSenderLike): Promise<string> => {
-      const key = `${sender.hostname}:${sender.port}`;
-      try {
-        const digest = await crypto.subtle.digest(
-          'SHA-256',
-          new TextEncoder().encode(key),
+    // Session ids are HMACs of the sender address under a per-serve
+    // random salt: an unsalted hash of ip:port is dictionary-
+    // reversible, and a weak fallback hash is collision-feasible.
+    // No WebCrypto means no sender affinity — fail closed at serve
+    // time instead of degrading the id. Ids therefore change across
+    // restarts and are kept out of telemetry entirely.
+    let sessionKey: Promise<CryptoKey> | null = null;
+    if (ep.sessionAffinity === 'sender') {
+      if (
+        typeof crypto === 'undefined' ||
+        typeof crypto.getRandomValues !== 'function' ||
+        !crypto.subtle ||
+        typeof crypto.subtle.importKey !== 'function' ||
+        typeof crypto.subtle.sign !== 'function'
+      ) {
+        throw new Error(
+          'serveUdp: sessionAffinity "sender" requires WebCrypto ' +
+            '(crypto.getRandomValues + crypto.subtle) for salted session ids; ' +
+            'refusing a reversible or weak-hash fallback',
         );
-        const hex = [...new Uint8Array(digest)]
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-        return `udp-${hex.slice(0, 32)}`;
-      } catch {
-        let hash = 0x811c9dc5;
-        for (let i = 0; i < key.length; i++) {
-          hash ^= key.charCodeAt(i);
-          hash = Math.imul(hash, 0x01000193);
-        }
-        return `udp-${(hash >>> 0).toString(16)}`;
+      }
+      const salt = crypto.getRandomValues(new Uint8Array(32));
+      sessionKey = crypto.subtle.importKey(
+        'raw',
+        salt,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign'],
+      );
+      // Surface a broken WebCrypto at bind time, not first datagram.
+      await sessionKey;
+    }
+
+    const sessionIdFor = async (sender: UdpSenderLike): Promise<string> => {
+      const key = await sessionKey!;
+      const mac = await crypto.subtle.sign(
+        'HMAC',
+        key,
+        new TextEncoder().encode(`${sender.hostname}:${sender.port}`),
+      );
+      const hex = [...new Uint8Array(mac)]
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `udp-${hex.slice(0, 32)}`;
+    };
+
+    const registerSession = (sessionId: string, sender: UdpSenderLike): void => {
+      if (sessions.has(sessionId)) sessions.delete(sessionId);
+      sessions.set(sessionId, sender);
+      while (sessions.size > ep.maxSessions) {
+        const oldest = sessions.keys().next().value as string;
+        sessions.delete(oldest);
+        stores.session.delete(oldest);
+        telemetry.stats.dropped += 1;
+        telemetry.record('session-evicted', { code: 'MAX_SESSIONS' });
       }
     };
 
@@ -1567,14 +1989,23 @@ export async function serveUdp<
 
     const deliverEmit = async (target: EmitTarget, bytes: Uint8Array): Promise<void> => {
       if (target.type === 'topic') {
+        // Only authorized sender sessions are in the map. With
+        // sessionAffinity 'none' there are none: the emit goes
+        // nowhere and is counted undelivered, never silent.
+        let delivered = 0;
         for (const sender of [...sessions.values()]) {
           try {
             await socket.send(bytes, sender);
             telemetry.stats.emitted += 1;
+            delivered += 1;
           } catch {
             telemetry.stats.emitUndelivered += 1;
             telemetry.record('emit-undelivered', { code: 'SEND_FAILED' });
           }
+        }
+        if (delivered === 0) {
+          telemetry.stats.emitUndelivered += 1;
+          telemetry.record('emit-undelivered', { code: 'NO_SUBSCRIBERS' });
         }
         return;
       }
@@ -1589,31 +2020,28 @@ export async function serveUdp<
     const dispatchDatagram = async (datagram: UdpDatagram): Promise<void> => {
       const abort = new AbortController();
       activeAborts.add(abort);
-      let sessionId: string;
-      let ephemeral = false;
-      if (ep.sessionAffinity === 'sender') {
-        sessionId = await sessionIdFor(datagram.sender);
-        const existing = sessions.get(sessionId);
-        if (existing) sessions.delete(sessionId);
-        sessions.set(sessionId, datagram.sender);
-        while (sessions.size > ep.maxSessions) {
-          const oldest = sessions.keys().next().value as string;
-          sessions.delete(oldest);
-          stores.session.delete(oldest);
-          telemetry.stats.dropped += 1;
-          telemetry.record('session-evicted', { code: 'MAX_SESSIONS' });
-        }
-      } else {
-        sessionId = mintId('udp');
-        ephemeral = true;
-      }
+      let sessionId = '';
+      let ephemeral = ep.sessionAffinity !== 'sender';
       try {
+        if (ephemeral) {
+          sessionId = mintId('udp');
+        } else {
+          // Id computed now (ctx.session.id), registration deferred
+          // to onAuthorized: a denied sender gets no session, no
+          // topic emits, and evicts nobody.
+          sessionId = await sessionIdFor(datagram.sender);
+        }
         const actor = await core.resolveActor(null);
         const event = core.makeEvent('msg.received', datagram.data, abort.signal);
         const target: DispatchTarget = {
           connectionId: sessionId,
+          telemetryConnectionId: mintId('udp-datagram'),
           sessionId,
           replyMode: 'wire',
+          onAuthorized: () => {
+            if (!ephemeral) registerSession(sessionId, datagram.sender);
+          },
+          cancelled: () => shellClosed || abort.signal.aborted,
           reply: async (bytes) => {
             await socket.send(bytes, datagram.sender);
           },
@@ -1709,22 +2137,74 @@ export async function serveUdp<
       kickProcessing();
     };
 
+    // Gate datagrams until the bound address is validated, as with
+    // TCP: held datagrams are bounded by the queue caps and replayed
+    // on success; on failure they drop counted and the socket is
+    // closed, so a refused host leaks no live dispatching socket.
+    let validated = false;
+    const heldDatagrams: Array<{
+      data: Uint8Array;
+      sender: UdpSenderLike;
+      meta?: { truncated?: boolean };
+    }> = [];
+    let heldBytes = 0;
+    const gatedOnMessage = (
+      data: Uint8Array,
+      sender: UdpSenderLike,
+      meta?: { truncated?: boolean },
+    ): void => {
+      if (validated) {
+        onMessage(data, sender, meta);
+        return;
+      }
+      const size = data instanceof Uint8Array ? data.length : 0;
+      if (
+        heldDatagrams.length >= queueCapCount ||
+        heldBytes + size > queueCapBytes
+      ) {
+        telemetry.stats.datagrams += 1;
+        telemetry.stats.dropped += 1;
+        telemetry.record('dropped', { code: 'PRE_VALIDATION_LIMIT' });
+        return;
+      }
+      heldDatagrams.push({ data, sender, meta });
+      heldBytes += size;
+    };
+    let boundSocket: UdpSocketLike | undefined;
     try {
-      socket = await host.bind(
+      boundSocket = await host.bind(
         { port: prepared.port, hostname: prepared.hostname },
-        onMessage,
+        gatedOnMessage,
       );
-      checkBoundPort(prepared.port, socket.address, 'serveUdp');
+      socket = boundSocket;
+      checkBoundAddress(prepared.port, prepared.hostname, socket.address, 'serveUdp');
     } catch (e) {
+      for (const held of heldDatagrams.splice(0)) {
+        void held;
+        telemetry.stats.datagrams += 1;
+        telemetry.stats.dropped += 1;
+        telemetry.record('dropped', { code: 'PRE_VALIDATION_REFUSED' });
+      }
+      if (boundSocket !== undefined) {
+        const refused = boundSocket;
+        await closeBounded(
+          Promise.resolve().then(() => refused.close()),
+          prepared.drainTimeoutMs,
+          telemetry,
+          'SOCKET_CLOSE_TIMEOUT',
+        );
+      }
       throw e;
     }
-    socket.onError?.((err) => {
-      telemetry.record('socket-error', {
-        code: err instanceof Error ? err.name : 'SOCKET_ERROR',
-      });
+    validated = true;
+    for (const held of heldDatagrams.splice(0)) {
+      onMessage(held.data, held.sender, held.meta);
+    }
+    socket.onError?.(() => {
+      telemetry.record('socket-error', { code: 'SOCKET_ERROR' });
       prepared.server.logger.error('endgo/connections udp socket error');
     });
-    telemetry.record('listening', { bytes: socket.address.port });
+    telemetry.record('listening', { port: socket.address.port });
 
     const handle: ConnectionHandle = {
       endpointId: ep.id,
@@ -1754,17 +2234,20 @@ export async function serveUdp<
             queue.length = 0;
             queuedBytes = 0;
           }
-          let socketError: unknown;
-          try {
-            await socket.close();
-          } catch (e) {
-            socketError = e;
-          }
+          // Bounded: a host close() that never resolves must not
+          // hang handle.close() (drain already had its budget).
+          const socketError = await closeBounded(
+            Promise.resolve().then(() => socket.close()),
+            prepared.drainTimeoutMs,
+            telemetry,
+            'SOCKET_CLOSE_TIMEOUT',
+          );
           for (const sessionId of sessions.keys()) {
             stores.session.delete(sessionId);
             disposeConnection(stores, sessionId);
           }
           sessions.clear();
+          shellClosed = true;
           activeEndpoints.delete(ep);
           telemetry.record('shutdown');
           if (socketError) throw socketError;

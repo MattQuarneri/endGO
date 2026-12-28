@@ -1046,7 +1046,21 @@ export function validateTcpHost(value: unknown): TcpHostLike {
   return {
     listen: async (options, onConnection) => {
       const listener: unknown = await listen.call(value, options, onConnection);
-      return validateTcpListener(listener);
+      try {
+        return validateTcpListener(listener);
+      } catch (e) {
+        // Refused listener must not leak live: best-effort close of
+        // the raw object before rethrowing the shape mismatch.
+        try {
+          const close = (listener as Record<string, unknown>)?.close;
+          if (typeof close === 'function') {
+            await Promise.resolve(close.call(listener)).catch(() => {});
+          }
+        } catch {
+          /* already failing closed */
+        }
+        throw e;
+      }
     },
   };
 }
@@ -1065,7 +1079,19 @@ export function validateUdpHost(value: unknown): UdpHostLike {
   return {
     bind: async (options, onMessage) => {
       const socket: unknown = await bind.call(value, options, onMessage);
-      return validateUdpSocket(socket);
+      try {
+        return validateUdpSocket(socket);
+      } catch (e) {
+        try {
+          const close = (socket as Record<string, unknown>)?.close;
+          if (typeof close === 'function') {
+            await Promise.resolve(close.call(socket)).catch(() => {});
+          }
+        } catch {
+          /* already failing closed */
+        }
+        throw e;
+      }
     },
   };
 }

@@ -46,6 +46,25 @@ export const CONNECTION_DEFAULTS = Object.freeze({
   maxSessions: 1024,
   /** Drain budget on handle.close() when no StreamPolicy value is set. */
   drainTimeoutMs: 5000,
+  /**
+   * TCP: budget for actor resolution + authorize + conn.open handler
+   * (the handshake gate). A connection that does not open within it is
+   * destroyed, so slow-loris handshakes cannot hold slots forever.
+   */
+  openTimeoutMs: 10_000,
+  /**
+   * TCP: max time without a complete inbound message (partial-frame
+   * trickle does not extend it) before the shell closes gracefully.
+   */
+  idleTimeoutMs: 300_000,
+  /** Max emit operations (effects + side-channel) per dispatched event. */
+  maxEmitsPerEvent: 64,
+  /**
+   * Per-event emit payload byte budget as a multiple of maxReplyBytes
+   * when maxEmitBytesPerEvent is not declared explicitly. This is the
+   * UDP amplification bound: one datagram cannot fan out unboundedly.
+   */
+  emitByteBudgetMultiple: 16,
 });
 
 /** Largest UDP payload that fits one IPv4 datagram (65535 - IP/UDP headers). */
@@ -96,6 +115,31 @@ export interface ConnectionEndpointDefinition<
   readonly sessionAffinity?: 'none' | 'sender';
   /** UDP sender-affinity session bound (oldest evicted, with telemetry). */
   readonly maxSessions?: number;
+  /**
+   * TCP handshake-gate budget (actor + authorize + conn.open handler),
+   * default 10 s. 0 disables it — an explicit operator choice, never
+   * the default. Destroyed on expiry, with telemetry.
+   */
+  readonly openTimeoutMs?: number;
+  /**
+   * TCP idle budget without a complete inbound message, default
+   * 300 s. Partial-frame trickle does not extend it. 0 disables it —
+   * an explicit operator choice, never the default.
+   */
+  readonly idleTimeoutMs?: number;
+  /**
+   * Finite cap on emit operations per dispatched event, counting both
+   * returned emit effects and ctx.sideChannel send/publish calls
+   * (default 64). Exceeding it invalidates the batch: nothing applies.
+   */
+  readonly maxEmitsPerEvent?: number;
+  /**
+   * Finite cap on total emit payload bytes per dispatched event
+   * (default 16 × maxReplyBytes). For UDP this bounds amplification
+   * from a single datagram, topic fan-out included at the payload
+   * level (recipients are separately bounded by maxSessions).
+   */
+  readonly maxEmitBytesPerEvent?: number;
   readonly streamPolicy?: StreamPolicy;
   /** Extra capability requirements, reconciled before bind. */
   readonly require?: readonly CapabilityName[];
@@ -152,6 +196,10 @@ export interface ConnectionEndpoint<
   readonly maxConnections: number;
   readonly sessionAffinity: 'none' | 'sender';
   readonly maxSessions: number;
+  readonly openTimeoutMs: number;
+  readonly idleTimeoutMs: number;
+  readonly maxEmitsPerEvent: number;
+  readonly maxEmitBytesPerEvent: number;
   readonly streamPolicy?: StreamPolicy;
   readonly require: readonly CapabilityName[];
   readonly actor?: Requestor;
@@ -268,6 +316,21 @@ export function defineConnectionEndpoint<
   if (isTcp && def.maxSessions !== undefined) {
     fail('maxSessions is UDP only');
   }
+  if (!isTcp && def.openTimeoutMs !== undefined) {
+    fail('openTimeoutMs is TCP only; UDP has no handshake gate');
+  }
+  if (!isTcp && def.idleTimeoutMs !== undefined) {
+    fail('idleTimeoutMs is TCP only; UDP has no connection to idle out');
+  }
+  for (const key of ['openTimeoutMs', 'idleTimeoutMs'] as const) {
+    const value = def[key];
+    if (
+      value !== undefined &&
+      (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+    ) {
+      fail(`${key} must be a finite number >= 0 (0 disables, explicitly)`);
+    }
+  }
   const maxMessageBytes =
     def.maxMessageBytes === undefined
       ? CONNECTION_DEFAULTS.maxMessageBytes
@@ -318,6 +381,16 @@ export function defineConnectionEndpoint<
     def.maxSessions === undefined
       ? CONNECTION_DEFAULTS.maxSessions
       : positiveInt(def.maxSessions, 'maxSessions');
+  const openTimeoutMs = def.openTimeoutMs ?? CONNECTION_DEFAULTS.openTimeoutMs;
+  const idleTimeoutMs = def.idleTimeoutMs ?? CONNECTION_DEFAULTS.idleTimeoutMs;
+  const maxEmitsPerEvent =
+    def.maxEmitsPerEvent === undefined
+      ? CONNECTION_DEFAULTS.maxEmitsPerEvent
+      : positiveInt(def.maxEmitsPerEvent, 'maxEmitsPerEvent');
+  const maxEmitBytesPerEvent =
+    def.maxEmitBytesPerEvent === undefined
+      ? maxReplyBytes * CONNECTION_DEFAULTS.emitByteBudgetMultiple
+      : positiveInt(def.maxEmitBytesPerEvent, 'maxEmitBytesPerEvent');
   validateStreamPolicy(def.streamPolicy);
   if (def.require !== undefined && !Array.isArray(def.require)) {
     fail('require must be an array of capability names');
@@ -356,6 +429,10 @@ export function defineConnectionEndpoint<
     maxConnections,
     sessionAffinity,
     maxSessions,
+    openTimeoutMs,
+    idleTimeoutMs,
+    maxEmitsPerEvent,
+    maxEmitBytesPerEvent,
     streamPolicy: def.streamPolicy ? Object.freeze({ ...def.streamPolicy }) : undefined,
     require: Object.freeze([...(def.require ?? [])]),
     actor: def.actor ? freezeActorSnapshot(def.actor, 'actor') : undefined,
@@ -386,10 +463,49 @@ export function visitorActor(): Requestor {
 }
 
 /**
+ * Deep snapshot of plain data: plain objects and arrays are cloned
+ * and frozen recursively (cycles preserved), Date and Uint8Array are
+ * copied, primitives pass through. Class instances (and Map/Set and
+ * other non-plain objects) are passed by reference and deliberately
+ * NOT frozen or copied: copying would break private-field invariants
+ * and freezing would break the owner's own mutation. The owner keeps
+ * ownership of class-instance values; a mutation the owner makes is
+ * visible to handlers, so treat such values as shared, read-only-by-
+ * convention state — put anything that must be snapshot-isolated in
+ * plain data. Used for actor snapshots and operator env.
+ */
+export function deepFreezeSnapshot<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof Uint8Array) return new Uint8Array(value) as T;
+  const prior = seen.get(value);
+  if (prior !== undefined) return prior as T;
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (const entry of value) copy.push(deepFreezeSnapshot(entry, seen));
+    return Object.freeze(copy) as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const copy: Record<string, unknown> = {};
+    seen.set(value, copy);
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      copy[key] = deepFreezeSnapshot(entry, seen);
+    }
+    return Object.freeze(copy) as T;
+  }
+  return value;
+}
+
+/**
  * Validate an actor and return a frozen snapshot copy, so later
- * mutation of the supplied object (or its roles/device) cannot change
- * what handlers see. A pure visitor (no user/tenant/session/token)
- * may not carry roles or permissions.
+ * mutation of the supplied object (or its roles/device, including
+ * nested plain data in user/tenant/session/device) cannot change
+ * what handlers see. Class-instance values follow
+ * {@link deepFreezeSnapshot} semantics (by reference, owner-owned).
+ * A pure visitor (no user/tenant/session/token) may not carry roles
+ * or permissions.
  */
 export function freezeActorSnapshot(actor: unknown, label: string): Requestor {
   if (!actor || typeof actor !== 'object') {
@@ -429,13 +545,13 @@ export function freezeActorSnapshot(actor: unknown, label: string): Requestor {
     );
   }
   return Object.freeze({
-    user: a.user ?? null,
-    tenant: a.tenant ?? null,
-    session: a.session ?? null,
+    user: deepFreezeSnapshot(a.user ?? null),
+    tenant: deepFreezeSnapshot(a.tenant ?? null),
+    session: deepFreezeSnapshot(a.session ?? null),
     token: (a.token as string | null | undefined) ?? null,
     roles: Object.freeze([...(a.roles as string[])]),
     permissions: Object.freeze([...(a.permissions as string[])]),
-    device: Object.freeze({ ...(a.device as Record<string, unknown>) }),
+    device: deepFreezeSnapshot({ ...(a.device as Record<string, unknown>) }),
     locale: a.locale as string,
     timezone: a.timezone as string,
     authProvider: (a.authProvider as string | null | undefined) ?? null,
@@ -500,13 +616,31 @@ export function encodeConnectionPayload(payload: unknown, label: string): Uint8A
   return new TextEncoder().encode(json);
 }
 
+/** Snapshot an emit target so later mutation cannot redirect delivery. */
+export function snapshotEmitTarget(target: EmitTarget): EmitTarget {
+  return Object.freeze(
+    target.type === 'topic'
+      ? { type: 'topic' as const, name: target.name }
+      : { type: target.type, id: target.id },
+  ) as EmitTarget;
+}
+
 export function planConnectionEffects(
   effects: readonly Effect[],
-  limits: { maxReplyBytes: number; framing: TcpFraming | null; transport: ConnectionTransport },
+  limits: {
+    maxReplyBytes: number;
+    framing: TcpFraming | null;
+    transport: ConnectionTransport;
+    /** Remaining per-event emit budget after side-channel emits. */
+    maxEmits?: number;
+    maxEmitBytes?: number;
+  },
 ): readonly PlannedEffect[] {
   const planned: PlannedEffect[] = [];
   let replies = 0;
   let closes = 0;
+  let emits = 0;
+  let emitBytes = 0;
   for (let i = 0; i < effects.length; i++) {
     const effect = effects[i];
     if (!isEffect(effect)) {
@@ -572,8 +706,20 @@ export function planConnectionEffects(
             `emit payload ${bytes.length} bytes exceeds maxReplyBytes ${limits.maxReplyBytes}`,
           );
         }
+        emits += 1;
+        emitBytes += bytes.length;
+        if (
+          (limits.maxEmits !== undefined && emits > limits.maxEmits) ||
+          (limits.maxEmitBytes !== undefined && emitBytes > limits.maxEmitBytes)
+        ) {
+          throw new ConnectionEffectError(
+            'EMIT_BUDGET_EXCEEDED',
+            'per-event emit budget exceeded (maxEmitsPerEvent / maxEmitBytesPerEvent); ' +
+              'the whole batch is invalid and nothing applies',
+          );
+        }
         frameConnectionPayload(limits.framing, bytes);
-        planned.push({ kind: 'emit', target, bytes });
+        planned.push({ kind: 'emit', target: snapshotEmitTarget(target), bytes });
         break;
       }
       case 'setSession': {
@@ -583,7 +729,10 @@ export function planConnectionEffects(
             'setSession patch must be a plain object',
           );
         }
-        planned.push({ kind: 'setSession', patch: effect.patch });
+        planned.push({
+          kind: 'setSession',
+          patch: deepFreezeSnapshot({ ...effect.patch }),
+        });
         break;
       }
       case 'close': {

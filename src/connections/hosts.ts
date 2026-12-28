@@ -74,10 +74,13 @@ function adaptNodeSocket(socket: unknown): TcpConnectionLike {
   if (write) {
     connection.write = (data: Uint8Array) => write.call(socket, data as never);
   }
-  if (end) connection.end = () => end.call(socket);
-  if (destroy) connection.destroy = () => destroy.call(socket);
-  if (pause) connection.pause = () => pause.call(socket);
-  if (resume) connection.resume = () => resume.call(socket);
+  // Node socket end/destroy/pause/resume return the socket itself;
+  // the neutral seam is void — discard the return so shape
+  // validation does not read it as a broken promise.
+  if (end) connection.end = () => { end.call(socket); };
+  if (destroy) connection.destroy = () => { destroy.call(socket); };
+  if (pause) connection.pause = () => { pause.call(socket); };
+  if (resume) connection.resume = () => { resume.call(socket); };
   if (on) {
     connection.onData = (fn: (chunk: Uint8Array) => void) =>
       on.call(socket, 'data' as never, fn as never);
@@ -167,6 +170,10 @@ export function nodeUdpHost(dgramModule: unknown): UdpHostLike {
         let errorFn: ((err: unknown) => void) | undefined;
         let socket: ReturnType<typeof dgram.createSocket>;
         try {
+          // Family default is honest, not dual-stack: no hostname (or
+          // an IPv4 hostname) binds udp4 only; pass an IPv6 hostname
+          // (e.g. '::' or '::1') for udp6. Documented in the design
+          // matrix; the bound hostname is reported on the handle.
           socket = dgram.createSocket(
             options.hostname?.includes(':') ? 'udp6' : 'udp4',
           );
@@ -257,6 +264,9 @@ export function bunTcpHost(bunGlobal: unknown): TcpHostLike {
       const ensureState = (socket: BunTcpSocketLike): BunConnState => {
         let state = states.get(socket as object);
         if (state) return state;
+        // Only the open handler may call this (see below): data /
+        // close / error for a socket that never opened is a phantom
+        // connection and must not dispatch.
         state = { closed: false, pending: null, writeWaiters: [] };
         states.set(socket as object, state);
         const current = state;
@@ -336,6 +346,10 @@ export function bunTcpHost(bunGlobal: unknown): TcpHostLike {
         return current;
       };
       const listener = bun.listen({
+        // Bun's typed listen requires a hostname. The default is
+        // '0.0.0.0' — IPv4 all-interfaces, narrower than Node/Deno
+        // defaults; pass hostname '::' for IPv6 where the host
+        // supports it. Documented in the design matrix.
         hostname: options.hostname ?? '0.0.0.0',
         port: options.port,
         socket: {
@@ -343,13 +357,18 @@ export function bunTcpHost(bunGlobal: unknown): TcpHostLike {
             ensureState(socket);
           },
           data: (socket, data) => {
-            ensureState(socket).dataFn?.(data);
+            const state = states.get(socket as object);
+            if (!state || state.closed) return; // phantom / post-close
+            state.dataFn?.(data);
           },
           end: (socket) => {
-            ensureState(socket).endFn?.();
+            const state = states.get(socket as object);
+            if (!state || state.closed) return;
+            state.endFn?.();
           },
           close: (socket) => {
-            const state = ensureState(socket);
+            const state = states.get(socket as object);
+            if (!state) return; // phantom: never opened, never dispatched
             state.closed = true;
             state.pending = null;
             for (const waiter of state.writeWaiters.splice(0)) {
@@ -358,12 +377,15 @@ export function bunTcpHost(bunGlobal: unknown): TcpHostLike {
             state.closeFn?.();
           },
           drain: (socket) => {
-            const state = ensureState(socket);
+            const state = states.get(socket as object);
+            if (!state || state.closed) return;
             (state as { flushPending?: () => void }).flushPending?.();
             state.drainFn?.();
           },
           error: (socket, error) => {
-            ensureState(socket).errorFn?.(error);
+            const state = states.get(socket as object);
+            if (!state) return;
+            state.errorFn?.(error);
           },
         },
       });
