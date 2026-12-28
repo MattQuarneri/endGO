@@ -11,6 +11,22 @@
  * buyer approves. A compromised agent is capped by its mandate, not
  * by trust.
  *
+ * Mandate safety shape (adversarial-review hardened):
+ *  - Mandates and intents are persisted in the commerce store. Period
+ *    spend is derived from persisted intents plus the purchase ledger,
+ *    never from a caller-supplied total (a caller value may only raise
+ *    the floor, never lower derived spend).
+ *  - Approval is a separate recorded step (`approveIntent` in
+ *    `createCommerce`): the approver must be the mandate owner
+ *    (buyerUid) and must not be the requesting agent. There is no
+ *    same-call self-approval parameter.
+ *  - Checkout re-evaluates the stored intent against the stored
+ *    mandate (revocation, expiry, caps, catalog price, disputed,
+ *    approval record). A caller-fabricated intent/mandate object
+ *    cannot mint a checkout.
+ *  - Mandate numbers must be finite; a mandate currency, when set,
+ *    must match the catalog item currency.
+ *
  * Provider seam: Paddle ships first (`endgo/commerce/paddle`). Stripe
  * is the second provider — seam documented here, no implementation in
  * v1. Shopify is parked for physical goods — seam documented, no fake
@@ -23,6 +39,12 @@ import {
   type CatalogKind,
   type CommerceProviderId,
 } from './catalog.js';
+import {
+  effectiveOccurredAt,
+  resolveBuyerUid,
+  type CommerceStore,
+  type IdentityLinks,
+} from './ledger.js';
 
 export interface CheckoutRequest {
   item: CatalogItem;
@@ -102,14 +124,27 @@ export interface AgentMandate {
   approvalThresholdMinor: number;
   expiresAt: number;
   revoked?: boolean;
+  /**
+   * Mandate currency (ISO 4217). When set, intents in any other
+   * currency are refused and period spend is counted in this currency
+   * only. Strongly recommended: caps are meaningless across currencies.
+   */
+  currency?: string;
 }
 
-export type IntentStatus = 'awaiting_approval' | 'ready' | 'refused' | 'expired';
+export type IntentStatus =
+  | 'awaiting_approval'
+  | 'ready'
+  | 'checkout_pending'
+  | 'refused'
+  | 'expired';
 
 export interface PurchaseIntent {
   id: string;
+  mandateId: string;
   agentId: string;
   buyerUid: string;
+  buyerVid?: string;
   sku: string;
   quantity: number;
   /** Catalog-truth total. Client-supplied amounts are never trusted. */
@@ -123,6 +158,13 @@ export interface PurchaseIntent {
   expiresAt: number;
 }
 
+/** A recorded buyer approval for one intent (separate step, auditable). */
+export interface IntentApproval {
+  intentId: string;
+  approvedByUid: string;
+  at: number;
+}
+
 export interface IntentRequest {
   sku: string;
   quantity?: number;
@@ -133,7 +175,43 @@ export interface IntentRequest {
   buyerEmail?: string;
 }
 
+export const MANDATES_COLLECTION = 'commerce:mandates';
+export const INTENTS_COLLECTION = 'commerce:intents';
+export const INTENT_APPROVALS_COLLECTION = 'commerce:intent-approvals';
+
 const INTENT_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * Validate mandate shape. Returns a refusal reason, or undefined when
+ * the mandate is usable. All numbers must be finite — NaN/Infinity
+ * caps must never compare their way past a check.
+ */
+export function validateMandate(mandate: AgentMandate): string | undefined {
+  if (!mandate || typeof mandate !== 'object') return 'mandate_invalid';
+  if (!mandate.id || !mandate.agentId || !mandate.buyerUid) return 'mandate_invalid';
+  const numbers: [number, number][] = [
+    [mandate.maxPerPurchaseMinor, 0],
+    [mandate.maxPerPeriodMinor, 0],
+    [mandate.periodMs, 1],
+    [mandate.approvalThresholdMinor, 0],
+    [mandate.expiresAt, 0],
+  ];
+  for (const [value, min] of numbers) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
+      return 'mandate_invalid';
+    }
+  }
+  if (mandate.currency !== undefined && !/^[A-Z]{3}$/.test(mandate.currency)) {
+    return 'mandate_invalid';
+  }
+  if (mandate.allowedSkus !== undefined && !Array.isArray(mandate.allowedSkus)) {
+    return 'mandate_invalid';
+  }
+  if (mandate.allowedKinds !== undefined && !Array.isArray(mandate.allowedKinds)) {
+    return 'mandate_invalid';
+  }
+  return undefined;
+}
 
 function refused(
   base: Omit<PurchaseIntent, 'status' | 'reason'>,
@@ -145,8 +223,8 @@ function refused(
 /**
  * Evaluate an intent against a mandate without creating checkout.
  * Pure and deterministic: same catalog + mandate + spend + clock,
- * same verdict. `spentInPeriodMinor` is the caller's ledger-derived
- * total for this mandate's current period.
+ * same verdict. `spentInPeriodMinor` must be the store-derived total
+ * (see computeMandateSpendMinor); this pure function only compares.
  */
 export function evaluateIntent(
   catalog: Catalog,
@@ -157,22 +235,36 @@ export function evaluateIntent(
   const now = options.now ?? Date.now();
   const item = catalog.bySku(request.sku);
   const quantity = request.quantity ?? 1;
+  const quantityForAmount =
+    Number.isInteger(quantity) && quantity > 0 ? quantity : 0;
   const base = {
     id: options.intentId,
-    agentId: mandate.agentId,
-    buyerUid: mandate.buyerUid,
+    mandateId: mandate?.id ?? '',
+    agentId: mandate?.agentId ?? '',
+    buyerUid: mandate?.buyerUid ?? '',
+    ...(request.buyerVid ? { buyerVid: request.buyerVid } : {}),
     sku: request.sku,
     quantity,
-    amountMinor: item ? item.priceMinor * quantity : 0,
-    currency: item?.currency ?? 'USD',
+    amountMinor: item ? item.priceMinor * quantityForAmount : 0,
+    currency: item?.currency ?? mandate?.currency ?? 'USD',
     recurring: item?.kind === 'subscription',
     createdAt: now,
     expiresAt: now + INTENT_TTL_MS,
   };
+  if (validateMandate(mandate)) return refused(base, 'mandate_invalid');
+  if (
+    options.spentInPeriodMinor !== undefined &&
+    (!Number.isFinite(options.spentInPeriodMinor) || options.spentInPeriodMinor < 0)
+  ) {
+    return refused(base, 'bad_spend_input');
+  }
   if (mandate.revoked) return refused(base, 'mandate_revoked');
   if (now >= mandate.expiresAt) return refused(base, 'mandate_expired');
   if (options.disputed) return refused(base, 'buyer_disputed');
   if (!item) return refused(base, 'unknown_sku');
+  if (mandate.currency !== undefined && mandate.currency !== item.currency) {
+    return refused(base, 'currency_mismatch');
+  }
   if (!item.agentPurchasable) return refused(base, 'not_agent_purchasable');
   if (!Number.isInteger(quantity) || quantity < 1) return refused(base, 'bad_quantity');
   if (item.maxQuantityPerOrder !== undefined && quantity > item.maxQuantityPerOrder) {
@@ -203,29 +295,159 @@ export function evaluateIntent(
 }
 
 /**
- * Create checkout for a ready intent, or for an awaiting-approval
- * intent only after buyer approval. The provider is chosen by the
- * catalog item's binding; a missing/parked provider fails closed.
- * Agents receive a checkout link/config for the human — never
- * credentials, never a completed payment.
+ * Ledger-derived period spend for a mandate, in one currency:
+ * persisted intents that reserved/spent (ready, checkout-pending, or
+ * unexpired awaiting-approval) plus completed purchases by the buyer
+ * in the ledger that no counted intent already represents (matched by
+ * order_ref). Refused/expired intents reserve nothing. This is the
+ * only spend figure mandate checks trust.
+ */
+export async function computeMandateSpendMinor(
+  store: CommerceStore,
+  mandate: AgentMandate,
+  options: { now: number; currency: string; excludeIntentId?: string; links?: IdentityLinks },
+): Promise<number> {
+  const periodStart = options.now - mandate.periodMs;
+  let total = 0;
+  const countedIntentIds = new Set<string>();
+  for (const { value: intent } of await store.listRecords<PurchaseIntent>(INTENTS_COLLECTION)) {
+    if (!intent || intent.mandateId !== mandate.id) continue;
+    if (intent.buyerUid !== mandate.buyerUid) continue;
+    if (intent.currency !== options.currency) continue;
+    if (intent.id === options.excludeIntentId) {
+      countedIntentIds.add(intent.id);
+      continue;
+    }
+    if (intent.createdAt < periodStart || intent.createdAt > options.now) continue;
+    const reserves =
+      intent.status === 'ready' ||
+      intent.status === 'checkout_pending' ||
+      (intent.status === 'awaiting_approval' && intent.expiresAt > options.now);
+    if (!reserves) continue;
+    if (!Number.isFinite(intent.amountMinor) || intent.amountMinor <= 0) continue;
+    total += intent.amountMinor;
+    countedIntentIds.add(intent.id);
+  }
+  for (const entry of await store.listEvents()) {
+    const event = entry.event;
+    if (event.type !== 'purchase.completed') continue;
+    // Buyer may be identified by uid directly or via vid/email links;
+    // conflicting hints count for nobody (quarantine).
+    if (resolveBuyerUid(event.buyer, options.links ?? {}).uid !== mandate.buyerUid) continue;
+    if (event.currency?.toUpperCase() !== options.currency) continue;
+    const at = effectiveOccurredAt(entry);
+    if (at < periodStart || at > options.now) continue;
+    if (event.buyer.orderRef && countedIntentIds.has(event.buyer.orderRef)) continue;
+    if (event.amountMinor === undefined || !Number.isFinite(event.amountMinor)) continue;
+    if (event.amountMinor <= 0) continue;
+    total += event.amountMinor;
+  }
+  return total;
+}
+
+/**
+ * Create checkout for a persisted intent. The store is required: the
+ * intent and mandate are re-loaded and re-evaluated from the store, so
+ * a caller-fabricated intent (lower amount, different buyer, invented
+ * approval) cannot mint a checkout. Above the approval threshold a
+ * recorded approval by the mandate owner (never the agent) must exist
+ * in the store. Checkout creation is claimed atomically where the
+ * store supports CAS, and an intent that already has a checkout
+ * returns it instead of creating a second one.
  */
 export async function createIntentCheckout(
   catalog: Catalog,
   providers: Readonly<Partial<Record<CommerceProviderId, CommerceProvider>>>,
   intent: PurchaseIntent,
-  options: { approvedByUid?: string; buyerVid?: string; buyerEmail?: string; now?: number } = {},
+  options: {
+    store?: CommerceStore;
+    buyerVid?: string;
+    buyerEmail?: string;
+    now?: number;
+    disputed?: boolean;
+    links?: IdentityLinks;
+  } = {},
 ): Promise<PurchaseIntent> {
-  const now = options.now ?? Date.now();
-  if (intent.status === 'refused') return intent;
-  if (now >= intent.expiresAt) return Object.freeze({ ...intent, status: 'expired' as const });
-  if (intent.status === 'awaiting_approval' && options.approvedByUid !== intent.buyerUid) {
+  const store = options.store;
+  if (!store) {
     throw new CommerceError(
-      'approval_required',
-      'intent is above the mandate approval threshold; buyer approval is required before checkout',
+      'store_required',
+      'createIntentCheckout re-evaluates intent+mandate from the commerce store; refusing caller-fabricated checkout',
     );
   }
-  const item = catalog.bySku(intent.sku);
-  if (!item) throw new CommerceError('unknown_sku', `unknown sku: ${intent.sku}`);
+  const now = options.now ?? Date.now();
+  const stored = await store.getRecord<PurchaseIntent>(INTENTS_COLLECTION, intent.id);
+  if (!stored) {
+    throw new CommerceError('intent_not_found', `intent ${intent.id} is not persisted; refusing checkout`);
+  }
+  if (
+    stored.sku !== intent.sku ||
+    stored.quantity !== intent.quantity ||
+    stored.amountMinor !== intent.amountMinor ||
+    stored.buyerUid !== intent.buyerUid ||
+    stored.agentId !== intent.agentId ||
+    stored.mandateId !== intent.mandateId ||
+    stored.currency !== intent.currency
+  ) {
+    throw new CommerceError(
+      'intent_mismatch',
+      'caller intent does not match the persisted intent; refusing checkout',
+    );
+  }
+  if (stored.checkout) return stored;
+  if (stored.status === 'refused') return stored;
+  if (stored.status === 'checkout_pending') {
+    throw new CommerceError('checkout_in_progress', 'checkout creation already claimed for this intent');
+  }
+  if (now >= stored.expiresAt) {
+    const expired = Object.freeze({ ...stored, status: 'expired' as const });
+    await store.putRecord(INTENTS_COLLECTION, stored.id, expired);
+    return expired;
+  }
+  const mandate = await store.getRecord<AgentMandate>(MANDATES_COLLECTION, stored.mandateId);
+  if (!mandate) {
+    throw new CommerceError('mandate_not_found', `mandate ${stored.mandateId} is not persisted; refusing checkout`);
+  }
+  if (stored.amountMinor > mandate.approvalThresholdMinor) {
+    const approval = await store.getRecord<IntentApproval>(
+      INTENT_APPROVALS_COLLECTION,
+      stored.id,
+    );
+    if (
+      !approval ||
+      approval.intentId !== stored.id ||
+      approval.approvedByUid !== mandate.buyerUid ||
+      approval.approvedByUid === mandate.agentId ||
+      approval.approvedByUid === stored.agentId
+    ) {
+      throw new CommerceError(
+        'approval_required',
+        'intent is above the mandate approval threshold; a recorded approval by the mandate owner is required before checkout',
+      );
+    }
+  }
+  // Re-evaluate against the stored mandate and current catalog/spend:
+  // revocation, expiry, cap changes, price changes, and disputes that
+  // landed after intent creation all refuse checkout.
+  const spent = await computeMandateSpendMinor(store, mandate, {
+    now,
+    currency: stored.currency,
+    excludeIntentId: stored.id,
+    links: options.links,
+  });
+  const verdict = evaluateIntent(
+    catalog,
+    mandate,
+    { sku: stored.sku, quantity: stored.quantity, claimedAmountMinor: stored.amountMinor, buyerVid: stored.buyerVid },
+    { now, spentInPeriodMinor: spent, intentId: stored.id, disputed: options.disputed },
+  );
+  if (verdict.status === 'refused') {
+    const refusedIntent = Object.freeze({ ...stored, status: 'refused' as const, reason: verdict.reason });
+    await store.putRecord(INTENTS_COLLECTION, stored.id, refusedIntent);
+    return refusedIntent;
+  }
+  const item = catalog.bySku(stored.sku);
+  if (!item) throw new CommerceError('unknown_sku', `unknown sku: ${stored.sku}`);
   const provider = providers[item.provider];
   if (!provider) {
     throw new CommerceError(
@@ -233,18 +455,51 @@ export async function createIntentCheckout(
       `no ${item.provider} provider bound for sku ${item.sku}; failing closed`,
     );
   }
-  const checkout = await provider.createCheckout({
-    item,
-    quantity: intent.quantity,
-    buyerUid: intent.buyerUid,
-    buyerVid: options.buyerVid,
-    buyerEmail: options.buyerEmail,
-    customData: Object.freeze({
-      uid: intent.buyerUid,
-      ...(options.buyerVid ? { vid: options.buyerVid } : {}),
-      order_ref: intent.id,
-      agent_id: intent.agentId,
-    }),
-  });
-  return Object.freeze({ ...intent, status: 'ready' as const, checkout });
+  // Claim checkout creation so concurrent callers cannot both reach
+  // the provider. CAS when the store supports it.
+  const pending = Object.freeze({ ...stored, status: 'checkout_pending' as const });
+  if (store.compareAndSwapRecord) {
+    const claimed = await store.compareAndSwapRecord(INTENTS_COLLECTION, stored.id, stored, pending);
+    if (!claimed) {
+      const current = await store.getRecord<PurchaseIntent>(INTENTS_COLLECTION, stored.id);
+      if (current?.checkout) return current;
+      throw new CommerceError('checkout_in_progress', 'checkout creation already claimed for this intent');
+    }
+  } else {
+    await store.putRecord(INTENTS_COLLECTION, stored.id, pending);
+  }
+  const buyerVid = options.buyerVid ?? stored.buyerVid;
+  let checkout: CheckoutResult;
+  try {
+    checkout = await provider.createCheckout({
+      item,
+      quantity: stored.quantity,
+      buyerUid: stored.buyerUid,
+      buyerVid,
+      buyerEmail: options.buyerEmail,
+      customData: Object.freeze({
+        uid: stored.buyerUid,
+        ...(buyerVid ? { vid: buyerVid } : {}),
+        order_ref: stored.id,
+        agent_id: stored.agentId,
+      }),
+    });
+  } catch (error) {
+    // Release the claim so a retry can proceed.
+    await store.putRecord(INTENTS_COLLECTION, stored.id, stored);
+    throw error;
+  }
+  const ready = Object.freeze({ ...stored, status: 'ready' as const, checkout });
+  if (store.compareAndSwapRecord) {
+    const finalized = await store.compareAndSwapRecord(INTENTS_COLLECTION, stored.id, pending, ready);
+    if (!finalized) {
+      const current = await store.getRecord<PurchaseIntent>(INTENTS_COLLECTION, stored.id);
+      if (current?.checkout) return current;
+      // Provider checkout exists; recording it wins over the race.
+      await store.putRecord(INTENTS_COLLECTION, stored.id, ready);
+    }
+  } else {
+    await store.putRecord(INTENTS_COLLECTION, stored.id, ready);
+  }
+  return ready;
 }
