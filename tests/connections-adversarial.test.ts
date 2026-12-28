@@ -55,12 +55,14 @@ class FakeConn implements TcpConnectionLike {
   ended = false;
   destroyed = false;
   failWrites = false;
+  writeGate?: Promise<void>;
   private dataFn?: (chunk: Uint8Array) => void;
   private endFn?: () => void;
   private closeFn?: () => void;
   write(data: Uint8Array) {
     if (this.failWrites) throw new Error('write exploded');
     this.written.push(new Uint8Array(data));
+    if (this.writeGate) return this.writeGate.then(() => true);
     return true;
   }
   end() {
@@ -899,6 +901,301 @@ describe('low: explicit host assertion is recorded honestly', () => {
       host: new FakeTcpHost(),
     });
     expect(handle.decisions.join(' ')).toContain('explicit host seam');
+    await handle.close();
+  });
+});
+
+describe('look-again gating: refused host, invoke budget, apply-after-close', () => {
+  test('shape-refused listener/socket with never-resolving close does not hang serve', async () => {
+    let tcpCloseCalled = false;
+    const tcpHost = {
+      listen: async () => ({
+        // No address: shape mismatch. Close hangs forever.
+        close: async () => {
+          tcpCloseCalled = true;
+          await new Promise(() => {});
+        },
+      }),
+    };
+    const started = Date.now();
+    await expect(
+      serveTcp(echoTcp(), { port: 0, host: tcpHost as never, drainTimeoutMs: 30 }),
+    ).rejects.toThrow(/shape mismatch/);
+    expect(tcpCloseCalled).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1000);
+
+    let udpCloseCalled = false;
+    const udpHost = {
+      bind: async () => ({
+        send: async () => {},
+        close: async () => {
+          udpCloseCalled = true;
+          await new Promise(() => {});
+        },
+      }),
+    };
+    await expect(
+      serveUdp(echoUdp(), { port: 0, host: udpHost as never, drainTimeoutMs: 30 }),
+    ).rejects.toThrow(/shape mismatch/);
+    expect(udpCloseCalled).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  test('emit budget is shared across the ctx.invoke tree (max 2, self-invoke 20x)', async () => {
+    const ep = defineConnectionEndpoint({
+      id: 'invoke-budget',
+      transport: 'tcp',
+      maxEmitsPerEvent: 2,
+      eventHandler: async (_a, event, ctx) => {
+        if (event.kind !== 'msg.received') return undefined;
+        const text = dec.decode(event.payload);
+        if (text === 'emit') {
+          return [emit({ type: 'topic', name: 'all' }, 'news'), reply('inner')];
+        }
+        let errors = 0;
+        for (let i = 0; i < 20; i++) {
+          try {
+            await ctx.invoke('/invoke-budget', 'emit');
+          } catch {
+            errors += 1;
+          }
+        }
+        return reply(`done:${errors}`);
+      },
+    });
+    const host = new FakeTcpHost();
+    const handle = await serveTcp(ep, { port: 0, host });
+    const listener = host.connect();
+    const sender = host.connect();
+    await tick();
+    sender.receive(frame('go'));
+    await until(() => sender.frames().some((f) => f.startsWith('done:')));
+    expect(sender.frames()).toContain('done:18');
+    expect(listener.frames()).toEqual(['news', 'news']);
+    await handle.close();
+  });
+
+  test('side-channel and invoked emits draw on the same budget (UDP)', async () => {
+    const ep = defineConnectionEndpoint({
+      id: 'invoke-budget-udp',
+      transport: 'udp',
+      sessionAffinity: 'sender',
+      maxEmitsPerEvent: 2,
+      eventHandler: async (_a, event, ctx) => {
+        const text = dec.decode(event.payload);
+        if (text === 'emit') {
+          return [emit({ type: 'topic', name: 'all' }, 'news'), reply('inner')];
+        }
+        ctx.sideChannel.publish('all', 'news');
+        for (let i = 0; i < 5; i++) {
+          try {
+            await ctx.invoke('/invoke-budget-udp', 'emit');
+          } catch {
+            /* budget exhausted */
+          }
+        }
+        return reply('done');
+      },
+    });
+    const host = new FakeUdpHost();
+    const handle = await serveUdp(ep, { port: 0, host });
+    host.deliver('go');
+    await until(() => host.sentText().includes('done'));
+    expect(host.sentText().filter((t) => t === 'news')).toHaveLength(2);
+    await handle.close();
+  });
+
+  test('blocked first send spanning close(): remaining effects discarded and counted', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const ep = defineConnectionEndpoint({
+      id: 'apply-after-close',
+      transport: 'tcp',
+      eventHandler: (_a, event) => {
+        if (event.kind !== 'msg.received') return undefined;
+        return [
+          emit({ type: 'topic', name: 'all' }, 'first'),
+          emit({ type: 'topic', name: 'all' }, 'second'),
+          reply('ok'),
+        ];
+      },
+    });
+    const host = new FakeTcpHost();
+    const handle = await serveTcp(ep, { port: 0, host, drainTimeoutMs: 30 });
+    const listener = host.connect();
+    listener.writeGate = gate;
+    const sender = host.connect();
+    await tick();
+    sender.receive(frame('go'));
+    await tick(20); // first emit blocked on listener write
+    await handle.close(); // drain timeout; close resolves while apply blocked
+    release();
+    await tick(40);
+    expect(listener.frames()).toEqual(['first']);
+    expect(sender.frames()).toEqual([]);
+    expect(handle.stats().dropped).toBeGreaterThanOrEqual(2);
+    expect(handle.stats().emitted).toBe(1);
+  });
+});
+
+describe('look-again residuals: close timeout, UDP denial, held copy, snapshots', () => {
+  test('hanging conn.close handler times out, frees the slot, late effects discarded', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let hangOnce = true;
+    const ep = defineConnectionEndpoint({
+      id: 'close-hang',
+      transport: 'tcp',
+      maxConnections: 1,
+      closeTimeoutMs: 30,
+      eventHandler: async (_a, event) => {
+        if (event.kind === 'conn.close' && hangOnce) {
+          hangOnce = false;
+          await gate;
+          return reply('goodbye');
+        }
+        if (event.kind === 'msg.received') return reply(event.payload);
+        return undefined;
+      },
+    });
+    const host = new FakeTcpHost();
+    const handle = await serveTcp(ep, { port: 0, host });
+    const conn = host.connect();
+    await tick();
+    conn.receive(frame('hi'));
+    await until(() => conn.frames().length === 1);
+    conn.peerEnd();
+    await until(() => handle.connectionCount() === 0);
+    expect(handle.stats().timeouts).toBe(1);
+    // Slot is free despite maxConnections: 1.
+    const conn2 = host.connect();
+    await tick();
+    conn2.receive(frame('again'));
+    await until(() => conn2.frames().includes('again'));
+    release();
+    await tick(30);
+    expect(conn.frames()).toEqual(['hi']); // late goodbye discarded
+    expect(handle.stats().dropped).toBeGreaterThanOrEqual(1);
+    await handle.close();
+  });
+
+  test('UDP authorization is not sticky: denial deregisters, re-authorize re-registers', async () => {
+    const ep = defineConnectionEndpoint({
+      id: 'udp-sticky',
+      transport: 'udp',
+      sessionAffinity: 'sender',
+      authorize: (_a, event) => dec.decode(event.payload) !== 'denied',
+      eventHandler: (_a, event) => {
+        const text = dec.decode(event.payload);
+        if (text === 'shout') {
+          return [emit({ type: 'topic', name: 'all' }, 'news'), reply('ok')];
+        }
+        return reply(text);
+      },
+    });
+    const host = new FakeUdpHost();
+    const handle = await serveUdp(ep, { port: 0, host });
+    const a = { hostname: '127.0.0.1', port: 7101 };
+    const b = { hostname: '127.0.0.1', port: 7102 };
+    host.deliver('hello', a);
+    host.deliver('hello', b);
+    await until(() => host.sent.length === 2);
+    expect(handle.connectionCount()).toBe(2);
+    host.deliver('denied', a);
+    await tick(30);
+    expect(handle.connectionCount()).toBe(1); // a deregistered on denial
+    host.deliver('shout', b);
+    await until(() => host.sentText().includes('ok'));
+    const newsTargets = host.sent
+      .filter((s) => dec.decode(s.data) === 'news')
+      .map((s) => s.target.port);
+    expect(newsTargets).toEqual([7102]); // a excluded until re-authorized
+    host.deliver('hello', a);
+    await tick(30);
+    expect(handle.connectionCount()).toBe(2); // re-registered
+    await handle.close();
+  });
+
+  test('held UDP datagram is copied: host mutation during bind cannot rewrite it', async () => {
+    const sent: Array<{ data: Uint8Array; target: UdpSenderLike }> = [];
+    const host = {
+      bind: async (
+        _options: { port: number; hostname?: string },
+        onMessage: (data: Uint8Array, sender: UdpSenderLike) => void,
+      ) => {
+        const data = enc.encode('hello');
+        const sender = { hostname: '127.0.0.1', port: 5000 };
+        onMessage(data, sender);
+        // Host reuses its buffers after delivery, before validation.
+        data.set(enc.encode('evil!'));
+        sender.port = 9999;
+        return {
+          address: { hostname: '127.0.0.1', port: 41003 },
+          send: async (bytes: Uint8Array, target: UdpSenderLike) => {
+            sent.push({ data: new Uint8Array(bytes), target });
+          },
+          close: async () => {},
+        };
+      },
+    };
+    const handle = await serveUdp(echoUdp(), { port: 0, host: host as never });
+    await until(() => sent.length === 1);
+    expect(dec.decode(sent[0].data)).toBe('hello');
+    expect(sent[0].target.port).toBe(5000);
+    await handle.close();
+  });
+
+  test('Date/Uint8Array in fixed actor and env are per-connection copies', async () => {
+    const seen: Array<[number, number, number, number]> = [];
+    const actor = {
+      user: { id: 'u1', joined: new Date(1234), key: new Uint8Array([7]) },
+      tenant: null,
+      session: null,
+      token: null,
+      roles: [],
+      permissions: [],
+      device: {},
+      locale: 'en-US',
+      timezone: 'UTC',
+      authProvider: null,
+    } as unknown as Requestor;
+    const env = { when: new Date(5678), bytes: new Uint8Array([9]) };
+    const ep = defineConnectionEndpoint({
+      id: 'snapshot-copy',
+      transport: 'tcp',
+      actor,
+      eventHandler: (a, event, ctx) => {
+        if (event.kind !== 'msg.received') return undefined;
+        const user = a.user as { joined: Date; key: Uint8Array };
+        const e = ctx.env as { when: Date; bytes: Uint8Array };
+        seen.push([user.joined.getTime(), user.key[0], e.when.getTime(), e.bytes[0]]);
+        user.joined.setTime(0);
+        user.key[0] = 99;
+        e.when.setTime(0);
+        e.bytes[0] = 99;
+        return reply('ok');
+      },
+    });
+    const host = new FakeTcpHost();
+    const handle = await serveTcp(ep, { port: 0, host, env });
+    const first = host.connect();
+    await tick();
+    first.receive(frame('x'));
+    await until(() => first.frames().length === 1);
+    const second = host.connect();
+    await tick();
+    second.receive(frame('x'));
+    await until(() => second.frames().length === 1);
+    expect(seen).toEqual([
+      [1234, 7, 5678, 9],
+      [1234, 7, 5678, 9],
+    ]);
+    expect((actor.user as { joined: Date }).joined.getTime()).toBe(1234);
+    expect(env.when.getTime()).toBe(5678);
     await handle.close();
   });
 });

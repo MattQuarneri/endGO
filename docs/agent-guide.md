@@ -270,7 +270,8 @@ subpath exports, never imported by the root entry:
   `serveTcp(endpoint, { port, hostname?, host?, manifest?,
   operator?, onTelemetry? })`, `serveUdp(...)` likewise. Finite
   caps everywhere (defaults in `CONNECTION_DEFAULTS`, including
-  10 s open gate, 300 s idle, per-event emit budget), atomic effect
+  10 s open gate, 300 s idle, 10 s close-handler budget, per-event
+  emit budget shared across the `ctx.invoke` tree), atomic effect
   batches with `ctx.sideChannel` queued into the batch,
   authorize-gated emit fan-out, salted UDP session ids kept out of
   telemetry, sequential dispatch per connection/socket,

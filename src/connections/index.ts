@@ -60,6 +60,7 @@ import type {
   Requestor,
   ServerContext,
   StreamMessage,
+  StreamPolicy,
 } from '../types.js';
 import { createEvent } from '../unified.js';
 import {
@@ -159,8 +160,10 @@ export interface ServeConnectionOptions<
   readonly server?: ServerContext<TEnv, TServices>;
   /**
    * Operator env for the default shell context. Plain-object env is
-   * deep-cloned and deep-frozen (nested plain data included), so later
-   * mutation cannot leak across connections. Class-instance env is
+   * deep-cloned and deep-frozen (nested plain data included), and
+   * each dispatched event receives a fresh copy, so later mutation
+   * (including of Date/Uint8Array values, which freezing cannot
+   * seal) cannot leak across connections. Class-instance env is
    * passed by reference and not frozen — the operator owns it and its
    * mutations are visible (copying would break private fields).
    * Only ever this explicit value — host/peer info is never added.
@@ -286,7 +289,7 @@ class DispatchError extends Error {
 function minimalServer<TEnv, TServices>(
   env: TEnv | undefined,
   endpointId: string,
-): ServerContext<TEnv, TServices> {
+): { server: ServerContext<TEnv, TServices>; envSnapshot: unknown } {
   let frozenEnv: unknown = {};
   if (env !== undefined) {
     if (!env || typeof env !== 'object') {
@@ -302,7 +305,7 @@ function minimalServer<TEnv, TServices>(
   const guidance =
     'this is the minimal connections shell context; pass { server } to serveTcp/serveUdp ' +
     'to register endpoints/middleware on an endGO app';
-  return {
+  const server = {
     env: frozenEnv as TEnv,
     config: Object.freeze({}),
     logger: {
@@ -337,6 +340,15 @@ function minimalServer<TEnv, TServices>(
     },
     reply: createReply({}),
   } as ServerContext<TEnv, TServices>;
+  // Plain-object env: the snapshot is re-copied per dispatched event
+  // (see serverForEvent) so Date/Uint8Array mutation by one
+  // handler cannot reach the next connection. Class-instance env
+  // stays by reference (operator-owned), so no snapshot is kept.
+  const plainEnv =
+    env !== undefined &&
+    (Object.getPrototypeOf(env) === Object.prototype ||
+      Object.getPrototypeOf(env) === null);
+  return { server, envSnapshot: plainEnv ? frozenEnv : undefined };
 }
 
 interface PreparedServe<TEnv, TServices> {
@@ -344,6 +356,9 @@ interface PreparedServe<TEnv, TServices> {
   readonly port: number;
   readonly hostname?: string;
   readonly server: ServerContext<TEnv, TServices>;
+  /** Plain-object env snapshot to re-copy per event; undefined for
+   * operator-supplied server or class-instance env. */
+  readonly envSnapshot?: unknown;
   readonly stores: UnifiedStores;
   readonly telemetry: ShellTelemetry;
   readonly drainTimeoutMs: number;
@@ -488,22 +503,34 @@ function reconcileBeforeBind(
   }
 }
 
+function drainBudgetFor(
+  endpoint: { readonly streamPolicy?: StreamPolicy },
+  options: { readonly drainTimeoutMs?: number },
+): number {
+  return (
+    options.drainTimeoutMs ??
+    endpoint.streamPolicy?.drainTimeoutMs ??
+    CONNECTION_DEFAULTS.drainTimeoutMs
+  );
+}
+
 function prepare<TEnv, TServices>(
   endpoint: ConnectionEndpoint<TEnv, TServices>,
   options: ServeConnectionOptions<TEnv, TServices>,
   decisions: readonly string[],
 ): PreparedServe<TEnv, TServices> {
+  const minimal = options.server
+    ? undefined
+    : minimalServer<TEnv, TServices>(options.env, endpoint.id);
   return {
     endpoint,
     port: options.port,
     hostname: options.hostname,
-    server: options.server ?? minimalServer(options.env, endpoint.id),
+    server: options.server ?? minimal!.server,
+    envSnapshot: minimal?.envSnapshot,
     stores: options.stores ?? createUnifiedStores(),
     telemetry: new ShellTelemetry(endpoint, options.onTelemetry),
-    drainTimeoutMs:
-      options.drainTimeoutMs ??
-      endpoint.streamPolicy?.drainTimeoutMs ??
-      CONNECTION_DEFAULTS.drainTimeoutMs,
+    drainTimeoutMs: drainBudgetFor(endpoint, options),
     decisions,
   };
 }
@@ -636,6 +663,12 @@ interface DispatchTarget {
    */
   readonly onAuthorized?: () => void;
   /**
+   * Called when authorize denies (false or throw), before the
+   * dispatch fails: revoke any earlier authorization state (UDP
+   * sender session) so authorization is never sticky past a denial.
+   */
+  readonly onDenied?: () => void;
+  /**
    * True when this dispatch's effects must no longer apply: the
    * connection failed, the shell finished closing, or the datagram
    * was aborted after a drain timeout. Checked after the handler
@@ -651,6 +684,18 @@ interface DispatchTarget {
   readonly close: (code: number, reason?: string) => Promise<void>;
 }
 
+/**
+ * Per-event emit budget, shared across the whole ctx.invoke tree
+ * rooted at the outer event: side-channel emits reserve against it
+ * when queued, returned emit effects when their batch validates.
+ * Without sharing, each nested invoke would mint a fresh budget and
+ * the per-event cap (the UDP amplification bound) would be void.
+ */
+interface EmitBudget {
+  emits: number;
+  emitBytes: number;
+}
+
 interface ShellCore<TEnv, TServices> {
   readonly prepared: PreparedServe<TEnv, TServices>;
   makeEvent(
@@ -663,7 +708,7 @@ interface ShellCore<TEnv, TServices> {
     actor: Requestor,
     event: EndGOEvent,
     target: DispatchTarget,
-    opts: { authorize: boolean; invokeDepth: number },
+    opts: { authorize: boolean; invokeDepth: number; budget?: EmitBudget },
   ): Promise<{ replyPayload?: unknown }>;
 }
 
@@ -671,6 +716,14 @@ function createShellCore<TEnv, TServices>(
   prepared: PreparedServe<TEnv, TServices>,
 ): ShellCore<TEnv, TServices> {
   const { endpoint, server, stores, telemetry } = prepared;
+
+  // Plain-object operator env is re-copied per dispatched event so a
+  // handler mutating a Date/Uint8Array in ctx.env cannot leak into
+  // the next connection/event (freezing cannot seal those types).
+  const serverForEvent = (): ServerContext<TEnv, TServices> =>
+    prepared.envSnapshot === undefined
+      ? server
+      : { ...server, env: deepFreezeSnapshot(prepared.envSnapshot) as TEnv };
 
   const makeEvent = (
     kind: EventKind,
@@ -707,7 +760,9 @@ function createShellCore<TEnv, TServices>(
   };
 
   const resolveActor = async (connectionId: string | null): Promise<Requestor> => {
-    if (endpoint.actor) return endpoint.actor;
+    // Fresh snapshot per connection/datagram: the fixed actor's
+    // Date/Uint8Array values are copied, never shared mutable.
+    if (endpoint.actor) return freezeActorSnapshot(endpoint.actor, 'actor');
     if (!endpoint.actorFor) return visitorActor();
     let actor: Requestor;
     try {
@@ -746,11 +801,13 @@ function createShellCore<TEnv, TServices>(
       } catch {
         telemetry.stats.denied += 1;
         telemetry.record('denied', { code: 'AUTHORIZE_ERROR', connectionId: telemetryId });
+        target.onDenied?.();
         throw new DispatchError('AUTHORIZE_ERROR', 'authorize threw; denying');
       }
       if (!allowed) {
         telemetry.stats.denied += 1;
         telemetry.record('denied', { code: 'FORBIDDEN', connectionId: telemetryId });
+        target.onDenied?.();
         throw new DispatchError('FORBIDDEN', 'policy denied');
       }
     }
@@ -768,10 +825,11 @@ function createShellCore<TEnv, TServices>(
     // apply in call order ahead of the returned effects. A handler
     // throw or an invalid returned batch discards them too — the
     // batch is atomic across both surfaces. (ctx.invoke is a nested
-    // dispatch with its own batch; it commits on its own validation.)
+    // dispatch with its own batch; it commits on its own validation,
+    // but draws on this event's shared emit budget.)
+    const budget: EmitBudget = opts.budget ?? { emits: 0, emitBytes: 0 };
     const sideQueue: Array<Extract<PlannedEffect, { kind: 'emit' }>> = [];
-    let sideEmitBytes = 0;
-    const ctx = createEnrichedServerContext(server, {
+    const ctx = createEnrichedServerContext(serverForEvent(), {
       stores,
       connId: target.connectionId,
       sessionId: target.sessionId,
@@ -790,8 +848,8 @@ function createShellCore<TEnv, TServices>(
           );
         }
         if (
-          sideQueue.length + 1 > endpoint.maxEmitsPerEvent ||
-          sideEmitBytes + bytes.length > endpoint.maxEmitBytesPerEvent
+          budget.emits + 1 > endpoint.maxEmitsPerEvent ||
+          budget.emitBytes + bytes.length > endpoint.maxEmitBytesPerEvent
         ) {
           throw new ConnectionEffectError(
             'EMIT_BUDGET_EXCEEDED',
@@ -802,7 +860,8 @@ function createShellCore<TEnv, TServices>(
         const snapshot = snapshotEmitTarget(emitTarget);
         target.preflightEmit(snapshot, framed.length);
         sideQueue.push({ kind: 'emit', target: snapshot, bytes });
-        sideEmitBytes += bytes.length;
+        budget.emits += 1;
+        budget.emitBytes += bytes.length;
       },
       invoke: async (routeKey, payload) => {
         if (routeKey !== endpoint.routeKey) {
@@ -822,7 +881,7 @@ function createShellCore<TEnv, TServices>(
           actor,
           innerEvent,
           { ...target, replyMode: 'capture', reply: async () => {} },
-          { authorize: true, invokeDepth: opts.invokeDepth + 1 },
+          { authorize: true, invokeDepth: opts.invokeDepth + 1, budget },
         );
         return result.replyPayload;
       },
@@ -858,8 +917,8 @@ function createShellCore<TEnv, TServices>(
         maxReplyBytes: endpoint.maxReplyBytes,
         framing: endpoint.framing,
         transport: endpoint.transport,
-        maxEmits: endpoint.maxEmitsPerEvent - sideQueue.length,
-        maxEmitBytes: endpoint.maxEmitBytesPerEvent - sideEmitBytes,
+        maxEmits: endpoint.maxEmitsPerEvent - budget.emits,
+        maxEmitBytes: endpoint.maxEmitBytesPerEvent - budget.emitBytes,
       });
       // Preflight direct emit targets (side-channel included, again:
       // a target may have vanished during the handler) before
@@ -873,6 +932,15 @@ function createShellCore<TEnv, TServices>(
           );
         }
       }
+      // Reserve the validated batch's emits against the shared
+      // budget synchronously (no await since planning), so a later
+      // or parallel invoke in this tree sees them spent.
+      for (const effect of planned) {
+        if (effect.kind === 'emit') {
+          budget.emits += 1;
+          budget.emitBytes += effect.bytes.length;
+        }
+      }
     } catch (e) {
       const code = e instanceof ConnectionEffectError ? e.code : 'INVALID_EFFECTS';
       telemetry.stats.invalidEffects += 1;
@@ -881,7 +949,24 @@ function createShellCore<TEnv, TServices>(
       throw new DispatchError(code, e instanceof Error ? e.message : String(e));
     }
     const replyEffect = normalizeEffects(out).find((e) => e.kind === 'reply');
-    for (const effect of [...sideQueue, ...planned]) {
+    const batch = [...sideQueue, ...planned];
+    for (let i = 0; i < batch.length; i++) {
+      const effect = batch[i];
+      // Re-check before every effect, not just before the batch: a
+      // blocked send can span handle.close() resolving, and effects
+      // after that point must not land. Remaining effects are
+      // discarded and counted, never applied silently late.
+      if (target.cancelled?.()) {
+        telemetry.stats.dropped += batch.length - i;
+        telemetry.record('effects-discarded', {
+          code: 'CONNECTION_CLOSED',
+          connectionId: telemetryId,
+        });
+        throw new DispatchError(
+          'CONNECTION_CLOSED',
+          'remaining effects discarded: connection/shell closed during apply',
+        );
+      }
       try {
         switch (effect.kind) {
           case 'reply':
@@ -1045,6 +1130,8 @@ interface TcpConn {
   writable: boolean;
   closeRequested: boolean;
   failed: boolean;
+  /** conn.close handler timed out: its late effects are discarded. */
+  closeEffectsCancelled: boolean;
   finalized: boolean;
   stopAfterDrain: boolean;
   outbound: Promise<void>;
@@ -1076,9 +1163,10 @@ export async function serveTcp<
   activeEndpoints.add(ep);
   try {
     const explicitHost = (options as ServeTcpOptions).host;
+    const refusedCloseTimeoutMs = drainBudgetFor(ep, opts);
     const host = explicitHost
-      ? validateTcpHost(explicitHost)
-      : validateTcpHost((await resolveTcpHost()).host);
+      ? validateTcpHost(explicitHost, { refusedCloseTimeoutMs })
+      : validateTcpHost((await resolveTcpHost()).host, { refusedCloseTimeoutMs });
     const decisions = reconcileBeforeBind(ep, opts, explicitHost !== undefined);
     const prepared = prepare(typedEndpoint, opts as ServeConnectionOptions<TEnv, TServices>, decisions);
     const core = createShellCore(prepared);
@@ -1228,12 +1316,17 @@ export async function serveTcp<
           conn.authorized = true;
         }
       },
+      onDenied: () => {
+        conn.authorized = false;
+      },
       // A conn.close handler for an already-failed connection may
       // still emit to others (its reply is counted undeliverable);
       // failing during the handler, or the shell finishing close,
       // discards the batch.
       cancelled: () =>
-        shellClosed || (conn.failed && !opts.failedAtStart),
+        shellClosed ||
+        conn.closeEffectsCancelled ||
+        (conn.failed && !opts.failedAtStart),
       reply: async (bytes) => {
         await enqueueWrite(conn, frameConnectionPayload(ep.framing, bytes));
       },
@@ -1271,7 +1364,7 @@ export async function serveTcp<
       if (conn.opened && ep.eventHandler && conn.actor) {
         try {
           const event = core.makeEvent('conn.close', new Uint8Array(), conn.abort.signal);
-          await core.runHandler(
+          const closeHandling = core.runHandler(
             conn.actor,
             event,
             makeTarget(
@@ -1281,6 +1374,24 @@ export async function serveTcp<
             ),
             { authorize: false, invokeDepth: 0 },
           );
+          if (ep.closeTimeoutMs > 0) {
+            const settled = await withTimeout(closeHandling, ep.closeTimeoutMs);
+            if (!settled.done) {
+              // A hanging conn.close handler must not hold the
+              // connection slot: finalize proceeds, and the
+              // handler's late effects are discarded (cancelled
+              // check) and counted when it eventually returns.
+              telemetry.stats.timeouts += 1;
+              telemetry.record('close-timeout', {
+                code: 'CLOSE_TIMEOUT',
+                connectionId: conn.id,
+              });
+              conn.closeEffectsCancelled = true;
+              closeHandling.catch(() => {});
+            }
+          } else {
+            await closeHandling;
+          }
         } catch {
           // Close-event handler failures are already telemetered; the
           // connection is ending either way.
@@ -1357,7 +1468,14 @@ export async function serveTcp<
         },
         { highWaterMark: 1 },
       );
-      const ctx = createEnrichedServerContext(prepared.server, {
+      const ctx = createEnrichedServerContext(
+        prepared.envSnapshot === undefined
+          ? prepared.server
+          : {
+              ...prepared.server,
+              env: deepFreezeSnapshot(prepared.envSnapshot) as typeof prepared.server.env,
+            },
+        {
         stores,
         connId: conn.id,
         sessionId: conn.sessionId,
@@ -1709,6 +1827,7 @@ export async function serveTcp<
         writable: true,
         closeRequested: false,
         failed: false,
+        closeEffectsCancelled: false,
         finalized: false,
         stopAfterDrain: false,
         outbound: Promise.resolve(),
@@ -1902,9 +2021,10 @@ export async function serveUdp<
   activeEndpoints.add(ep);
   try {
     const explicitHost = (options as ServeUdpOptions).host;
+    const refusedCloseTimeoutMs = drainBudgetFor(ep, opts);
     const host = explicitHost
-      ? validateUdpHost(explicitHost)
-      : validateUdpHost((await resolveUdpHost()).host);
+      ? validateUdpHost(explicitHost, { refusedCloseTimeoutMs })
+      : validateUdpHost((await resolveUdpHost()).host, { refusedCloseTimeoutMs });
     const decisions = reconcileBeforeBind(ep, opts, explicitHost !== undefined);
     const prepared = prepare(typedEndpoint, opts as ServeConnectionOptions<TEnv, TServices>, decisions);
     const core = createShellCore(prepared);
@@ -1921,7 +2041,11 @@ export async function serveUdp<
     /**
      * Authorized sender-affinity sessions: sessionId -> sender
      * (insertion-ordered LRU). A sender is inserted only after
-     * authorize passes for one of its datagrams.
+     * authorize passes for one of its datagrams, and removed
+     * immediately when a later datagram from it is denied — there
+     * is no time-based expiry; a session otherwise lives until LRU
+     * eviction (maxSessions) or shell close. A later authorized
+     * datagram re-registers it (with fresh session state).
      */
     const sessions = new Map<string, UdpSenderLike>();
     const activeAborts = new Set<AbortController>();
@@ -1982,6 +2106,14 @@ export async function serveUdp<
         stores.session.delete(oldest);
         telemetry.stats.dropped += 1;
         telemetry.record('session-evicted', { code: 'MAX_SESSIONS' });
+      }
+    };
+
+    const deregisterSession = (sessionId: string): void => {
+      if (sessions.delete(sessionId)) {
+        stores.session.delete(sessionId);
+        disposeConnection(stores, sessionId);
+        telemetry.record('session-deregistered', { code: 'AUTHORIZE_DENIED' });
       }
     };
 
@@ -2049,6 +2181,9 @@ export async function serveUdp<
           replyMode: 'wire',
           onAuthorized: () => {
             if (!ephemeral) registerSession(sessionId, datagram.sender);
+          },
+          onDenied: () => {
+            if (!ephemeral) deregisterSession(sessionId);
           },
           cancelled: () => shellClosed || abort.signal.aborted,
           reply: async (bytes) => {
@@ -2176,7 +2311,22 @@ export async function serveUdp<
         telemetry.record('dropped', { code: 'PRE_VALIDATION_LIMIT' });
         return;
       }
-      heldDatagrams.push({ data, sender, meta });
+      // Copy on hold: the host may reuse/mutate its buffers and
+      // sender object after delivering during bind; what replays
+      // after validation must be what arrived, not what the host
+      // later wrote into the same objects. An invalid sender is
+      // held as an invalid sentinel so replay still drops it.
+      let heldSender: UdpSenderLike;
+      try {
+        heldSender = validateUdpSender(sender);
+      } catch {
+        heldSender = { hostname: '', port: 0 };
+      }
+      heldDatagrams.push({
+        data: data instanceof Uint8Array ? new Uint8Array(data) : data,
+        sender: heldSender,
+        meta: meta ? { truncated: meta.truncated } : undefined,
+      });
       heldBytes += size;
     };
     let boundSocket: UdpSocketLike | undefined;

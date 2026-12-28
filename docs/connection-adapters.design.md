@@ -120,7 +120,10 @@ honors the same contract:
    own validation.) Emits are budgeted per event
    (`maxEmitsPerEvent` default 64, `maxEmitBytesPerEvent` default
    16 × `maxReplyBytes`, side-channel and effects counted together)
-   — the UDP amplification bound. Apply-time failures after partial
+   — the UDP amplification bound. One budget counter is shared
+   across the whole `ctx.invoke` tree rooted at the outer event,
+   so nested invokes cannot mint a fresh budget. Apply-time
+   failures after partial
    delivery are counted (`applyFailures`, `apply-failed` telemetry
    with a stable code), never hidden. Emit targets and `setSession`
    patches are snapshotted at plan time.
@@ -144,9 +147,18 @@ honors the same contract:
    within budget, destroys what is stuck, then awaits the host
    close bounded by the same budget, so a lying host close that
    never resolves cannot hang shutdown; effects returning after
-   `close()` resolves are discarded and counted. A `conn.close`
-   handler's reply is written during finalize, before the socket
-   ends; an undeliverable one is counted. Node HTTP request bodies
+   `close()` resolves are discarded and counted, and cancellation
+   is re-checked before every effect during apply, so a blocked
+   send spanning `close()` cannot let the remaining batch land
+   late. A shape-refused host listener/socket is likewise closed
+   bounded by the drain budget — its never-resolving `close()`
+   cannot hang the refusal. A `conn.close` handler's reply is
+   written during finalize, before the socket ends; an
+   undeliverable one is counted, and the handler itself is bounded
+   by `closeTimeoutMs` (default 10 s, matching the open gate; 0
+   disables only explicitly): on expiry finalize proceeds, the
+   slot is freed, and the handler's late effects are discarded
+   and counted. Node HTTP request bodies
    are pull-based (pause until pulled, pause when the web stream
    queue is full, destroy on cancel and after an early response
    with an unread body).
@@ -284,7 +296,14 @@ per-serve random salt (WebCrypto required; no weak-hash fallback,
 ids change across restarts) and is kept out of telemetry. A sender
 session is registered only after `authorize` passes for one of its
 datagrams: a denied sender receives no topic emits and evicts
-nobody. Topic emit with no authorized subscribers (including
+nobody. Authorization is not sticky: a later denied datagram
+deregisters the session immediately (session state cleared)
+until a subsequent authorized datagram re-registers it. There
+is no time-based session expiry; a session otherwise lives
+until LRU eviction (`maxSessions`) or shell close. Datagrams a
+host delivers during bind are copied on hold, so host buffer
+reuse cannot rewrite payload or sender before validation.
+Topic emit with no authorized subscribers (including
 `sessionAffinity: 'none'`) counts undelivered. Default bind family:
 Node with no/IPv4 hostname binds `udp4` only (pass an IPv6 hostname
 for `udp6`); other hosts take their defaults, reported on the
@@ -360,7 +379,8 @@ Contract as implemented:
   inbound cap. Defaults (`CONNECTION_DEFAULTS`): 64 KiB message,
   8 KiB datagram, 1 MiB inbound buffer / outbound queue, 1024
   connections / sender sessions, 5 s drain, 10 s open gate, 300 s
-  idle, 64 emits / 16 × `maxReplyBytes` emit bytes per event.
+  idle, 10 s close-handler budget, 64 emits / 16 × `maxReplyBytes`
+  emit bytes per event (shared across the `ctx.invoke` tree).
 - **Explicit host/seam options.** `serveTcp`/`serveUdp` take
   `{ port, hostname?, host?, server?, env?, stores?, manifest?,
   operator?, onTelemetry?, drainTimeoutMs? }`. `host` is an optional
@@ -387,8 +407,10 @@ Contract as implemented:
   delivers during listen/bind are gated — registered and buffered
   within caps (TCP) or held within queue caps (UDP) — and never
   dispatched until the bound address validates; on refusal they
-  are destroyed/dropped counted and the listener/socket is closed,
-  so a lying host leaks no live dispatching socket.
+  are destroyed/dropped counted and the listener/socket is closed
+  (bounded by the drain budget, as is closing a shape-refused raw
+  listener/socket), so a lying host leaks no live dispatching
+  socket. Held UDP datagrams are copied on hold.
 - **Actor and authorize.** `actor` (fixed) or `actorFor(info)` per
   connection/datagram resolves the frozen snapshot; info carries
   transport/endpoint/connection ids only, never a peer address.
@@ -405,7 +427,12 @@ Contract as implemented:
   copying would break private fields — snapshot-isolated state
   belongs in plain data. Host/peer info is never forwarded as env:
   the shell context env is the explicit operator `env` only,
-  deep-frozen when plain, by reference when a class instance.
+  deep-frozen and re-copied per dispatched event when plain (a
+  fixed `actor` likewise re-snapshots per connection/datagram, so
+  `Date`/`Uint8Array` values freezing cannot seal are
+  per-connection copies), by reference when a class instance.
+  A UDP sender session deregisters on a later denial (no
+  time-based expiry; LRU/`maxSessions` and shell close bound it).
 - **Same handler contract, strict effects.** `eventHandler` is
   `ACTOR_EVT_SRV`; the whole effect batch is planned before any of
   it applies (§2.5): payload encoding (`Uint8Array` raw, string
@@ -418,7 +445,9 @@ Contract as implemented:
   only (nobody subscribed counts undelivered); a slow TCP
   subscriber is shed with telemetry while
   others still receive. `ctx.invoke` reaches only the same
-  endpoint's routeKey, depth-capped, with authorize re-run.
+  endpoint's routeKey, depth-capped, with authorize re-run, and
+  shares the outer event's emit budget. Cancellation is re-checked
+  before each effect during apply.
 - **Ordering.** TCP messages dispatch sequentially per connection
   (replies in arrival order even when an earlier handler is
   slower); UDP datagrams dispatch sequentially per socket.

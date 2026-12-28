@@ -1045,36 +1045,73 @@ export function validateUdpSocket(value: unknown): UdpSocketLike {
   return wrapped;
 }
 
-export function validateTcpHost(value: unknown): TcpHostLike {
+/**
+ * Default budget for closing a refused (shape-mismatched) raw
+ * listener/socket. Mirrors the connections shell drain default;
+ * serveTcp/serveUdp pass their actual drain budget so a refused
+ * host's never-resolving close() cannot hang startup past it.
+ */
+export const REFUSED_HOST_CLOSE_TIMEOUT_MS = 5000;
+
+/**
+ * Best-effort close of a refused raw host object, bounded: the close
+ * is attempted (a refused listener/socket must not leak live) but
+ * never awaited unboundedly — a lying host whose close() never
+ * resolves must not hang the shape-mismatch refusal itself. Errors
+ * and timeouts are swallowed; the shape error is what propagates.
+ */
+async function closeRefusedBounded(raw: unknown, timeoutMs: number): Promise<void> {
+  let close: unknown;
+  try {
+    close = (raw as Record<string, unknown> | null)?.close;
+  } catch {
+    return;
+  }
+  if (typeof close !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve()
+        .then(() => (close as (this: unknown) => unknown).call(raw))
+        .catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function validateTcpHost(
+  value: unknown,
+  opts: { refusedCloseTimeoutMs?: number } = {},
+): TcpHostLike {
   const fns = captureFunctions(value, 'tcp host', ['listen']);
   const listen = fns.listen as (
     this: unknown,
     options: { port: number; hostname?: string },
     onConnection: (connection: TcpConnectionLike) => void,
   ) => unknown;
+  const refusedCloseTimeoutMs =
+    opts.refusedCloseTimeoutMs ?? REFUSED_HOST_CLOSE_TIMEOUT_MS;
   return {
     listen: async (options, onConnection) => {
       const listener: unknown = await listen.call(value, options, onConnection);
       try {
         return validateTcpListener(listener);
       } catch (e) {
-        // Refused listener must not leak live: best-effort close of
-        // the raw object before rethrowing the shape mismatch.
-        try {
-          const close = (listener as Record<string, unknown>)?.close;
-          if (typeof close === 'function') {
-            await Promise.resolve(close.call(listener)).catch(() => {});
-          }
-        } catch {
-          /* already failing closed */
-        }
+        await closeRefusedBounded(listener, refusedCloseTimeoutMs);
         throw e;
       }
     },
   };
 }
 
-export function validateUdpHost(value: unknown): UdpHostLike {
+export function validateUdpHost(
+  value: unknown,
+  opts: { refusedCloseTimeoutMs?: number } = {},
+): UdpHostLike {
   const fns = captureFunctions(value, 'udp host', ['bind']);
   const bind = fns.bind as (
     this: unknown,
@@ -1085,20 +1122,15 @@ export function validateUdpHost(value: unknown): UdpHostLike {
       meta?: { truncated?: boolean },
     ) => void,
   ) => unknown;
+  const refusedCloseTimeoutMs =
+    opts.refusedCloseTimeoutMs ?? REFUSED_HOST_CLOSE_TIMEOUT_MS;
   return {
     bind: async (options, onMessage) => {
       const socket: unknown = await bind.call(value, options, onMessage);
       try {
         return validateUdpSocket(socket);
       } catch (e) {
-        try {
-          const close = (socket as Record<string, unknown>)?.close;
-          if (typeof close === 'function') {
-            await Promise.resolve(close.call(socket)).catch(() => {});
-          }
-        } catch {
-          /* already failing closed */
-        }
+        await closeRefusedBounded(socket, refusedCloseTimeoutMs);
         throw e;
       }
     },

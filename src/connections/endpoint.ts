@@ -57,6 +57,12 @@ export const CONNECTION_DEFAULTS = Object.freeze({
    * trickle does not extend it) before the shell closes gracefully.
    */
   idleTimeoutMs: 300_000,
+  /**
+   * TCP: budget for the conn.close handler during finalize. A close
+   * handler that does not finish within it is abandoned (its late
+   * effects discarded) so it cannot hold the connection slot.
+   */
+  closeTimeoutMs: 10_000,
   /** Max emit operations (effects + side-channel) per dispatched event. */
   maxEmitsPerEvent: 64,
   /**
@@ -128,14 +134,25 @@ export interface ConnectionEndpointDefinition<
    */
   readonly idleTimeoutMs?: number;
   /**
+   * TCP conn.close handler budget during finalize, default 10 s
+   * (matching the open gate). 0 disables it — an explicit operator
+   * choice, never the default. On expiry the connection is
+   * finalized anyway, the slot freed, and the handler's late
+   * effects discarded and counted.
+   */
+  readonly closeTimeoutMs?: number;
+  /**
    * Finite cap on emit operations per dispatched event, counting both
    * returned emit effects and ctx.sideChannel send/publish calls
-   * (default 64). Exceeding it invalidates the batch: nothing applies.
+   * (default 64). One budget is shared across the whole ctx.invoke
+   * tree rooted at the outer event, so nested invokes cannot mint a
+   * fresh budget. Exceeding it invalidates the batch: nothing applies.
    */
   readonly maxEmitsPerEvent?: number;
   /**
    * Finite cap on total emit payload bytes per dispatched event
-   * (default 16 × maxReplyBytes). For UDP this bounds amplification
+   * (default 16 × maxReplyBytes), shared across the ctx.invoke tree
+   * like maxEmitsPerEvent. For UDP this bounds amplification
    * from a single datagram, topic fan-out included at the payload
    * level (recipients are separately bounded by maxSessions).
    */
@@ -143,7 +160,12 @@ export interface ConnectionEndpointDefinition<
   readonly streamPolicy?: StreamPolicy;
   /** Extra capability requirements, reconciled before bind. */
   readonly require?: readonly CapabilityName[];
-  /** Fixed frozen actor snapshot for every connection/datagram. */
+  /**
+   * Fixed actor for every connection/datagram. Each connection (TCP)
+   * or datagram (UDP) receives a fresh snapshot copy, so a handler
+   * mutating a Date/Uint8Array inside it cannot leak into the next
+   * connection.
+   */
   readonly actor?: Requestor;
   /**
    * Resolve the actor per connection (TCP) or datagram (UDP). There is
@@ -198,6 +220,7 @@ export interface ConnectionEndpoint<
   readonly maxSessions: number;
   readonly openTimeoutMs: number;
   readonly idleTimeoutMs: number;
+  readonly closeTimeoutMs: number;
   readonly maxEmitsPerEvent: number;
   readonly maxEmitBytesPerEvent: number;
   readonly streamPolicy?: StreamPolicy;
@@ -322,7 +345,10 @@ export function defineConnectionEndpoint<
   if (!isTcp && def.idleTimeoutMs !== undefined) {
     fail('idleTimeoutMs is TCP only; UDP has no connection to idle out');
   }
-  for (const key of ['openTimeoutMs', 'idleTimeoutMs'] as const) {
+  if (!isTcp && def.closeTimeoutMs !== undefined) {
+    fail('closeTimeoutMs is TCP only; UDP has no conn.close handler');
+  }
+  for (const key of ['openTimeoutMs', 'idleTimeoutMs', 'closeTimeoutMs'] as const) {
     const value = def[key];
     if (
       value !== undefined &&
@@ -383,6 +409,7 @@ export function defineConnectionEndpoint<
       : positiveInt(def.maxSessions, 'maxSessions');
   const openTimeoutMs = def.openTimeoutMs ?? CONNECTION_DEFAULTS.openTimeoutMs;
   const idleTimeoutMs = def.idleTimeoutMs ?? CONNECTION_DEFAULTS.idleTimeoutMs;
+  const closeTimeoutMs = def.closeTimeoutMs ?? CONNECTION_DEFAULTS.closeTimeoutMs;
   const maxEmitsPerEvent =
     def.maxEmitsPerEvent === undefined
       ? CONNECTION_DEFAULTS.maxEmitsPerEvent
@@ -431,6 +458,7 @@ export function defineConnectionEndpoint<
     maxSessions,
     openTimeoutMs,
     idleTimeoutMs,
+    closeTimeoutMs,
     maxEmitsPerEvent,
     maxEmitBytesPerEvent,
     streamPolicy: def.streamPolicy ? Object.freeze({ ...def.streamPolicy }) : undefined,
