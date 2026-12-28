@@ -31,7 +31,9 @@ followed them; where that happens the table says so.
   you are changing (table below).
 - **Deployer / operator:** [platforms/GETTING_STARTED.md](../platforms/GETTING_STARTED.md)
   → your platform's guide under [platforms/](../platforms/README.md) →
-  agent guide §5 (capability manifest and env vars) before setting any
+  [connection-adapters.design.md](./connection-adapters.design.md) §5
+  for what each platform actually serves today vs target, and agent
+  guide §4 (capability manifest and env vars) before setting any
   `ENDGO_*` variable.
 
 ## Start here
@@ -55,6 +57,7 @@ followed them; where that happens the table says so.
 | [SDEP RCF.md](./SDEP%20RCF.md) | SDEP v0.1 RFC draft | spec (draft) |
 | [SDEP extensions.md](./SDEP%20extensions.md) | Proposed execution bindings for a future revision | design (proposed) |
 | [endGO SDDL spec.md](./endGO%20SDDL%20spec.md) | Service DDL control-plane design; how SDDL/SDP/SDEP converge is still an open call | spec/design |
+| [connection-adapters.design.md](./connection-adapters.design.md) | Connection-agnostic shells (HTTP/1.1/2/3, WebSockets, TCP, UDP; gRPC as HTTP/2 binding) × platform adapters (Bun/Node/Deno/Cloudflare/Fastly), shell contract, current→target matrix, `endgo/connections` contract, cloudC adapter abstractions | design — HTTP/WS shells implemented as marked; TCP/UDP + Deno WS seam are the target contract; Fastly CLI unverified, no `fastly-compute` profile |
 | [capability-manifest.design.md](./capability-manifest.design.md) | Reflect/declare/reconcile capability manifest; env narrows, never widens | design — step (a) implemented in `src/capabilities.ts`; header predates the code |
 | [portability-types.design.md](./portability-types.design.md) | Generic core (`types: []`), structural seams, scoped conformance programs, runtime matrix | implemented |
 | [Adding accessControl.json to endGO.md](./Adding%20accessControl.json%20to%20endGO.md) | Declarative per-endpoint access control, incl. JWT/SSC selection | implemented (`src/builtins/accessControl.ts`) |
@@ -79,9 +82,9 @@ followed them; where that happens the table says so.
 | Doc | Purpose | Status |
 | --- | --- | --- |
 | [platforms/README.md](../platforms/README.md) | Platform deployment directory overview | reference |
-| [platforms/GETTING_STARTED.md](../platforms/GETTING_STARTED.md) | Deploy your first endGO app | reference |
-| [platforms/DEPLOYMENT.md](../platforms/DEPLOYMENT.md) | Deployment quick start per platform | reference |
-| [platforms/PLATFORM_COMPARISON.md](../platforms/PLATFORM_COMPARISON.md) | Platform capability comparison matrix | reference (check against agent guide §2 for current adapter shapes) |
+| [platforms/GETTING_STARTED.md](../platforms/GETTING_STARTED.md) | Deploy your first endGO app | reference — Fastly path unverified (adapter + example only) |
+| [platforms/DEPLOYMENT.md](../platforms/DEPLOYMENT.md) | Deployment quick start per platform | reference — no CI workflows ship in this repo; Fastly deploy unverified |
+| [platforms/PLATFORM_COMPARISON.md](../platforms/PLATFORM_COMPARISON.md) | Platform capability comparison matrix | reference — platform capability vs endGO shell distinguished; authoritative current→target matrix is [connection-adapters.design.md](./connection-adapters.design.md) §5 |
 | [platforms/cloudflare/README.md](../platforms/cloudflare/README.md) | Cloudflare Workers starter (Wrangler) | reference |
 | [platforms/cloudflare/cloudflare.notes.md](../platforms/cloudflare/cloudflare.notes.md) | Cloudflare platform notes | reference |
 | [platforms/fastly/README.md](../platforms/fastly/README.md) | Fastly Compute example service via `serveFastly` | reference — CLI build/deploy unverified |

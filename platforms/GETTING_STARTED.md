@@ -42,9 +42,13 @@ npm run deploy
 
 ---
 
-## Option 2: Fastly Compute (Best Performance)
+## Option 2: Fastly Compute (adapter + example; deploy unverified)
 
-**Why:** Fastest cold starts (<5ms), powerful real-time capabilities
+**Why:** Fast cold starts and real-time edge capabilities — with an
+honest caveat: the `serveFastly` adapter dispatch is
+simulation-tested and the example service exists, but a Fastly CLI
+build/deploy has **not been run from this repo**. This is not a
+proven 30-seconds-to-live path yet.
 
 ```bash
 # 1. Navigate to Fastly platform
@@ -56,11 +60,11 @@ npm install
 # 3. Authenticate (opens browser)
 fastly auth
 
-# 4. Deploy (30 seconds)
+# 4. Deploy (unverified from this repo)
 npm run deploy
 
-# 5. Done! ✅
-# Your app is live at: https://your-service.edgecompute.app
+# 5. Verify live before claiming it:
+#    curl https://your-service.edgecompute.app/health
 ```
 
 **Customize:**
@@ -115,10 +119,10 @@ npm install
 
 # 2. Create server.ts
 cat > server.ts << 'EOF'
-import { serveNode } from 'endGO/adapters/node';
+import { serveNode } from 'endgo/adapters/node';
 import app from './src/endGO';
 
-serveNode(app, 3000, () => {
+serveNode(app, { port: 3000 }, () => {
   console.log('Server running on http://localhost:3000');
 });
 EOF
@@ -234,4 +238,6 @@ app.end('/data', async ({ server }) => {
 
 **You've got this!** 🚀
 
-Pick a platform above, run the commands, and your endGO app is live globally in minutes.
+Pick a platform above and run the commands — then verify the live
+endpoint before calling it deployed. (Fastly remains unverified
+end-to-end from this repo; see Option 2.)

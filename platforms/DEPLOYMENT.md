@@ -22,6 +22,12 @@ npm run deploy
 
 ## Fastly Compute
 
+> ⚠️ **Unverified:** the `serveFastly` adapter dispatch is
+> simulation-tested and the example service is corrected to the
+> current manifest/build shape, but a Fastly CLI build/deploy has
+> **not been run from this repo**. Treat the commands below as the
+> intended path, not a proven one, until someone runs them live.
+
 ```bash
 cd platforms/fastly
 npm install
@@ -29,7 +35,9 @@ fastly auth
 npm run deploy
 ```
 
-✅ Your app is live at `https://your-service.edgecompute.app`
+If the deploy succeeds, your app would be live at
+`https://your-service.edgecompute.app` — verify it live; do not
+assume it from this guide.
 
 [Full Fastly Guide →](./fastly/README.md)
 
@@ -60,10 +68,10 @@ bun ./src/endGO.ts
 Create a file:
 ```ts
 // index.ts
-import { serveNode } from 'endGO/adapters/node';
+import { serveNode } from 'endgo/adapters/node';
 import app from './src/endGO';
 
-serveNode(app, 3000, () => console.log('Listening on :3000'));
+serveNode(app, { port: 3000 }, () => console.log('Listening on :3000'));
 ```
 
 Then:
@@ -104,12 +112,10 @@ FASTLY_SERVICE_ID=production-id npm run deploy
 
 ## CI/CD Pipelines
 
-Both platforms include GitHub Actions workflows:
-
-- **Cloudflare:** `.github/workflows/deploy.yml` — Auto-deploy on push to main
-- **Fastly:** `.github/workflows/deploy.yml` — Auto-deploy on push to main
-
-Secrets to configure:
+This repo ships **no** GitHub Actions workflows (there is no
+`.github/` directory) and nothing auto-deploys on push. If you add
+your own workflow, the deploy commands above are what it would run;
+secrets to configure in your CI provider:
 
 ### Cloudflare
 - `CLOUDFLARE_API_TOKEN` — API token from Cloudflare dashboard

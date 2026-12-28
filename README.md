@@ -3,6 +3,13 @@
 
 Zero-dependency, IoC-driven Web Standard HTTP serving framework for Cloudflare Workers, Fastly Compute, Bun, Deno, and Node.js.
 
+> Naming: the project is **endGO**; the npm package specifier is
+> lowercase **`endgo`** in every import (`from 'endgo'`,
+> `from 'endgo/adapters/deno'`) because npm names are lowercase and
+> module resolution is case-sensitive. The agent skill
+> (`skills/endgo/SKILL.md`) and guide (`docs/agent-guide.md`) ship
+> inside the npm package.
+
 > **🚀 Deploy to the edge in 5 minutes!** See [PLATFORMS_QUICKREF.md](./PLATFORMS_QUICKREF.md) or [platforms/GETTING_STARTED.md](./platforms/GETTING_STARTED.md)
 
 So why endGO over Hono? 
@@ -54,12 +61,22 @@ Transport shells are explicit subpath exports, never imported by the root entry:
 - **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer` (multiplexed `{ id, routeKey, shape, payload }` frames, envelope routing, policy gate, atomic effects, dedicated `ACTOR_STREAM_BIDI` streams), `StreamPolicy` evaluation, and the injectable frame codec. Bun and Cloudflare upgrade seams live in `src/adapters/ws-bun.ts` / `src/adapters/ws-cloudflare.ts`.
 - **`endgo/rpc`** — typed RPC over the same operations: `createRpcClient<typeof routes>()` infers params/input/output from a route manifest; `createRpcHandler` / `registerRpcRoutes` serve it; transports are HTTP unary, multiplexed WebSocket frames, internal invoke, or `auto` (WS with HTTP fallback on connection failure).
 - **`endgo/sdep`** — the SDEP deployment control plane (`POST /v1/sdep`) and data-plane dispatch over the unified core. See [docs/sdep.implementation.md](./docs/sdep.implementation.md) and [docs/sdep.openAPI.json](./docs/sdep.openAPI.json).
+- **`endgo/connections`** — TCP/UDP connection shells:
+  `defineConnectionEndpoint()`, `serveTcp()`, `serveUdp()` with
+  explicit structural host/seam options, feeding the same unified
+  core. Node is the real implementation (`node:net`/`node:dgram`
+  seams), Bun/Deno structural seams, Cloudflare inbound TCP beta/not
+  implemented and Cloudflare/Fastly UDP + Fastly TCP none — fail
+  closed. Contract, shell obligations, and the current→target
+  platform matrix (HTTP/1.1/2/3, WebSockets, TCP, UDP ×
+  Bun/Node/Deno/Cloudflare/Fastly):
+  [docs/connection-adapters.design.md](./docs/connection-adapters.design.md).
 - **`endgo/mcp`** — MCP **catalog seam only** for now: operation-descriptor projection, provider/transform interfaces, hidden-means-uncallable enforcement via `evaluateMcpAccess`, and the `ACTOR_EVT_SRV` event binding. There is no MCP wire server yet; the entry-point/naming/schema decisions (meta-MCP D1–D9) are still open.
 
 ## Quickstart (Cloudflare Workers)
 
 ```ts
-import { endGO } from 'endGO';
+import { endGO } from 'endgo';
 
 type Env = {
   API_SECRET: string;
@@ -138,7 +155,7 @@ Before publishing, run the [package consumer smoke demo](./examples/package-cons
 ### Fastly Compute
 Fastly dispatches a `fetch` event rather than using the modules-style default export, so `export default app` receives no requests there. Use the adapter:
 ```ts
-import { serveFastly } from 'endGO/adapters/fastly';
+import { serveFastly } from 'endgo/adapters/fastly';
 serveFastly(app);
 ```
 See [platforms/fastly/](./platforms/fastly/) for the example service (adapter dispatch is tested locally; a Fastly CLI build/deploy has not been run from this repo yet).
@@ -146,11 +163,11 @@ See [platforms/fastly/](./platforms/fastly/) for the example service (adapter di
 ### Deno
 Deno passes per-request handler info (`remoteAddr`, `completed`) where `app.fetch` expects `workerEnv`, so `Deno.serve(app.fetch)` does not type-check. Use the adapter, which keeps handler info out of `server.env`:
 ```ts
-import { serveDeno } from 'endGO/adapters/deno';
+import { serveDeno } from 'endgo/adapters/deno';
 serveDeno(app, { port: 3000 });
 
 // Or, for Deno Deploy's default-export shape:
-import { denoFetchHandler } from 'endGO/adapters/deno';
+import { denoFetchHandler } from 'endgo/adapters/deno';
 export default { fetch: denoFetchHandler(app) };
 ```
 
@@ -160,13 +177,13 @@ export default { fetch: denoFetchHandler(app) };
 app.listen(3000, () => console.log('Listening on :3000'));
 
 // Or use the explicit Bun adapter:
-import { serveBun } from 'endGO/adapters/bun';
+import { serveBun } from 'endgo/adapters/bun';
 serveBun(app, { port: 3000, hostname: '0.0.0.0' });
 ```
 
 ### Node.js
 ```ts
-import { serveNode } from 'endGO/adapters/node';
+import { serveNode } from 'endgo/adapters/node';
 
 serveNode(app, { port: 3000 }, () => {
   console.log('Node server listening on :3000');
@@ -190,7 +207,7 @@ See the `platforms/` directory README for quick-start guides.
 ## Lazy Body & IoC Routers
 
 - **Pure-callback body parsing**: `body.literal(cb)`, `body.json(cb)`, `body.object(cb)`, `body.form(cb)`, `body.files(cb)`, `body.blob(cb)`, plus unbuffered `body.stream`. Repeated or cross-accessor reads on the same request share a single memoized `arrayBuffer()` read.
-- **Pluggable routers**: `TrieRouter` (default, `static > :param > *` priority) or `RegExRouter` from `endGO/routers` via `new endGO({ Router: new RegExRouter() })`.
+- **Pluggable routers**: `TrieRouter` (default, `static > :param > *` priority) or `RegExRouter` from `endgo/routers` via `new endGO({ Router: new RegExRouter() })`.
 - **Dynamic route removal**: `app.silence('/path')` unregisters a route at runtime.
 
 ## Documentation
@@ -201,6 +218,11 @@ See the `platforms/` directory README for quick-start guides.
   mental model, per-runtime entry shapes, endpoints, capability
   manifest, transports, auth, cache, portability, testing, pitfalls,
   and what's not built yet.
+- [docs/connection-adapters.design.md](./docs/connection-adapters.design.md) —
+  connection- and platform-agnostic adapter abstractions: shell
+  contract, per-connection/per-platform current→target matrix,
+  `endgo/connections`, capability-manifest integration, cloudC
+  provider/catalog/plan abstractions, honest limits.
 - [skills/endgo/SKILL.md](./skills/endgo/SKILL.md) — agent skill file:
   workflow, recipes, and guardrails for agents building on or
   modifying endGO.

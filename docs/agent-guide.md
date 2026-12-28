@@ -5,11 +5,16 @@ and humans. Claims here describe this checkout; where something is
 designed but not built, §11 says so plainly. Start with the
 [documentation index](./README.md) for reading paths and doc status.
 
-Package name in imports: the root README writes `endGO` (and
-`endGO/adapters/...`); `package.json` names the package `endgo`.
+Naming: the project is **endGO** in prose; the npm package specifier
+is lowercase **`endgo`** in every import (`from 'endgo'`,
+`from 'endgo/adapters/deno'` — module resolution is case-sensitive,
+so the project casing does not resolve). The class stays `endGO`;
+env vars stay `ENDGO_*`. This guide and the agent skill
+(`skills/endgo/SKILL.md`) ship inside the npm package.
 Subpath exports are `endgo/middleware`, `endgo/routers`, `endgo/cloudC`,
 `endgo/sdep`, `endgo/ws`, `endgo/rpc`, `endgo/mcp`,
 `endgo/capabilities`, `endgo/auth`, `endgo/cache`, `endgo/structures`,
+`endgo/connections` (TCP/UDP shells, §5),
 and `endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`.
 Zero runtime dependencies; platform type packages are devDependencies
 only and never reach shipped `.d.ts` files.
@@ -68,7 +73,7 @@ common endGO mistake.
 **Cloudflare Workers** — modules-style default export:
 
 ```ts
-import { endGO } from 'endGO';
+import { endGO } from 'endgo';
 const app = new endGO<Env>();
 app.end('/health', ({ server }) => server.reply(200, { status: 'ok' }));
 export default app;
@@ -83,11 +88,11 @@ info — `remoteAddr`, `completed` — where `app.fetch` expects
 `workerEnv`; it does not type-check and would pollute `server.env`):
 
 ```ts
-import { serveDeno } from 'endGO/adapters/deno';
+import { serveDeno } from 'endgo/adapters/deno';
 serveDeno(app, { port: 3000 });
 
 // Deno Deploy default-export shape:
-import { denoFetchHandler } from 'endGO/adapters/deno';
+import { denoFetchHandler } from 'endgo/adapters/deno';
 export default { fetch: denoFetchHandler(app) };
 ```
 
@@ -96,7 +101,7 @@ export default { fetch: denoFetchHandler(app) };
 requests):
 
 ```ts
-import { serveFastly } from 'endGO/adapters/fastly';
+import { serveFastly } from 'endgo/adapters/fastly';
 serveFastly(app);
 ```
 
@@ -109,14 +114,14 @@ not been run from this repo (§11).
 ```ts
 app.listen(3000, () => console.log('Listening on :3000'));
 // or explicitly:
-import { serveBun } from 'endGO/adapters/bun';
+import { serveBun } from 'endgo/adapters/bun';
 serveBun(app, { port: 3000, hostname: '0.0.0.0' });
 ```
 
 **Node:**
 
 ```ts
-import { serveNode } from 'endGO/adapters/node';
+import { serveNode } from 'endgo/adapters/node';
 serveNode(app, { port: 3000 }, () => console.log('Node server listening on :3000'));
 ```
 
@@ -213,19 +218,49 @@ const deployment = reconcileCapabilities(
   advertises it; `sdepMetaCapabilities()` builds the descriptor.
   Binding *names* are surfaced, never secret values.
 
-## 5. Transports
+## 5. Transports — connection- and platform-agnostic shells
 
-Transport shells are explicit subpath exports, never imported by the
-root entry:
+Every connection type (HTTP/1.1, HTTP/2, HTTP/3, WebSockets, TCP,
+UDP; gRPC as an HTTP/2 binding) is a shell feeding the same Unified
+Event Model envelope router, policy gate, and effects execution, on
+every platform (Bun, Node, Deno, Cloudflare, Fastly) reached through
+structural seams. The full contract — shell obligations, the
+current→target platform matrix, and honest limits — is
+[connection-adapters.design.md](./connection-adapters.design.md);
+the summary below matches its matrix. Transport shells are explicit
+subpath exports, never imported by the root entry:
 
-- **HTTP** — the core `app.fetch` binding above (HTTP/1.1/2/3 as the
-  host provides; capability claims come from the manifest, §4).
+- **HTTP/1.1** — the core `app.fetch` binding above: native serve on
+  Bun/Node/Deno, ingress-terminated on Cloudflare/Fastly.
+- **HTTP/2** — runtime/ingress-terminated (Bun 1.4 line without
+  trailers or WS-over-h2; Deno via `Deno.serve`, no trailers;
+  Cloudflare/Fastly ingress). Node's shell is HTTP/1.1 today; an
+  optional `node:http2` seam is the target, and is what makes native
+  gRPC (real HTTP/2 + trailers) expressible there. gRPC otherwise
+  rides translated `grpc-web`/`connect` modes; binding-mode
+  implementation is capability step (c), still ahead (§11).
+- **HTTP/3** — **ingress-only, never a native claim** (Cloudflare
+  ingress; Bun experimental, manifest-declared `beta`). Node/Deno:
+  none. Capability claims come from the manifest, §4.
 - **`endgo/ws`** — portable WebSocket shell: `StreamMultiplexer`
   (multiplexed `{ id, routeKey, shape, payload }` frames, envelope
   routing, policy gate, atomic effects, dedicated
   `ACTOR_STREAM_BIDI` streams), `StreamPolicy`, injectable frame
   codec. Bun/Cloudflare upgrade seams are in
   `src/adapters/ws-bun.ts` / `ws-cloudflare.ts` (not package exports).
+  Those are the **only** WebSocket upgrade shells today: Deno gets an
+  upgrade seam as a target; Node and Fastly have no WebSocket shell
+  (gaps — a `websocket` requirement there fails reconciliation).
+- **`endgo/connections`** — TCP/UDP shells (target contract in
+  [connection-adapters.design.md](./connection-adapters.design.md) §4):
+  `defineConnectionEndpoint({ transport, framing, maxMessageBytes,
+  eventHandler })`, `serveTcp(endpoint, { port, hostname?, host? })`,
+  `serveUdp(endpoint, { port, hostname?, host? })` with explicit
+  structural host/seam options and fail-closed startup where no seam
+  exists. Node is the real implementation (`node:net`/`node:dgram`
+  seams); Bun/Deno are structural seams; Cloudflare inbound TCP is
+  beta and not implemented, Cloudflare/Fastly UDP and Fastly TCP are
+  none — all fail closed, never silently degrade.
 - **`endgo/rpc`** — typed RPC over the same operations:
   `createRpcClient<typeof routes>()` infers params/input/output from a
   route manifest; `createRpcHandler` / `registerRpcRoutes` serve it;
@@ -269,7 +304,12 @@ where the class implements `CloudObjectStubLike`. A plain
 `endgo/adapters/cloudland` is the local/cloudland provider binding
 (SQLite-first). The portable-storage example
 (`examples/portable-storage/`, `npm run dev:storage`) shows one app
-over local and D1 storage.
+over local and D1 storage. The adapter abstractions underneath —
+`CloudProvider`/`CloudAdapter`, the capability catalog
+(`CapabilityCatalog`/`CapabilityDescriptor`), plans/verbs
+(`CloudPlan`, Init vs runtime), declared provider capabilities, and
+fail-closed validation (`validateCapabilities`) — are documented in
+[connection-adapters.design.md](./connection-adapters.design.md) §7.
 
 ## 7. Auth, identity, Guard
 
@@ -414,6 +454,13 @@ npm run smoke:package # packed-tarball consumer smoke
 - **Trusted client address** — Deno `remoteAddr` / Fastly
   `client.address` are not surfaced to handlers (no core surface yet;
   forwarding-header-derived `request.resolved.ip` is what exists).
+- **Connection gaps** — WebSocket shells exist for Bun/Cloudflare
+  only (Deno upgrade seam is a target; Node/Fastly gaps); TCP/UDP
+  shells are the `endgo/connections` target contract (Node real,
+  Bun/Deno structural seams, Cloudflare TCP beta/not implemented,
+  Cloudflare/Fastly UDP and Fastly TCP none, fail closed); HTTP/3
+  is ingress-only, never native. Matrix:
+  [connection-adapters.design.md](./connection-adapters.design.md) §5.
 - **SDEP vs SDP placement** — where SDEP sits against SDP (and SDDL
   convergence) is an open call.
 - **Miss-only corrupt-row increment semantics** — open decision (§8).

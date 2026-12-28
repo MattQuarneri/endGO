@@ -4,7 +4,19 @@ Choose the right platform for your endGO application.
 
 ## Feature Comparison
 
-This table describes platform capabilities. The current endGO adapters expose HTTP. On Bun and Cloudflare Workers, an application can handle WebSocket upgrades in its runtime entry point. The shared endGO WebSocket adapter is tracked in the [gateway development plan](../docs/gateway-development-plan.md#portable-websockets).
+This table describes platform capabilities — which are not the same
+as endGO features. The current endGO adapters expose HTTP on all
+five platforms; WebSocket upgrade shells exist for **Bun and
+Cloudflare Workers only** (`src/adapters/ws-bun.ts`,
+`ws-cloudflare.ts`, feeding the portable `endgo/ws` multiplexer).
+Deno gets an upgrade seam as a target; Node and Fastly have no
+endGO WebSocket shell. The authoritative current→target matrix for
+every connection type (HTTP/1.1/2/3, WebSockets, TCP, UDP) ×
+platform is [docs/connection-adapters.design.md](../docs/connection-adapters.design.md) §5.
+Fastly rows carry a further caveat: the `serveFastly` adapter
+dispatch is simulation-tested, but a Fastly CLI build/deploy has
+not been run from this repo, and there is no `fastly-compute`
+capability-manifest profile.
 
 | Feature | Cloudflare | Fastly | Bun | Node.js | Deno |
 |---------|-----------|--------|-----|---------|------|
@@ -14,7 +26,7 @@ This table describes platform capabilities. The current endGO adapters expose HT
 | **Local Dev** | ✅ Wrangler | ✅ Fastly CLI | ✅ Bun | ✅ Node | ✅ Deno |
 | **Custom Backends** | ✅ Service Bindings | ✅ Backend Config | ✅ Manual | ✅ Manual | ✅ Manual |
 | **Streaming** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **WebSockets** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **WebSockets (endGO shell)** | ✅ `ws-cloudflare` | ❌ no shell | ✅ `ws-bun` | ❌ no shell (gap) | ❌ no shell yet (upgrade seam is a target) |
 | **TypeScript** | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Cost** | $0.50/10M req | $0.12/1M req | $4-6/mo VPS | $4-6/mo VPS | Custom |
 
@@ -158,7 +170,12 @@ START
 3. **Production:** Fastly Compute (performance) or Cloudflare (simplicity)
 4. **Backup:** Node.js VPS for failover
 
-All platforms run identical endGO code—no rewrites needed.
+The same endpoint code runs on all platforms — but entry shapes
+differ per runtime (Workers `export default app`, Fastly
+`serveFastly(app)`, Deno `serveDeno(app)`, Bun `app.listen()` /
+`serveBun(app)`, Node `serveNode(app)`), and connection support
+differs per the matrix in
+[docs/connection-adapters.design.md](../docs/connection-adapters.design.md) §5.
 
 ## Additional Resources
 

@@ -8,7 +8,11 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "skills",
+    "docs/agent-guide.md",
+    "docs/README.md",
+    "docs/connection-adapters.design.md"
   ],
   "exports": {
     ".": {

@@ -14,7 +14,6 @@
         "package.json": "Dependencies and build scripts",
         "src/index.ts": "Application entry point (customize with your app)",
         "tsconfig.json": "TypeScript configuration",
-        ".github/workflows/deploy.yml": "CI/CD pipeline for auto-deploy",
         "README.md": "Cloudflare Workers specific guide",
         ".gitignore": "Git ignore rules"
       },
@@ -27,13 +26,12 @@
       "cost": "$0.50/10M requests (free tier: 100k/day)"
     },
     "fastly": {
-      "description": "Fastly Compute@Edge deployment",
+      "description": "Fastly Compute deployment (adapter + example; CLI build/deploy unverified from this repo)",
       "files": {
         "fastly.toml": "Configuration file (customize: name, backends, dictionaries)",
         "package.json": "Dependencies and build scripts",
         "src/index.ts": "Application entry point (customize with your app)",
         "tsconfig.json": "TypeScript configuration",
-        ".github/workflows/deploy.yml": "CI/CD pipeline for auto-deploy",
         "README.md": "Fastly Compute specific guide",
         ".gitignore": "Git ignore rules"
       },
@@ -51,7 +49,7 @@
       "1. Read GETTING_STARTED.md",
       "2. Choose Cloudflare or Fastly",
       "3. Run: npm run deploy",
-      "4. Your app is live ✅"
+      "4. Verify the live endpoint before claiming deployment \u2705"
     ],
     "existing_projects": [
       "1. Copy platforms/cloudflare or platforms/fastly",
@@ -61,8 +59,8 @@
     ]
   },
   "features": {
-    "production_ready": "TypeScript support, build optimization, CI/CD included",
-    "zero_vendor_lock_in": "Identical endGO code for all platforms",
+    "production_ready": "TypeScript support and build optimization (no CI workflows ship in this repo)",
+    "zero_vendor_lock_in": "Same endGO endpoint code across platforms; entry shapes and connection support differ per platform (see docs/connection-adapters.design.md)",
     "comprehensive_docs": "Platform guides, comparisons, cost analysis",
     "local_development": "Full local dev support with npm run dev"
   },

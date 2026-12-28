@@ -10,6 +10,14 @@ status (implemented/design/plan/spec) in
 [docs/README.md](../../docs/README.md). Read the guide section for the
 subsystem you are touching before writing code. Never document or
 claim unbuilt things as built — the honest list is agent-guide §11.
+This skill ships inside the npm package (`skills/` in `files`), next
+to the guide, so an installed package carries both.
+
+**Naming rule:** the project is **endGO** in prose; the npm package
+specifier is lowercase **`endgo`** in every import (`from 'endgo'`,
+`from 'endgo/adapters/deno'`) — module resolution is case-sensitive
+and the project casing does not resolve. Class stays `endGO`, env
+vars stay `ENDGO_*`.
 
 ## Workflow
 
@@ -27,6 +35,17 @@ claim unbuilt things as built — the honest list is agent-guide §11.
      (fetch-event dispatch; default export receives no requests)
    - Bun: `app.listen(port)` or `serveBun(app, { port, hostname })`
    - Node: `serveNode(app, { port }, cb)`
+   - TCP/UDP: `endgo/connections` — `defineConnectionEndpoint(...)`,
+     `serveTcp(endpoint, { port, hostname?, host? })`,
+     `serveUdp(endpoint, { port, hostname?, host? })` (explicit
+     structural host/seam options; Node real via `node:net`/`dgram`
+     seams, Bun/Deno structural seams, Cloudflare TCP beta/not
+     implemented and Cloudflare/Fastly UDP + Fastly TCP none — fail
+     closed). Contract + current→target matrix:
+     [connection-adapters.design.md](../../docs/connection-adapters.design.md).
+     WebSocket shells exist for Bun/Cloudflare only today (Deno
+     upgrade seam target; Node/Fastly gaps); HTTP/3 is ingress-only,
+     never a native claim; gRPC is an HTTP/2 binding.
 3. **Declare capabilities before code.** State endpoint requirements,
    `probeRuntime()` + `reconcileCapabilities(reqs, manifest,
    operatorConfigFromEnv(env))` at boot. Env
@@ -125,6 +144,9 @@ claim unbuilt things as built — the honest list is agent-guide §11.
   seams and conformance discipline
 - [capability-manifest.design.md](../../docs/capability-manifest.design.md) —
   declare/reconcile design
+- [connection-adapters.design.md](../../docs/connection-adapters.design.md) —
+  connection shells (HTTP/1.1/2/3, WS, TCP, UDP) × platforms, shell
+  contract, `endgo/connections`, cloudC adapter abstractions
 - [SDEP_Unified_Event_model_implemented_by_endGO.md](../../docs/SDEP_Unified_Event_model_implemented_by_endGO.md) —
   canonical handler model
 - [identity.design.md](../../docs/identity.design.md) /

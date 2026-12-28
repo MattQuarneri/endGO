@@ -23,6 +23,10 @@ npm run deploy
 ```
 
 ### Fastly Compute
+
+> ⚠️ Unverified: adapter + example only — a Fastly CLI build/deploy
+> has not been run from this repo. Verify the live endpoint.
+
 ```bash
 cd platforms/fastly
 npm install
@@ -148,7 +152,7 @@ Update app → Re-deploy
 2. Follow the README.md in that directory
 3. Customize `src/index.ts` with your app
 4. Run `npm run deploy`
-5. Your app is live! ✅
+5. Verify your app is live (curl the health endpoint) ✅
 
 ---
 

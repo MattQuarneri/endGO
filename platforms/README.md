@@ -27,6 +27,10 @@ npm run deploy
 
 ### Fastly Compute
 
+> ⚠️ Adapter + example only: `serveFastly` dispatch is
+> simulation-tested, but a Fastly CLI build/deploy has not been run
+> from this repo. Verify live before claiming a deployment.
+
 ```bash
 cd platforms/fastly
 npm install -g @fastly/cli
