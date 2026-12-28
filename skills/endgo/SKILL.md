@@ -41,8 +41,9 @@ vars stay `ENDGO_*`.
      `serveUdp(endpoint, { port, hostname?, host?, manifest? })`
      (explicit structural host/seam options, finite caps, atomic
      effects, reconcile-before-bind; Node/Bun/Deno hosts ship,
-     Bun/Deno UDP `beta`, Cloudflare TCP beta/not implemented and
-     Cloudflare/Fastly UDP + Fastly TCP none — fail closed).
+     Bun/Deno UDP `beta`, Cloudflare TCP beta platform path/not
+     implemented (manifest `none`) and Cloudflare/Fastly UDP +
+     Fastly TCP none — fail closed).
      Contract + matrix:
      [connection-adapters.design.md](../../docs/connection-adapters.design.md).
      WebSocket shells: `endgo/adapters/ws-{bun,cloudflare,deno}`

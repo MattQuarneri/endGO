@@ -65,8 +65,9 @@ Transport shells are explicit subpath exports, never imported by the root entry:
   `defineConnectionEndpoint()`, `serveTcp()`, `serveUdp()` with
   explicit structural host/seam options, finite caps, atomic
   effects, feeding the same unified core. Node/Bun/Deno hosts ship
-  (Bun/Deno UDP manifest `beta`), Cloudflare inbound TCP beta/not
-  implemented and Cloudflare/Fastly UDP + Fastly TCP none — fail
+  (Bun/Deno UDP manifest `beta`), Cloudflare inbound TCP is a beta
+  platform path, not implemented (manifest `none`), and
+  Cloudflare/Fastly UDP + Fastly TCP none — fail
   closed. Contract, shell obligations, and the platform matrix
   (HTTP/1.1/2/3, WebSockets, TCP, UDP ×
   Bun/Node/Deno/Cloudflare/Fastly):

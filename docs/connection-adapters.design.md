@@ -1,7 +1,10 @@
 # endGO connection adapters — connection- and platform-agnostic shells
 
 Status: implemented contract for the connection batch commissioned
-2026-12-28. The TCP/UDP shells, the `endgo/connections` subpath,
+2026-12-28, hardened by the adversarial-review fix wave of the same
+day (close-drain ordering, lying-host cleanup, authorize-gated
+fan-out, side-channel batch atomicity, salted UDP sessions,
+open/idle timeouts, bounded buffers — each with regression tests). The TCP/UDP shells, the `endgo/connections` subpath,
 manifest names for the new transports, the Node HTTP/2 opt-in, and
 the Deno WebSocket upgrade seam are in this checkout; remaining gaps
 are marked **gap**/**beta**/**unverified** where they occur and are
@@ -107,7 +110,20 @@ honors the same contract:
    the whole batch before applying any of it (payload encoding, size
    caps, framability, direct emit targets preflighted): at most one
    `reply`, `close` must be last and is TCP-only, and an invalid
-   batch applies nothing.
+   batch applies nothing. `ctx.sideChannel.send/publish` is part of
+   the batch, not a side door around it: calls queue in order,
+   validate with the batch, and apply ahead of the returned effects;
+   a handler throw or invalid batch discards them too. (A TCP stream
+   handler has no batch, so its side-channel delivery is immediate
+   but still validated, preflighted, recipient-bounded, and refused
+   after close; `ctx.invoke` is a nested dispatch committing on its
+   own validation.) Emits are budgeted per event
+   (`maxEmitsPerEvent` default 64, `maxEmitBytesPerEvent` default
+   16 × `maxReplyBytes`, side-channel and effects counted together)
+   — the UDP amplification bound. Apply-time failures after partial
+   delivery are counted (`applyFailures`, `apply-failed` telemetry
+   with a stable code), never hidden. Emit targets and `setSession`
+   patches are snapshotted at plan time.
 6. **Close and backpressure.** Connection-oriented shells surface
    `conn.open`/`conn.close`, honor half-close where the platform
    exposes it (TCP), and apply the endpoint's `StreamPolicy`
@@ -117,14 +133,32 @@ honors the same contract:
    or the shell sheds load explicitly. UDP has no connection and no
    backpressure signal: one datagram is one event, replies are
    best-effort, and overload drops are counted in telemetry, never
-   silently retried into an amplification loop.
+   silently retried into an amplification loop. TCP handshake and
+   idle time are bounded too: `openTimeoutMs` (default 10 s for
+   actor + authorize + `conn.open`) destroys stuck handshakes, and
+   `idleTimeoutMs` (default 300 s without a complete inbound
+   message; partial-frame trickle does not extend it) closes
+   gracefully — 0 disables either only as an explicit declaration.
+   Handle `close()` starts listener close without awaiting it
+   (Node's `server.close()` waits on live connections), drains
+   within budget, destroys what is stuck, then awaits the host
+   close bounded by the same budget, so a lying host close that
+   never resolves cannot hang shutdown; effects returning after
+   `close()` resolves are discarded and counted. A `conn.close`
+   handler's reply is written during finalize, before the socket
+   ends; an undeliverable one is counted. Node HTTP request bodies
+   are pull-based (pause until pulled, pause when the web stream
+   queue is full, destroy on cancel and after an early response
+   with an unread body).
 7. **Size caps, fail closed.** Every shell enforces a finite cap —
    declared on the endpoint or a shell default, never unbounded
    buffering: HTTP body limits, WebSocket `maxFrameBytes` (oversize
    frames get a `FRAME_TOO_LARGE` error frame), TCP
    `maxMessageBytes` per framed message, UDP `maxDatagramBytes` per
    datagram, plus finite inbound-buffer, outbound-queue, connection,
-   queue, and session bounds on the connection shells. Oversize
+   queue, session, per-event emit, attach-gate (Deno WebSocket:
+   64 messages / 1 MiB default, close 1009 past the bound), and
+   open/idle-time bounds on the connection shells. Oversize
    input is rejected (error frame/response, connection close, or
    datagram drop + telemetry) — never truncated into a
    plausible-looking message. TCP/UDP shell errors reflect no error
@@ -201,8 +235,13 @@ Upgrade seams exist for **Bun** (`endgo/adapters/ws-bun`),
 **Cloudflare Workers** (`endgo/adapters/ws-cloudflare`,
 `WebSocketPair`), and **Deno** (`endgo/adapters/ws-deno`,
 `Deno.upgradeWebSocket`, HTTP/1.1 upgrade only, inbound buffered
-during the attach gate, construction-time fail-closed without the
-seam), all handing sockets to the same multiplexer. Node (upgrade
+within a finite count/byte bound during the attach gate,
+construction-time fail-closed without the seam), all handing
+sockets to the same multiplexer. Binary frames are bytes, never
+coerced: the Deno shell sets `binaryType: 'arraybuffer'` (in the
+seam) and a Blob delivered anyway is read via `arrayBuffer()` in
+arrival order; unknown data types close 1003. The portable
+`adaptWebSocket` (Bun/Cloudflare) follows the same rule. Node (upgrade
 event, bring-your-own framing) and Fastly have **no WebSocket
 shell** — gaps, stated as gaps; the Node profile claims
 `websocket: none`, so a `websocket` requirement there fails
@@ -219,14 +258,20 @@ between `conn.open` and `conn.close`, dispatched sequentially per
 connection so replies are in arrival order. Partial frames at close
 are discarded with telemetry, never dispatched. Implementation:
 Node over a net structural seam, Bun over `Bun.listen` (partial
-writes flushed on drain), Deno over `Deno.listen` (read loop with
-pause/resume backpressure) — all shape-validated, fail-closed where
-the host shape is absent, and confined to the connections entry
-point.
+writes flushed on drain; data/close for a socket that never opened
+is a phantom and never dispatches), Deno over `Deno.listen` (read
+loop with pause/resume backpressure) — all shape-validated,
+fail-closed where the host shape is absent, and confined to the
+connections entry point. Default bind family is platform truth,
+not a uniform claim: with no `hostname`, Bun binds `0.0.0.0`
+(IPv4 all-interfaces; pass `'::'` for IPv6), Node/Deno take their
+host defaults, and the bound hostname is reported on the handle
+and validated against any requested hostname (§4).
 Cloudflare inbound TCP is a public-beta Spectrum → Worker
-`connect()` path: **beta, not implemented** in endGO, and the shell
-fails closed there rather than pretending. Fastly: **none** —
-fail closed.
+`connect()` path: **not implemented** in endGO, manifest `none`
+(a beta claim would satisfy a requirement the shell fails closed
+on), and the shell fails closed there rather than pretending.
+Fastly: **none** — fail closed.
 
 ### UDP
 One datagram, one event (`msg.received`; no `conn.open` — there is
@@ -234,7 +279,16 @@ no connection to open). Session affinity, if declared, keys on the
 remote endpoint the host reports, with the trusted-address caveat
 of §2.8 applying in full: a source address on UDP is a claim, not
 an identity, so credential policy still decides what the actor may
-do. `maxDatagramBytes` caps input; replies go only to the datagram's
+do. The session id is an HMAC of the sender address under a
+per-serve random salt (WebCrypto required; no weak-hash fallback,
+ids change across restarts) and is kept out of telemetry. A sender
+session is registered only after `authorize` passes for one of its
+datagrams: a denied sender receives no topic emits and evicts
+nobody. Topic emit with no authorized subscribers (including
+`sessionAffinity: 'none'`) counts undelivered. Default bind family:
+Node with no/IPv4 hostname binds `udp4` only (pass an IPv6 hostname
+for `udp6`); other hosts take their defaults, reported on the
+handle. `maxDatagramBytes` caps input; replies go only to the datagram's
 sender and are never larger than the declared reply policy allows
 (amplification discipline). Datagrams dispatch sequentially per
 socket; a bounded queue drops explicitly with telemetry under
@@ -249,10 +303,13 @@ verified live. Cloudflare and Fastly: **none** — fail closed.
 ### gRPC — an HTTP/2 binding
 gRPC rides the HTTP/2 shell; it is not a separate connection type.
 Three binding modes, declared per endpoint and reconciled against
-the manifest: `native` (real HTTP/2 + trailers — Node via the
-HTTP/2 shell and container targets), `grpc-web`, and
+the manifest: `native` (real HTTP/2 + trailers — declared
+container-ingress targets today), `grpc-web`, and
 `connect` (transcoded onto unified events where trailers or native
-HTTP/2 are unavailable: Workers, Bun, Deno). Cloudflare native gRPC
+HTTP/2 are unavailable: Workers, Bun, Deno, and Node — the Node
+HTTP/2 shell does not surface trailers and step (c) is ahead, so
+Node's manifest is translated-only with `trailers: false` until
+the binding lands; a native requirement there fails at boot). Cloudflare native gRPC
 is the beta Spectrum→Container path, not a Worker capability.
 Capability step (c) — the binding-mode implementation — is still
 ahead; the manifest already records modes and streaming shape so
@@ -302,7 +359,8 @@ Contract as implemented:
   `maxDatagramBytes` (≤ 65507), `maxReplyBytes` defaults to the
   inbound cap. Defaults (`CONNECTION_DEFAULTS`): 64 KiB message,
   8 KiB datagram, 1 MiB inbound buffer / outbound queue, 1024
-  connections / sender sessions, 5 s drain.
+  connections / sender sessions, 5 s drain, 10 s open gate, 300 s
+  idle, 64 emits / 16 × `maxReplyBytes` emit bytes per event.
 - **Explicit host/seam options.** `serveTcp`/`serveUdp` take
   `{ port, hostname?, host?, server?, env?, stores?, manifest?,
   operator?, onTelemetry?, drainTimeoutMs? }`. `host` is an optional
@@ -312,16 +370,25 @@ Contract as implemented:
   runtime (Bun → Deno → Node, because Bun/Deno expose Node-compat
   `process`) and **fails closed with guidance** where no seam
   exists (Cloudflare, Fastly, unrecognized runtime) instead of
-  guessing. `hostname` omitted means the host default (all
-  interfaces); pass `127.0.0.1` for loopback-only.
+  guessing. `hostname` omitted means the host default (family and
+  scope per §3/§5 — Bun TCP `0.0.0.0`, Node UDP `udp4`); pass
+  `127.0.0.1` for loopback-only.
 - **Reconcile before bind.** Requirements (`[transport, ...require]`)
   reconcile against the supplied `manifest`, or the probed runtime
   manifest when no host/manifest is given, before any bind — an
   unsatisfiable declaration is a boot error, not a half-open
   socket. An explicit host with `operator` env or extra
   requirements but no manifest is refused: operator intent is never
-  silently ignored. Beta satisfaction is recorded on
-  `handle.decisions`.
+  silently ignored. Beta satisfaction and the explicit-host
+  assertion itself are recorded on `handle.decisions` — an explicit
+  host is operator-asserted and proven by binding, and a supplied
+  manifest still has to reconcile (a Cloudflare manifest refuses
+  TCP before bind even with a host). Connections/datagrams a host
+  delivers during listen/bind are gated — registered and buffered
+  within caps (TCP) or held within queue caps (UDP) — and never
+  dispatched until the bound address validates; on refusal they
+  are destroyed/dropped counted and the listener/socket is closed,
+  so a lying host leaks no live dispatching socket.
 - **Actor and authorize.** `actor` (fixed) or `actorFor(info)` per
   connection/datagram resolves the frozen snapshot; info carries
   transport/endpoint/connection ids only, never a peer address.
@@ -330,8 +397,15 @@ Contract as implemented:
   handler (TCP `conn.open` and every message; UDP every datagram);
   false/throw denies (TCP close, UDP drop, handler never runs).
   Undeclared `authorize` means public to the visitor actor —
-  declare it. Host/peer info is never forwarded as env: the shell
-  context env is the explicit operator `env` (frozen copy) only.
+  declare it. Emit fan-out reaches only authorized connections /
+  sender sessions (pending-authorize and denied peers are not
+  subscribers). Actor snapshots deep-clone and deep-freeze nested
+  plain data (`user`/`tenant`/`session`/`device`); class-instance
+  values pass by reference, owner-owned and unfrozen, because
+  copying would break private fields — snapshot-isolated state
+  belongs in plain data. Host/peer info is never forwarded as env:
+  the shell context env is the explicit operator `env` only,
+  deep-frozen when plain, by reference when a class instance.
 - **Same handler contract, strict effects.** `eventHandler` is
   `ACTOR_EVT_SRV`; the whole effect batch is planned before any of
   it applies (§2.5): payload encoding (`Uint8Array` raw, string
@@ -339,8 +413,10 @@ Contract as implemented:
   (a line-delimited payload may not contain a newline), direct
   emit targets preflighted. At most one `reply`; `close` last and
   TCP-only; reply `status`/`headers` are invalid on TCP/UDP. An
-  invalid batch applies nothing. Topic emit fans out to live
-  subscribers; a slow TCP subscriber is shed with telemetry while
+  invalid batch applies nothing. `ctx.sideChannel` queues into the
+  same batch (§2.5). Topic emit fans out to authorized subscribers
+  only (nobody subscribed counts undelivered); a slow TCP
+  subscriber is shed with telemetry while
   others still receive. `ctx.invoke` reaches only the same
   endpoint's routeKey, depth-capped, with authorize re-run.
 - **Ordering.** TCP messages dispatch sequentially per connection
@@ -349,17 +425,25 @@ Contract as implemented:
   `StreamPolicy.maxInFlight` is an upper bound the shell may
   undershoot for ordering; for UDP it also bounds the queue.
 - **Lifecycle handle.** `address`/`port`/`hostname` (a lying host
-  reporting port 0 or a different port than requested is refused),
+  reporting port 0, a different port than requested, or a bind
+  scope other than the requested hostname — asked loopback, bound
+  all-interfaces — is refused and its listener/socket closed;
+  equivalence is exact match, IPv4-mapped IPv6, wildcard-for-
+  wildcard, or loopback for `localhost`),
   `decisions`, `stats()` counters, `connectionCount()`, and an
   idempotent `close()` that stops accepting, drains in-flight work
   within the drain budget, then destroys stuck connections.
   Serving the same endpoint twice concurrently is refused;
   re-serving after close works.
 - **Telemetry.** `onTelemetry` records name transport, endpoint,
-  routeKey, outcome, and optional code/connection/bytes — never
-  payloads, secrets, peer addresses, or stack traces. Oversize,
-  truncated, queue-full, denied, partial-at-close, and
-  emit-undelivered outcomes are counted, never silent.
+  routeKey, outcome, and optional stable code/connection/bytes
+  (the `listening` record carries `port`, not bytes; codes are
+  shell constants, never error class names) — never payloads,
+  secrets, peer addresses, UDP session ids, or stack traces.
+  Oversize, truncated, queue-full, denied, partial-at-close,
+  emit-undelivered (including topic-to-nobody), apply-failed,
+  effects-discarded, and open/idle-timeout outcomes are counted in
+  `stats()` (`applyFailures`, `timeouts` included), never silent.
 
 Adjustments from the original target text, made during
 implementation and recorded here: `routeKey` gained the `/<id>`
@@ -386,9 +470,9 @@ an endGO feature.
 | HTTP/2 | native runtime (1.4 line; no trailers, no WS over h2); events labeled `http1` (§2.2) | native, shell opt-in `serveNode(app, { http2: true })` h2c; events labeled `http2` | native runtime via `Deno.serve` (Fetch surface, no trailers); events labeled `http1` | ingress | ingress-terminated; no manifest profile, unverified |
 | HTTP/3 | beta/experimental runtime, declared `beta`; ingress/beta only, never native | none (ingress in front only) | none in `Deno.serve` | ingress | ingress where service configured; unverified, no profile |
 | WebSockets | shell (`endgo/adapters/ws-bun` upgrade → multiplexer) | **gap:** no shell (upgrade event, bring framing); manifest `none` | shell (`endgo/adapters/ws-deno` upgrade → multiplexer) | shell (`endgo/adapters/ws-cloudflare`, `WebSocketPair`, hibernation) | **gap:** no shell, none claimed |
-| TCP | native, shell (`Bun.listen` seam) | native, shell (net seam) | native, shell (`Deno.listen` seam) | beta platform path (Spectrum → `connect()`), **not implemented**, fail closed | none, fail closed |
-| UDP | beta, shell (`Bun.udpSocket` seam); loopback send/receive **unverified** in sandbox | native, shell (dgram seam) | beta, shell (`Deno.listenDatagram`, unstable API); loopback **unverified** in sandbox | none, fail closed | none, fail closed |
-| gRPC (HTTP/2 binding) | translated (`grpc-web`/`connect`); no native (no trailers) | manifest-declared native; HTTP/2 shell present, binding modes step (c) ahead | translated; native not expressible via `Deno.serve` | beta (Spectrum→Container) + translated modes | no profile, no claim |
+| TCP | native, shell (`Bun.listen` seam); default bind `0.0.0.0` IPv4 | native, shell (net seam) | native, shell (`Deno.listen` seam) | beta platform path (Spectrum → `connect()`), **not implemented**, manifest `none`, fail closed | none, fail closed |
+| UDP | beta, shell (`Bun.udpSocket` seam); loopback send/receive **unverified** in sandbox | native, shell (dgram seam); default family `udp4` | beta, shell (`Deno.listenDatagram`, unstable API); loopback **unverified** in sandbox | none, fail closed | none, fail closed |
+| gRPC (HTTP/2 binding) | translated (`grpc-web`/`connect`); no native (no trailers) | translated only until step (c): HTTP/2 shell present, trailers not surfaced, manifest `trailers: false`, no native claim | translated; native not expressible via `Deno.serve` | beta (Spectrum→Container) + translated modes | no profile, no claim |
 
 Reading the matrix: no platform is uniformly native, and the holes
 are all different — which is exactly why support is declared and
@@ -417,8 +501,9 @@ As implemented for this batch, same rules:
   (`KNOWN_TRANSPORTS`, `CapabilityName`, manifest
   `transports.tcp`/`transports.udp`) with the §5 support values per
   profile — Node `native`/`native`, Bun `native`/`beta`, Deno
-  `native`/`beta`, Cloudflare TCP `beta` (declared platform fact,
-  shell not implemented), Cloudflare UDP `none`, container/cloud
+  `native`/`beta`, Cloudflare TCP `none` (beta platform path, shell
+  not implemented — a beta claim would pass a requirement the shell
+  fails closed on), Cloudflare UDP `none`, container/cloud
   profiles `none`/`none` (conservative: no verified raw-socket
   shell claim), Node `websocket: none` (no shell). HTTP/3 is never
   `native` on any profile — pinned by test.
@@ -517,9 +602,13 @@ Current, grounded in `src/cloudC.ts` (exported as `endgo/cloudC`):
   fetch surface exposes no version (§2.2); only the Node HTTP/2
   shell labels `http2`. The Node option is cleartext h2c only —
   TLS/ALPN termination and trailers are not claimed.
-- **Cloudflare inbound TCP is beta and not implemented** in endGO;
-  the TCP shell fails closed there. Cloudflare/Fastly UDP: none.
-  Fastly TCP: none.
+- **Cloudflare inbound TCP is a beta platform path, not
+  implemented** in endGO; manifest `none`, the TCP shell fails
+  closed there. Cloudflare/Fastly UDP: none. Fastly TCP: none.
+- **Node gRPC is translated-only in the manifest** (`trailers:
+  false`, no `native` mode) until capability step (c) lands and
+  Matthew's binding-mode calls are made; container profiles keep
+  declared platform-ingress native claims.
 - **WebSocket shells exist for Bun, Cloudflare, and Deno**; Node
   and Fastly are gaps (Node manifest `websocket: none`).
 - **Bun and Deno UDP are `beta`**: shells exist over structural
@@ -535,6 +624,7 @@ Current, grounded in `src/cloudC.ts` (exported as `endgo/cloudC`):
   yet served end-to-end by an endGO shell.
 - Shape validation proves shape, not honesty (§2). A correctly
   shaped lying host passes the seam check — though misshapen
-  hosts/connections/senders/chunks and bound-port lies are refused
-  — and live verification per platform remains the proof that
-  matters.
+  hosts/connections/senders/chunks and bound port/hostname lies
+  are refused with the listener/socket closed and held
+  connections/datagrams destroyed undispatched — and live
+  verification per platform remains the proof that matters.

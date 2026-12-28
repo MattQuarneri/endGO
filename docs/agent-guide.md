@@ -240,9 +240,12 @@ subpath exports, never imported by the root entry:
   HTTP/2 in process behind the explicit opt-in
   `serveNode(app, { port, http2: true })` (cleartext h2c, default
   stays HTTP/1.1; TLS/ALPN is the ingress's job) and labels events
-  `http2`. gRPC rides translated `grpc-web`/`connect` modes;
-  binding-mode implementation is capability step (c), still ahead
-  (§11).
+  `http2`. Request targets are origin-form only (`//authority`
+  paths and absolute-form are 400, `:authority` surfaces as `host`),
+  and request bodies stream pull-based. gRPC rides translated
+  `grpc-web`/`connect` modes on Node too (manifest `trailers:
+  false`, no native claim until step (c)); binding-mode
+  implementation is capability step (c), still ahead (§11).
 - **HTTP/3** — **ingress-only, never a native claim** (Cloudflare
   ingress; Bun experimental, manifest-declared `beta`). Node/Deno:
   none. Capability claims come from the manifest, §4.
@@ -253,7 +256,10 @@ subpath exports, never imported by the root entry:
   codec. Upgrade seams are package exports:
   `endgo/adapters/ws-bun`, `endgo/adapters/ws-cloudflare`, and
   `endgo/adapters/ws-deno` (`denoUpgradeHandler`, HTTP/1.1 upgrade,
-  fail-closed without `Deno.upgradeWebSocket`). Node and Fastly
+  fail-closed without `Deno.upgradeWebSocket`, `binaryType:
+  'arraybuffer'` + Blob-safe binary frames, attach-gate buffering
+  capped at 64 messages / 1 MiB default with close 1009 past it).
+  Node and Fastly
   have no WebSocket shell (gaps — Node manifest `websocket: none`,
   so a `websocket` requirement there fails reconciliation).
 - **`endgo/connections`** — TCP/UDP shells (contract in
@@ -263,15 +269,21 @@ subpath exports, never imported by the root entry:
   authorize?, actor?/actorFor?, eventHandler })`,
   `serveTcp(endpoint, { port, hostname?, host?, manifest?,
   operator?, onTelemetry? })`, `serveUdp(...)` likewise. Finite
-  caps everywhere (defaults in `CONNECTION_DEFAULTS`), atomic
-  effect batches, sequential dispatch per connection/socket,
-  reconcile-before-bind, fail-closed startup where no seam exists.
-  Node/Bun/Deno hosts ship (Bun/Deno UDP manifest `beta` —
-  loopback unverified in sandbox; Deno UDP needs
-  `--unstable-net`); Cloudflare inbound TCP is beta and not
-  implemented, Cloudflare/Fastly UDP and Fastly TCP are none — all
-  fail closed, never silently degrade. Undeclared `authorize`
-  means public to the visitor actor: declare it.
+  caps everywhere (defaults in `CONNECTION_DEFAULTS`, including
+  10 s open gate, 300 s idle, per-event emit budget), atomic effect
+  batches with `ctx.sideChannel` queued into the batch,
+  authorize-gated emit fan-out, salted UDP session ids kept out of
+  telemetry, sequential dispatch per connection/socket,
+  reconcile-before-bind, lying-host bind-scope refusal with
+  listener cleanup, bounded drain-then-close, fail-closed startup
+  where no seam exists. Node/Bun/Deno hosts ship (Bun/Deno UDP
+  manifest `beta` — loopback unverified in sandbox; Deno UDP needs
+  `--unstable-net`; default bind family is platform truth — Bun
+  TCP `0.0.0.0`, Node UDP `udp4`); Cloudflare inbound TCP is a beta
+  platform path, not implemented, manifest `none`,
+  Cloudflare/Fastly UDP and Fastly TCP are none — all fail closed,
+  never silently degrade. Undeclared `authorize` means public to
+  the visitor actor: declare it.
 - **`endgo/rpc`** — typed RPC over the same operations:
   `createRpcClient<typeof routes>()` infers params/input/output from a
   route manifest; `createRpcHandler` / `registerRpcRoutes` serve it;
@@ -469,8 +481,10 @@ npm run smoke:package # packed-tarball consumer smoke
   Bun/Cloudflare/Deno (Node/Fastly gaps); TCP shells ship for
   Node/Bun/Deno, UDP for Node (`native`) and Bun/Deno (`beta`,
   loopback unverified in sandbox, Deno needs `--unstable-net`);
-  Cloudflare TCP beta/not implemented, Cloudflare/Fastly UDP and
-  Fastly TCP none, fail closed; HTTP/3 is ingress-only, never
+  Cloudflare TCP beta platform path/not implemented (manifest
+  `none`), Cloudflare/Fastly UDP and Fastly TCP none, fail closed;
+  Node gRPC translated-only (no trailers/native claim) until step
+  (c); HTTP/3 is ingress-only, never
   native; runtime/ingress HTTP/2 events are labeled `http1`.
   Matrix:
   [connection-adapters.design.md](./connection-adapters.design.md) §5.
