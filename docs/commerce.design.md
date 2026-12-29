@@ -289,8 +289,9 @@ type AgentMandate = {
 - Intent creation outside the mandate is **refused before any checkout
   exists** (fail closed): over cap, non-allowlisted SKU, expired or
   revoked mandate, recurring without `allowRecurring`, disputed buyer.
-- **Approval threshold** (decided shape, 2026-12-28): mandate +
-  per-purchase human approval above `approvalThresholdMinor`. Below the
+- **Approval threshold** (built default, awaiting Matthew's
+  ratification): mandate + per-purchase human approval above
+  `approvalThresholdMinor`. Below the
   threshold the mandate itself is the pre-approval; above it, the human
   taps approve on the specific intent before the checkout link
   activates. The threshold is the owner's knob, including `0`

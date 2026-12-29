@@ -262,9 +262,10 @@ export class InMemoryCommerceStore implements CommerceStore {
 
 export interface EntitlementPolicy {
   /**
-   * past_due handling. Default 'revoke' (immediate, the MonyTyme
-   * policy Matthew kept); 'grace' grants until the current period
-   * ends. Configurable, never buried logic.
+   * past_due handling. Default 'revoke' (immediate, MonyTyme's policy,
+   * kept as the built default pending Matthew's ratification for
+   * endGO); 'grace' grants until the current period ends.
+   * Configurable, never buried logic.
    */
   pastDue?: 'revoke' | 'grace';
   /** Partial refund revokes only at >=100% cumulative unless true. */
