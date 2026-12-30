@@ -163,9 +163,9 @@ export interface PracticeCheck {
 
 export interface PracticeCheckResult {
   readonly name: string;
-  readonly requests: number;
-  readonly failures: number;
-  readonly passed: boolean;
+  requests: number;
+  failures: number;
+  passed: boolean;
 }
 
 export interface EffectiveCriteria {

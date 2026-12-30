@@ -12,11 +12,12 @@ import {
   samplePackage,
   DEFAULT_DEPLOYMENT_POLICY,
   type DeploymentApp,
+  type DeploymentPolicyInput,
 } from '../examples/deployment/app.js';
 
 const TOKEN = 'test-deploy-token';
 
-function harness(policy?: Parameters<typeof createDeploymentApp>[0]['policy']) {
+function harness(policy?: DeploymentPolicyInput) {
   let now = Date.parse('2026-12-30T12:00:00Z');
   const app = createDeploymentApp({
     authToken: TOKEN,
@@ -293,7 +294,7 @@ describe('deployment example: upload verification', () => {
   test('tampered file content (hash mismatch) is refused', async () => {
     const h = harness();
     const pkg = await samplePackage('v1');
-    pkg.files['notes.js'] = pkg.files['notes.js'] + '\n// tampered\n';
+    (pkg.files as Record<string, string>)['notes.js'] += '\n// tampered\n';
     await expect(h.manager.uploadPackage(pkg)).rejects.toMatchObject({
       code: 'HASH_MISMATCH',
     });
@@ -303,13 +304,13 @@ describe('deployment example: upload verification', () => {
   test('missing file, extra file, and missing entry are refused', async () => {
     const h = harness();
     const missing = await samplePackage('v1');
-    delete missing.files['middleware.js'];
+    delete (missing.files as Record<string, string>)['middleware.js'];
     await expect(h.manager.uploadPackage(missing)).rejects.toMatchObject({
       code: 'PACKAGE_INCOMPLETE',
     });
 
     const extra = await samplePackage('v1');
-    extra.files['surprise.js'] = 'export const x = 1;';
+    (extra.files as Record<string, string>)['surprise.js'] = 'export const x = 1;';
     await expect(h.manager.uploadPackage(extra)).rejects.toMatchObject({
       code: 'PACKAGE_INCOMPLETE',
     });
