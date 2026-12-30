@@ -2,15 +2,18 @@
 
 Step 5 of the TDD procedure: known issues (with defaults and
 non-working/underspecified work) and next steps bridging documented
-intention ([policy.design.md](./policy.design.md), step 1) and code
+intention ([policy.design.md](./policy.design.md),
+[deployment.design.md](./deployment.design.md), step 1) and code
 (step 4). Pending truths are specified by failing tests in
-`pending-tests/policy.pending.ts` (`npm run test:pending`); this file is
-the prose index of that gap. Updated 2026-12-30.
+`pending-tests/policy.pending.ts` and
+`pending-tests/deployment.pending.ts` (`npm run test:pending` runs
+both); this file is the prose index of that gap. Updated 2026-12-30.
 
 ## Pending truths (tests checked in, currently failing)
 
-11 pending tests, 0 passing — by design. Each names its desired truth in
-policy.design.md §2:
+16 pending tests, 0 passing — by design. Policy truths 1–11 name
+their desired truth in policy.design.md §2; deployment truths
+12–16 in deployment.design.md §2/§7:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -32,6 +35,23 @@ policy.design.md §2:
     runtime, breaking every request. Desired: boot validation finite
     > 0 or absent. (`timeoutMs <= 0` currently means no timeout.) (§2.10)
 11. `timeoutMs: Infinity` likewise unrejected. (§2.10)
+12. Deployment example (`examples/deployment/`) is in-memory only:
+    restart loses packages, practice reports, ledger, and LIVE.
+    Desired: persistent deployment store binding.
+    (deployment.design §7)
+13. Uploaded packages are unsigned: hash verification proves bytes
+    match the manifest, not that the manifest is trusted; uploaded
+    code is trusted code execution gated only by the bearer token.
+    Desired: signed upload verification before code loads. (§5, §7)
+14. SDEP core does not enforce the practice gate: a caller with
+    direct plane access can PROMOTE without practice. The gate is
+    the example manager's convention, not the protocol's. (§3, §7)
+15. Polyglot/wasm packages do not execute: `RUNTIME wasm` is a
+    label SDEP checks against the advertised list; only JS handlers
+    run. (§7)
+16. PREVIOUS (the big hook's target) is a single in-memory slot:
+    lost on restart, toggles on rollback, remembers only
+    `routes[0]` of a split. Desired: durable PREVIOUS. (§7)
 
 ## Known issues without pending tests yet
 
@@ -79,6 +99,11 @@ value (they become policy fields; see policy.design.md §5): past-due
 immediate revoke, agent mandate + approval-above-threshold, refund
 window, connection open/close 10s and idle 300s timeouts and caps,
 `requireRegisteredMandate` permissive default, amount tolerance zero.
+Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
+§7): practice `minRequests 6`, `maxErrorRate 0`, `maxP95Ms 1000`,
+`requiredChecks [health, list-notes, create-note]`,
+`maxPracticeAgeMs 15m`, `retention.keepVersions 5`,
+`autoRollback {enabled, windowRequests 20, maxErrorRate 0.5}`.
 
 ## Next steps (sequence)
 
@@ -97,6 +122,10 @@ window, connection open/close 10s and idle 300s timeouts and caps,
    spend-window counting, refund reservation expiry.
 5. **Privacy/retention + hardcoded tail:** consent categories, offer
    weights, Guard weights/decay, cache bounds.
+6. **Deployment durability:** persistent store binding (pending
+   tests 12, 16), signed uploads (13), then the protocol question —
+   practice gate in SDEP core (14) or manager convention — and
+   polyglot execution (15) last.
 
 Each wave: adversarial review before merge, full gate
 (`check:all`, default suite, build, package smoke), compare-verified.
