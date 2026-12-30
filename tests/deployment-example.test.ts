@@ -382,6 +382,17 @@ describe('deployment example: big hook', () => {
     res = await h.live('/api/health');
     expect(((await res.json()) as { version: string }).version).toBe('1.0.0');
     expect(h.manager.ledger().map((e) => e.type)).toContain('big_hook');
+
+    // A second hook must not toggle the bad act back on stage, and the
+    // pulled version is quarantined until a fresh practice.
+    await expect(h.manager.bigHook('again')).rejects.toMatchObject({
+      code: 'NO_PREVIOUS',
+    });
+    await expect(h.manager.promote('2.0.0')).rejects.toMatchObject({
+      code: 'PRACTICE_REQUIRED',
+    });
+    res = await h.live('/api/health');
+    expect(((await res.json()) as { version: string }).version).toBe('1.0.0');
   });
 
   test('auto-rollback: live error-rate breach over the window pulls the hook', async () => {
@@ -434,7 +445,7 @@ describe('deployment example: big hook', () => {
     expect(promoted.status).toBe('fulfilled');
     expect(hooked.status).toBe('fulfilled');
     expect(h.manager.status().live?.versionLabel).toBe('1.0.0');
-    expect(h.manager.status().previousLive?.versionLabel).toBe('2.0.0');
+    expect(h.manager.status().previousLive).toBeNull(); // hook target consumed, bad act quarantined
     const res = await h.live('/api/health');
     expect(((await res.json()) as { version: string }).version).toBe('1.0.0');
 

@@ -430,6 +430,8 @@ export class DeploymentManager {
   private stageDigest: string | null = null;
   private liveDigest: string | null = null;
   private previousLiveDigest: string | null = null;
+  /** Digests pulled by the big hook: quarantined until a fresh practice. */
+  private readonly quarantinedAt = new Map<string, number>();
   private lastUploadDigest: string | null = null;
   private liveOutcomes: Array<{ digest: string; error: boolean }> = [];
   private seq = 0;
@@ -841,6 +843,14 @@ export class DeploymentManager {
         `latest practice for ${record.versionLabel} failed: ${report.reasons.join('; ')}`,
       );
     }
+    const hookedAt = this.quarantinedAt.get(record.digest);
+    if (hookedAt !== undefined && Date.parse(report.finishedAt) <= hookedAt) {
+      return refuse(
+        'PRACTICE_REQUIRED',
+        `${record.versionLabel} was pulled by the big hook and is quarantined: ` +
+          'a fresh practice performance after the hook is required before it can return to LIVE',
+      );
+    }
     const ageMs = this.nowFn() - Date.parse(report.finishedAt);
     if (ageMs > this.policy.practice.maxPracticeAgeMs) {
       return refuse(
@@ -887,15 +897,18 @@ export class DeploymentManager {
       );
     }
     const pulled = this.packages.get(this.liveDigest);
+    const restoredDigest = this.previousLiveDigest;
+    const restoredRecord = this.packages.get(restoredDigest)!;
+    // Explicit target, not PREVIOUS: SDEP's PREVIOUS toggles, so a
+    // second hook would drag the bad act back on stage.
     await this.plane.execute(
       parseSdepStatement(
-        `ROLLBACK ${this.servicePath} IN LIVE TO PREVIOUS FLOW IMMEDIATE;`,
+        `ROLLBACK ${this.servicePath} IN LIVE TO ${restoredRecord.sdepVersion} FLOW IMMEDIATE;`,
       ),
       ACTOR,
     );
-    // SDEP's PREVIOUS toggles: the pulled act becomes the new PREVIOUS.
-    const restoredDigest = this.previousLiveDigest;
-    this.previousLiveDigest = this.liveDigest;
+    this.quarantinedAt.set(this.liveDigest, this.nowFn());
+    this.previousLiveDigest = null; // consumed: no toggling back
     this.liveDigest = restoredDigest;
     this.liveOutcomes = [];
     const restored = this.packages.get(restoredDigest)!;
