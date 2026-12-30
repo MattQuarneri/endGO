@@ -1,0 +1,102 @@
+# endGO known issues
+
+Step 5 of the TDD procedure: known issues (with defaults and
+non-working/underspecified work) and next steps bridging documented
+intention ([policy.design.md](./policy.design.md), step 1) and code
+(step 4). Pending truths are specified by failing tests in
+`pending-tests/policy.pending.ts` (`npm run test:pending`); this file is
+the prose index of that gap. Updated 2026-12-30.
+
+## Pending truths (tests checked in, currently failing)
+
+11 pending tests, 0 passing — by design. Each names its desired truth in
+policy.design.md §2:
+
+1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
+   defaults deny. Desired: deny both / require explicit. (§2.7)
+2. CORS by omission allows `*`. Desired: no allow-origin by omission. (§2.7)
+3. Credentialed CORS by omission reflects arbitrary origin. Desired: no
+   reflection without explicit origin. (§2.7)
+4. Unknown connection option keys silently ignored (`maxMesageBytes`
+   defaults to 65536). Desired: boot error naming the key. (§2.4)
+5. Paddle `environment` typo (config-file value) selects live API.
+   Desired: boot error. (§2.8)
+6. Paddle `environment` omitted defaults live. Desired: explicit
+   required. (§2.8)
+7. Purchase amount verification has zero, unconfigurable tolerance; a
+   coupon/discount grants nothing. Desired: `amountToleranceMinor`
+   policy field. Purchases only; subscriptions not amount-checked. (§2.9)
+8. No `definePolicy` root, no `DEFAULT_*_POLICY` exports. (§2.1–2.2)
+9. `definePolicy` unknown-key rejection (follows 8). (§2.4)
+10. `timeoutMs: NaN` not rejected at definition; coerces to ~1ms at
+    runtime, breaking every request. Desired: boot validation finite
+    > 0 or absent. (`timeoutMs <= 0` currently means no timeout.) (§2.10)
+11. `timeoutMs: Infinity` likewise unrejected. (§2.10)
+
+## Known issues without pending tests yet
+
+From the 2026-12-28 policy audit (~88 configurable / 62 hardcoded to
+externalize / 46 invariants / 15 doc-code disagreements); pending tests
+are added as each wave starts, docs → tests → code:
+
+- **Ceilings/floors missing:** webhook replay `toleranceSec` unbounded,
+  auth TTLs/`keyGraceSeconds`/SSC ttl unbounded, Guard threshold can
+  effectively disable suspension, negative refund window/claim TTL
+  unchecked. Config must narrow within code ceilings, never widen.
+- **Docs promise knobs that don't exist:** trialing-grants policy,
+  `pastDueGraceMs`, partial-refund threshold (boolean only), refund
+  14-day/per-SKU/subscription-current-period (code: 30-day global, full
+  amount, purchases only), `cancelSubscription({atPeriodEnd})`
+  (hardcoded next period), owner-configured retention (hardcoded 90-day
+  clamp + last-1000, no purge, audit unbounded). The commerce design
+  doc's "every policy knob is explicit configuration" is not yet true.
+- **Hardcoded tail:** intent TTL 30 min, rolling-window spend semantics,
+  disputed-buyer blocking, approval `== threshold` semantics, USD
+  fallback, no global quantity cap, refund reservation never expires on
+  provider error, consent category set + legacy personalization←tracking
+  fallback, offer scoring weights, claim token size, beta capabilities
+  satisfy requirements without opt-in, META CAPABILITIES exposes binding
+  values (doc says names only), Lambda/Workers `maxRequestMs: null`,
+  UDP queue cap literal, WS `maxFrameBytes` unbounded by default, cache
+  unbounded + miss-only increment default, Guard signal weights/decay,
+  resolver precedence unvalidated.
+- **Platform gaps (honest, unchanged):** Bun/Deno UDP beta (live
+  loopback unverified), Node/Fastly WebSockets none, Cloudflare inbound
+  TCP beta unimplemented (fail-closed), Fastly CLI build/deploy
+  unverified, no `fastly-compute` capability profile, HTTP/3
+  ingress-only, gRPC translated-only, trusted client address not
+  surfaced.
+- **Commerce gaps:** Stripe seam-only, Shopify physical parked, durable
+  store bindings not shipped (in-memory reference; cross-instance
+  atomicity needs store compare-and-swap), no live Paddle sandbox
+  end-to-end run, MCP projection / unified-event emission / Guard
+  dispute wiring designed not built.
+
+## Shipped defaults awaiting ratification
+
+Built defaults, **not** Matthew's decisions until he ratifies the shipped
+value (they become policy fields; see policy.design.md §5): past-due
+immediate revoke, agent mandate + approval-above-threshold, refund
+window, connection open/close 10s and idle 300s timeouts and caps,
+`requireRegisteredMandate` permissive default, amount tolerance zero.
+
+## Next steps (sequence)
+
+1. **Validation wave:** make pending tests 1–6 and 10–11 pass —
+   unknown-key rejection, ceilings/floors, NaN/negative checks, explicit
+   Paddle environment, restrictive omission defaults. Graduate each test
+   into `tests/` as it passes.
+2. **Policy objects:** `definePolicy` root + per-subsystem
+   `DEFAULT_*_POLICY` + snapshot tests against design docs, zero
+   behavior change when absent; provenance / `META POLICY`. Pending
+   tests 8–9 graduate here.
+3. **Docs-promised knobs:** commerce first (trialing, graceMs, refund
+   per-SKU/window, cancel timing, retention/purge), each docs → pending
+   test → code.
+4. **Money-path semantics:** amount tolerance (pending test 7),
+   spend-window counting, refund reservation expiry.
+5. **Privacy/retention + hardcoded tail:** consent categories, offer
+   weights, Guard weights/decay, cache bounds.
+
+Each wave: adversarial review before merge, full gate
+(`check:all`, default suite, build, package smoke), compare-verified.
