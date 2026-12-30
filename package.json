@@ -127,7 +127,8 @@
     "dev:storage": "bun examples/portable-storage/local.ts",
     "smoke:package": "node examples/package-consumer/verify.mjs",
     "test": "bun test",
-    "test:worker": "npm --prefix platforms/cloudflare run test:worker"
+    "test:worker": "npm --prefix platforms/cloudflare run test:worker",
+    "test:pending": "bun test ./pending-tests/policy.pending.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",
