@@ -6,17 +6,21 @@ intention ([policy.design.md](./policy.design.md),
 [deployment.design.md](./deployment.design.md), step 1) and code
 (step 4). Pending truths are specified by failing tests in
 `pending-tests/policy.pending.ts`,
-`pending-tests/deployment.pending.ts`, and
-`pending-tests/sdep.pending.ts` (`npm run test:pending` runs all
-three); this file is the prose index of that gap. Updated 2026-12-30
-(SDEP canonical-model slice, docs/sdep-canonical.design.md).
+`pending-tests/deployment.pending.ts`,
+`pending-tests/sdep.pending.ts`, and
+`pending-tests/paddle-cloudflare.pending.ts` (`npm run test:pending`
+runs all four); this file is the prose index of that gap. Updated
+2026-12-31 (Paddle-on-Cloudflare slice,
+docs/paddle-cloudflare.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
 21 pending tests, 0 passing — by design. Policy truths 1–11 name
-their desired truth in policy.design.md §2; deployment truths
-12–16 in deployment.design.md §2/§7 (14 graduated 2026-12-30);
-SDEP truths 17–22 in sdep-canonical.design.md §1:
+their desired truth in policy.design.md §2 (5–6 graduated
+2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
+(14 graduated 2026-12-30); SDEP truths 17–22 in
+sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
+paddle-cloudflare.design.md §2:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -25,10 +29,12 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
    reflection without explicit origin. (§2.7)
 4. Unknown connection option keys silently ignored (`maxMesageBytes`
    defaults to 65536). Desired: boot error naming the key. (§2.4)
-5. Paddle `environment` typo (config-file value) selects live API.
-   Desired: boot error. (§2.8)
-6. Paddle `environment` omitted defaults live. Desired: explicit
-   required. (§2.8)
+5. ~~Paddle `environment` typo selects live API~~ — graduated
+   2026-12-31: `createPaddleProvider` requires explicit
+   `'sandbox' | 'live'`; typo throws at construction
+   (tests/commerce-paddle.test.ts). (§2.8)
+6. ~~Paddle `environment` omitted defaults live~~ — graduated
+   2026-12-31: omitted throws at construction. (§2.8)
 7. Purchase amount verification has zero, unconfigurable tolerance; a
    coupon/discount grants nothing. Desired: `amountToleranceMinor`
    policy field. Purchases only; subscriptions not amount-checked. (§2.9)
@@ -72,6 +78,14 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
     wire verb does not parse. (#26)
 22. META POLICY provenance: META CAPABILITIES reports effective
     policy values, not where each value came from. (#27)
+27. Live Paddle sandbox end-to-end: real sandbox checkout + signed
+    webhook grants; past-due/cancel revokes per policy. Needs Paddle
+    sandbox credentials + deployed/tunnelled Worker.
+    (paddle-cloudflare.design §2)
+28. Live Cloudflare deploy: `wrangler deploy`, remote D1 migrations,
+    `/health` green on deployed URL. Wrangler was unavailable in the
+    build environment; the example is fake-double tested only.
+    (paddle-cloudflare.design §2)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
@@ -122,11 +136,13 @@ are added as each wave starts, docs → tests → code:
   unverified, no `fastly-compute` capability profile, HTTP/3
   ingress-only, gRPC translated-only, trusted client address not
   surfaced.
-- **Commerce gaps:** Stripe seam-only, Shopify physical parked, durable
-  store bindings not shipped (in-memory reference; cross-instance
-  atomicity needs store compare-and-swap), no live Paddle sandbox
-  end-to-end run, MCP projection / unified-event emission / Guard
-  dispute wiring designed not built.
+- **Commerce gaps:** Stripe seam-only, Shopify physical parked, no
+  live Paddle sandbox end-to-end run (pending truth 27; D1 durable
+  binding + KV entitlement cache shipped 2026-12-31 as
+  `endgo/commerce/cloudflare`, fake-double tested, live-unverified —
+  truth 28), MCP projection / unified-event emission / Guard dispute
+  wiring designed not built. KV cache staleness is TTL-bounded
+  (60s shipped default, unratified; 0 disables).
 
 ## Shipped defaults awaiting ratification
 
@@ -135,7 +151,9 @@ value (they become policy fields; see policy.design.md §5): past-due
 immediate revoke, agent mandate + approval-above-threshold, refund
 window, connection open/close 10s and idle 300s timeouts and caps,
 `requireRegisteredMandate` permissive default, amount tolerance zero.
-Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
+Paddle-Cloudflare Worker: entitlement cache TTL 60s,
+`requireRegisteredMandate: true`, VID cookie 400 days, service-token
+uid assertion shape. Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
 §7): practice `minRequests 6`, `maxErrorRate 0`, `maxP95Ms 1000`,
 `requiredChecks [health, list-notes, create-note]`,
 `maxPracticeAgeMs 15m`, `retention.keepVersions 5`,
@@ -151,7 +169,8 @@ awaiting ratification — hosts narrow via options.
 
 ## Next steps (sequence)
 
-1. **Validation wave:** make pending tests 1–6 and 10–11 pass —
+1. **Validation wave:** make pending tests 1–4 and 10–11 pass
+   (5–6 graduated 2026-12-31) —
    unknown-key rejection, ceilings/floors, NaN/negative checks, explicit
    Paddle environment, restrictive omission defaults. Graduate each test
    into `tests/` as it passes.

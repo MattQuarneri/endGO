@@ -73,10 +73,10 @@ suite) or **pending** (specified by a failing test in
    reflection.
 8. **Environment selection is explicit and validated.** A provider
    environment value arriving from a config file/env that is not exactly
-   a known environment is a boot error, never silently live. **Pending**
-   — today anything not exactly `'sandbox'` selects Paddle live. (In
-   typed TypeScript a typo does not compile; the risk arrives with
-   config-file loading, so validation lands with or before it.)
+   a known environment is a boot error, never silently live.
+   **Graduated 2026-12-31** for Paddle: `createPaddleProvider`
+   requires explicit `'sandbox' | 'live'`; typo/omitted throw at
+   construction (tests/commerce-paddle.test.ts).
 9. **Money-path tolerance is policy.** Purchase amount verification
    carries an explicit `amountToleranceMinor` policy field (shipped
    default is a human call), so a coupon/discount/tax-exclusive price is
