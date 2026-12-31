@@ -82,9 +82,14 @@ describe('pending: the gate belongs to the protocol (deployment.design §3, §7)
   test('SDEP core enforces the practice gate: direct PROMOTE via the plane without practice is refused', async () => {
     const app = createDeploymentApp({ authToken: TOKEN });
     const up = await app.manager.uploadPackage(await samplePackage('v1'));
-    // Bypass the manager entirely and speak SDEP to the plane. Today
-    // PROMOTE has no preconditions, so this succeeds without any
-    // practice performance — the gate is a manager convention only.
+    // Bypass the manager entirely and speak SDEP to the plane.
+    // Amended 2026-12-30 (sdep-canonical.design.md #5): the desired
+    // truth is not a magic gate in an unconfigured plane — it is the
+    // manager wiring options.promoteGuard by default, so its plane
+    // enforces the same practice rules as manager.promote(). Until
+    // that wiring lands this still succeeds without any practice
+    // performance and the test fails, as a pending truth must. When
+    // it passes, it graduates to tests/sdep-deployment-proof.test.ts.
     await expect(
       app.plane.execute(
         parseSdepStatement(`PROMOTE /api/*${up.sdepVersion} TO LIVE FLOW IMMEDIATE;`),
