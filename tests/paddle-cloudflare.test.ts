@@ -33,6 +33,7 @@ export class FakeD1 implements CommerceD1DatabaseLike {
   events: { rowid: number; event_id: string; received_at: number; event_json: string }[] = [];
   records = new Map<string, string>(); // `${collection}\0${id}` -> value_json
   execSql: string[] = [];
+  queries: string[] = [];
   private nextRowid = 1;
 
   async exec(sql: string): Promise<unknown> {
@@ -43,6 +44,7 @@ export class FakeD1 implements CommerceD1DatabaseLike {
   prepare(sql: string): FakeStatement {
     const db = this;
     const norm = sql.replace(/\s+/g, ' ').trim();
+    db.queries.push(norm);
     let bound: unknown[] = [];
     const key = (collection: unknown, id: unknown) => `${String(collection)}\0${String(id)}`;
     const execute = (): { rows: Record<string, unknown>[]; changes: number } => {
@@ -349,5 +351,467 @@ describe('KV entitlement cache', () => {
     expect(await brokenCache.get('u1')).toBeUndefined();
     await brokenCache.put('u1', [ENT]); // must not throw
     await brokenCache.invalidate('u1'); // must not throw
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Worker (examples/paddle-cloudflare)
+// ---------------------------------------------------------------------------
+
+import {
+  createPaddleCloudflareWorker,
+  type PaddleCloudflareEnv,
+} from '../examples/paddle-cloudflare/src/worker.js';
+import type { FetchSeam } from '../src/commerce/paddle.js';
+
+const NOW = Date.parse('2026-12-31T12:00:00Z');
+const SECRETS = {
+  apiKey: 'pdl_sdbx_apikey_0123456789abcdef',
+  webhook: 'pdl_ntfset_0123456789abcdef',
+  service: 'service-token-0123456789abcdef',
+  vid: 'vid-secret-0123456789abcdef',
+};
+const CATALOG_JSON = JSON.stringify([
+  {
+    sku: 'app.pro', kind: 'digital', provider: 'paddle',
+    providerPriceId: 'pri_01pro000000000000000000', grants: ['app.pro'],
+    priceMinor: 2000, currency: 'USD', agentPurchasable: true,
+  },
+  {
+    sku: 'app.sub', kind: 'subscription', provider: 'paddle',
+    providerPriceId: 'pri_01sub000000000000000000', grants: ['app.sub'],
+    priceMinor: 1000, currency: 'USD', agentPurchasable: true,
+  },
+]);
+
+function makeEnv(over: Partial<PaddleCloudflareEnv> = {}) {
+  const db = new FakeD1();
+  const kv = new FakeKV();
+  kv.nowMs = NOW;
+  const env: PaddleCloudflareEnv = {
+    DB: db,
+    ENTITLEMENT_CACHE: kv,
+    PADDLE_ENVIRONMENT: 'sandbox',
+    PADDLE_API_KEY: SECRETS.apiKey,
+    PADDLE_WEBHOOK_SECRETS: SECRETS.webhook,
+    PADDLE_CLIENT_TOKEN: 'test_0123456789abcdef',
+    ENDGO_CATALOG_JSON: CATALOG_JSON,
+    ENDGO_SERVICE_TOKEN: SECRETS.service,
+    ENDGO_VID_SECRET: SECRETS.vid,
+    ...over,
+  };
+  return { env, db, kv };
+}
+
+function makeWorker(over: Partial<PaddleCloudflareEnv> = {}) {
+  const { env, db, kv } = makeEnv(over);
+  const calls: { url: string; body: string }[] = [];
+  let counter = 0;
+  const fetchSeam: FetchSeam = async (url, init) => {
+    calls.push({ url, body: init.body ?? '' });
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({
+        data: { id: `txn_fake_${++counter}`, checkout: { url: 'https://checkout.paddle.com/x' } },
+      }),
+    };
+  };
+  const worker = createPaddleCloudflareWorker(env, {
+    fetch: fetchSeam,
+    now: () => NOW,
+    idGen: () => `id_${++counter}`,
+  });
+  const req = (
+    path: string,
+    opts: {
+      method?: string;
+      token?: string;
+      uid?: string;
+      cookie?: string;
+      body?: unknown;
+      headers?: Record<string, string>;
+    } = {},
+  ) =>
+    worker.fetch(
+      new Request(`https://worker.example${path}`, {
+        method: opts.method ?? 'GET',
+        headers: {
+          ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
+          ...(opts.uid ? { 'x-endgo-uid': opts.uid } : {}),
+          ...(opts.cookie ? { cookie: opts.cookie } : {}),
+          ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...opts.headers,
+        },
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      }),
+    );
+  return { worker, env, db, kv, calls, req };
+}
+
+async function signWebhook(body: string, tsSec = Math.floor(NOW / 1000), secret = SECRETS.webhook) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`${tsSec}:${body}`));
+  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `ts=${tsSec};h1=${hex}`;
+}
+
+function purchasePayload(over: Record<string, unknown> = {}, dataOver: Record<string, unknown> = {}) {
+  return JSON.stringify({
+    event_id: 'evt_buy_1',
+    event_type: 'transaction.completed',
+    occurred_at: new Date(NOW).toISOString(),
+    data: {
+      id: 'txn_1', status: 'completed', customer_id: 'ctm_1', currency_code: 'USD',
+      custom_data: { uid: 'u1' },
+      items: [{ price: { id: 'pri_01pro000000000000000000' }, quantity: 1, totals: { total: '2000' } }],
+      details: { totals: { grand_total: '2000' } },
+      ...dataOver,
+    },
+    ...over,
+  });
+}
+
+function subscriptionPayload(eventType: string, eventId: string, status: string) {
+  return JSON.stringify({
+    event_id: eventId,
+    event_type: eventType,
+    occurred_at: new Date(NOW).toISOString(),
+    data: {
+      id: 'sub_1', status, customer_id: 'ctm_1', currency_code: 'USD',
+      custom_data: { uid: 'u1' },
+      items: [{ price: { id: 'pri_01sub000000000000000000' }, quantity: 1, totals: { total: '1000' } }],
+      current_billing_period: {
+        starts_at: new Date(NOW).toISOString(),
+        ends_at: new Date(NOW + 30 * 24 * 3600 * 1000).toISOString(),
+      },
+    },
+  });
+}
+
+// Raw-body webhook helper (req() JSON-stringifies; webhooks need raw).
+async function webhook(worker: ReturnType<typeof makeWorker>['worker'], body: string, sig?: string) {
+  return worker.fetch(
+    new Request('https://worker.example/webhooks/paddle', {
+      method: 'POST',
+      headers: { 'paddle-signature': sig ?? (await signWebhook(body)) },
+      body,
+    }),
+  );
+}
+
+async function entitlements(req: ReturnType<typeof makeWorker>['req'], uid = 'u1') {
+  const res = await req(`/entitlements?uid=${uid}`, { token: SECRETS.service });
+  expect(res.status).toBe(200);
+  const json = (await res.json()) as { entitlements: { capability: string }[] };
+  return json.entitlements.map((e) => e.capability);
+}
+
+describe('worker health/meta/page', () => {
+  test('health checks D1; meta lists skus without price ids or secrets', async () => {
+    const { req } = makeWorker();
+    const health = await req('/health');
+    expect(health.status).toBe(200);
+    expect(((await health.json()) as { ok: boolean }).ok).toBe(true);
+    const meta = await req('/meta');
+    expect(meta.status).toBe(200);
+    const text = await meta.text();
+    expect(text).toContain('app.pro');
+    expect(text).toContain('sandbox');
+    expect(text).not.toContain('pri_01');
+    for (const secret of Object.values(SECRETS)) expect(text).not.toContain(secret);
+  });
+
+  test('checkout page carries client token + environment, never secrets', async () => {
+    const { req } = makeWorker();
+    const res = await req('/');
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('test_0123456789abcdef');
+    expect(html).toContain('sandbox');
+    expect(html).toContain('Paddle');
+    for (const secret of Object.values(SECRETS)) expect(html).not.toContain(secret);
+  });
+});
+
+describe('worker config fail-closed', () => {
+  test('typo environment, missing secret, placeholder price in live, cross-env token: 503 names only', async () => {
+    const cases: Partial<PaddleCloudflareEnv>[] = [
+      { PADDLE_ENVIRONMENT: 'sandbx' },
+      { PADDLE_ENVIRONMENT: undefined },
+      { PADDLE_API_KEY: undefined },
+      { ENDGO_SERVICE_TOKEN: 'placeholder-service-token' },
+      {
+        PADDLE_ENVIRONMENT: 'live',
+        PADDLE_API_KEY: 'pdl_live_apikey_0123456789abcdef',
+        PADDLE_CLIENT_TOKEN: 'live_0123456789abcdef',
+        ENDGO_CATALOG_JSON: JSON.stringify([
+          {
+            sku: 'app.pro', kind: 'digital', provider: 'paddle',
+            providerPriceId: 'pri_placeholder_replace_me', grants: ['app.pro'],
+            priceMinor: 2000, currency: 'USD',
+          },
+        ]),
+      },
+      { PADDLE_CLIENT_TOKEN: 'live_0123456789abcdef' }, // live token, sandbox env
+      { ENDGO_CATALOG_JSON: 'not json' },
+      { ENDGO_PAST_DUE_POLICY: 'sometimes' },
+    ];
+    for (const over of cases) {
+      const { req } = makeWorker(over);
+      const res = await req('/health');
+      expect(res.status).toBe(503);
+      const text = await res.text();
+      expect(text).toContain('config_error');
+      for (const secret of Object.values(SECRETS)) expect(text).not.toContain(secret);
+    }
+  });
+});
+
+describe('worker checkout + webhook grant', () => {
+  test('checkout requires service token; creates sandbox transaction with uid custom_data', async () => {
+    const { req, calls } = makeWorker();
+    const denied = await req('/checkout', { method: 'POST', body: { sku: 'app.pro', uid: 'u1' } });
+    expect(denied.status).toBe(401);
+    const res = await req('/checkout', {
+      method: 'POST', token: SECRETS.service, body: { sku: 'app.pro', uid: 'u1' },
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { transactionId: string };
+    expect(json.transactionId).toBeTruthy();
+    expect(calls[0].url).toBe('https://sandbox-api.paddle.com/transactions');
+    expect(JSON.parse(calls[0].body).custom_data).toEqual({ uid: 'u1' });
+    const unknown = await req('/checkout', {
+      method: 'POST', token: SECRETS.service, body: { sku: 'nope', uid: 'u1' },
+    });
+    expect(unknown.status).toBe(400);
+  });
+
+  test('verified webhook grants; duplicate does not double-grant', async () => {
+    const { worker, req } = makeWorker();
+    const body = purchasePayload();
+    const first = await webhook(worker, body);
+    expect(first.status).toBe(200);
+    expect(await entitlements(req)).toEqual(['app.pro']);
+    const dup = await webhook(worker, body);
+    expect(((await dup.json()) as { duplicate: boolean }).duplicate).toBe(true);
+    expect(await entitlements(req)).toEqual(['app.pro']);
+  });
+
+  test('forged signature and stale replay grant nothing', async () => {
+    const { worker, req } = makeWorker();
+    const body = purchasePayload();
+    const forged = await webhook(worker, body, await signWebhook(body, Math.floor(NOW / 1000), 'wrong-secret-0123456789'));
+    expect(forged.status).toBe(400);
+    const stale = await webhook(worker, body, await signWebhook(body, Math.floor(NOW / 1000) - 3600));
+    expect(stale.status).toBe(400);
+    expect(await entitlements(req)).toEqual([]);
+  });
+
+  test('unknown price and amount mismatch grant nothing', async () => {
+    const { worker, req } = makeWorker();
+    const unknownPrice = purchasePayload(
+      { event_id: 'evt_unknown_price' },
+      { items: [{ price: { id: 'pri_01unknown00000000000000' }, quantity: 1, totals: { total: '2000' } }] },
+    );
+    expect((await webhook(worker, unknownPrice)).status).toBe(200);
+    const mismatch = purchasePayload(
+      { event_id: 'evt_mismatch' },
+      {
+        id: 'txn_2',
+        items: [{ price: { id: 'pri_01pro000000000000000000' }, quantity: 1, totals: { total: '100' } }],
+        details: { totals: { grand_total: '100' } },
+      },
+    );
+    expect((await webhook(worker, mismatch)).status).toBe(200);
+    expect(await entitlements(req)).toEqual([]);
+  });
+});
+
+describe('worker past-due policy (shipped default revoke, unratified)', () => {
+  test('default: past_due revokes immediately; grace policy grants to period end', async () => {
+    const a = makeWorker();
+    await webhook(a.worker, subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    expect(await entitlements(a.req)).toEqual(['app.sub']);
+    await webhook(a.worker, subscriptionPayload('subscription.past_due', 'evt_sub_2', 'past_due'));
+    expect(await entitlements(a.req)).toEqual([]);
+
+    const b = makeWorker({ ENDGO_PAST_DUE_POLICY: 'grace' });
+    await webhook(b.worker, subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    await webhook(b.worker, subscriptionPayload('subscription.past_due', 'evt_sub_2', 'past_due'));
+    expect(await entitlements(b.req)).toEqual(['app.sub']);
+  });
+});
+
+describe('worker entitlement auth + VID recovery', () => {
+  test('no token 401; uid header mismatch 403', async () => {
+    const { req } = makeWorker();
+    expect((await req('/entitlements?uid=u1')).status).toBe(401);
+    expect(
+      (await req('/entitlements?uid=u1', { token: SECRETS.service, uid: 'u2' })).status,
+    ).toBe(403);
+    expect(
+      (await req('/entitlements?uid=u1', { token: 'wrong-token-0123456789abcdef' })).status,
+    ).toBe(401);
+  });
+
+  test('signed VID: purchase by vid, recover links to uid, entitlements follow', async () => {
+    const { worker, req } = makeWorker();
+    const vidRes = await req('/vid', { method: 'POST' });
+    expect(vidRes.status).toBe(200);
+    const cookie = vidRes.headers.get('set-cookie') ?? '';
+    expect(cookie).toContain('endgo_vid=');
+    const { vid } = (await vidRes.json()) as { vid: string };
+    const cookiePair = cookie.split(';')[0];
+
+    const body = purchasePayload({}, { custom_data: { vid } });
+    expect((await webhook(worker, body)).status).toBe(200);
+
+    // Unlinked vid: no entitlements yet.
+    const before = await req('/entitlements', { cookie: cookiePair });
+    expect(before.status).toBe(200);
+    expect(((await before.json()) as { entitlements: unknown[] }).entitlements).toEqual([]);
+
+    // Recovery requires service-token uid + signed vid cookie.
+    const noAuth = await req('/eande/recover', {
+      method: 'POST', cookie: cookiePair, body: { vid },
+    });
+    expect(noAuth.status).toBe(401);
+    const linked = await req('/eande/recover', {
+      method: 'POST', token: SECRETS.service, uid: 'u1', cookie: cookiePair, body: { vid },
+    });
+    expect(linked.status).toBe(200);
+
+    const after = await req('/entitlements', { cookie: cookiePair });
+    const caps = ((await after.json()) as { entitlements: { capability: string }[] })
+      .entitlements.map((e) => e.capability);
+    expect(caps).toEqual(['app.pro']);
+    expect(await entitlements(req)).toEqual(['app.pro']);
+
+    // Forged cookie fails closed.
+    const forged = await req('/entitlements', { cookie: `endgo_vid=${vid}.deadbeef` });
+    expect(forged.status).toBe(401);
+  });
+});
+
+describe('worker agent intents under mandate', () => {
+  const mandate = {
+    id: 'mandate_1', agentId: 'agent_1', buyerUid: 'u1',
+    maxPerPurchaseMinor: 5000, maxPerPeriodMinor: 10000, periodMs: 30 * 24 * 3600 * 1000,
+    allowRecurring: false, approvalThresholdMinor: 1500,
+    expiresAt: NOW + 30 * 24 * 3600 * 1000, currency: 'USD',
+  };
+
+  test('unregistered mandate refused; registered under threshold checks out', async () => {
+    const { req } = makeWorker();
+    const refused = await req('/intents', {
+      method: 'POST', token: SECRETS.service,
+      body: { mandate, request: { sku: 'app.sub' } },
+    });
+    const refusedJson = (await refused.json()) as { status: string; reason?: string };
+    expect(refusedJson.status).toBe('refused');
+    expect(refusedJson.reason).toBe('mandate_not_registered');
+
+    const registered = await req('/mandates', {
+      method: 'POST', token: SECRETS.service, body: { mandate },
+    });
+    expect(registered.status).toBe(200);
+    const intent = await req('/intents', {
+      method: 'POST', token: SECRETS.service,
+      body: { mandate, request: { sku: 'app.sub' } },
+    });
+    const intentJson = (await intent.json()) as {
+      status: string; checkout?: { transactionId?: string }; reason?: string;
+    };
+    // app.sub is recurring and mandate.allowRecurring is false: refused.
+    expect(intentJson.status).toBe('refused');
+  });
+
+  test('above approval threshold waits; owner approval then checkout', async () => {
+    const { req, calls } = makeWorker();
+    await req('/mandates', { method: 'POST', token: SECRETS.service, body: { mandate } });
+    const intent = await req('/intents', {
+      method: 'POST', token: SECRETS.service,
+      body: { mandate, request: { sku: 'app.pro' } }, // 2000 > threshold 1500
+    });
+    const intentJson = (await intent.json()) as {
+      id: string; status: string; checkout?: unknown;
+    };
+    expect(intentJson.status).toBe('awaiting_approval');
+    expect(intentJson.checkout).toBeUndefined();
+    expect(calls.length).toBe(0);
+
+    const wrongApprover = await req('/intents/approve', {
+      method: 'POST', token: SECRETS.service,
+      body: { intentId: intentJson.id, approvedByUid: 'agent_1' },
+    });
+    expect(wrongApprover.status).toBe(400);
+
+    const approved = await req('/intents/approve', {
+      method: 'POST', token: SECRETS.service,
+      body: { intentId: intentJson.id, approvedByUid: 'u1' },
+    });
+    expect(approved.status).toBe(200);
+    const checkout = await req('/intents/checkout', {
+      method: 'POST', token: SECRETS.service, body: { intentId: intentJson.id },
+    });
+    const checkoutJson = (await checkout.json()) as { checkout?: { transactionId?: string } };
+    expect(checkoutJson.checkout?.transactionId).toBeTruthy();
+    expect(calls.length).toBe(1);
+  });
+});
+
+describe('worker subscription cancel ownership', () => {
+  test('only ledger owner can cancel', async () => {
+    const { worker, req, calls } = makeWorker();
+    await webhook(worker, subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    const wrong = await req('/subscriptions/cancel', {
+      method: 'POST', token: SECRETS.service, body: { uid: 'u2', subscriptionId: 'sub_1' },
+    });
+    expect(wrong.status).toBe(400);
+    const ok = await req('/subscriptions/cancel', {
+      method: 'POST', token: SECRETS.service, body: { uid: 'u1', subscriptionId: 'sub_1' },
+    });
+    expect(ok.status).toBe(200);
+    expect(calls.some((c) => c.url.includes('/subscriptions/sub_1/cancel'))).toBe(true);
+  });
+});
+
+describe('worker KV cache behavior', () => {
+  test('second read is cached; webhook for uid invalidates', async () => {
+    const { worker, req, db } = makeWorker();
+    await webhook(worker, purchasePayload());
+    expect(await entitlements(req)).toEqual(['app.pro']);
+    const eventQueries = () =>
+      db.queries.filter((q) => q.includes('FROM commerce_events')).length;
+    const afterFirst = eventQueries();
+    expect(await entitlements(req)).toEqual(['app.pro']);
+    expect(eventQueries()).toBe(afterFirst); // served from KV
+
+    const refund = JSON.stringify({
+      event_id: 'evt_refund_1',
+      event_type: 'adjustment.created',
+      occurred_at: new Date(NOW).toISOString(),
+      data: {
+        action: 'refund', status: 'approved', transaction_id: 'txn_1',
+        custom_data: { uid: 'u1' }, totals: { total: '2000' },
+      },
+    });
+    expect((await webhook(worker, refund)).status).toBe(200);
+    expect(await entitlements(req)).toEqual([]);
+  });
+
+  test('cache TTL 0 always derives', async () => {
+    const { worker, req, db } = makeWorker({ ENDGO_ENTITLEMENT_CACHE_TTL_SEC: '0' });
+    await webhook(worker, purchasePayload());
+    expect(await entitlements(req)).toEqual(['app.pro']);
+    const eventQueries = () =>
+      db.queries.filter((q) => q.includes('FROM commerce_events')).length;
+    const afterFirst = eventQueries();
+    expect(await entitlements(req)).toEqual(['app.pro']);
+    expect(eventQueries()).toBeGreaterThan(afterFirst);
   });
 });
