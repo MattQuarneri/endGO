@@ -190,7 +190,11 @@ those above SDEP's seams (`registerHandler`, STAGE dispatch,
 `execute(parseSdepStatement(...))`, ROLLBACK) and wires its gate
 into the plane (`options.promoteGuard` + policy
 `deploy.allowToLive=false`, `dispatch.stageHeader='deny'`), so
-direct statements through the manager's plane obey the same rules.
+direct statements through the manager's plane obey the same gate
+rules — but a direct PROMOTE/ROUTE/ROLLBACK that passes does not
+update the manager's `liveDigest`/`previousLiveDigest`/ledger, so
+`status()`, auto-rollback, and the big-hook target go stale.
+Drive LIVE changes through the manager, not the plane directly.
 Package code receives host `{endGO, defineEndpoint, sdep}` — a
 package can mount its own SDEP control plane (SDEP deploying SDEP;
 see tests/sdep-deployment-proof.test.ts). Upload registers the handler under

@@ -479,6 +479,57 @@ describe('SDEP audit fixes: artifact digest, retention, audit', () => {
     expect((meta.data.flow as any).previous_version).toBeUndefined();
   });
 
+  test('DROP of a rolled-from (fromRoutes) version refused mid-ROLLED, env and whole-version', async () => {
+    const h = harness();
+    bind(h);
+    await h.exec(deploy(V1));
+    h.advance(60_000);
+    await h.exec(deploy(V2, 'LIVE', 'ROLLED(STEP 20%, INTERVAL 5m)'));
+    // Repro 1: DROP IN LIVE must not silently resurrect on the next tick.
+    await expect(h.exec('DROP /svc@2026-12-12T08:50:00Z IN LIVE;')).rejects.toMatchObject({
+      code: 'CONFLICT_ACTIVE_ROLLOUT',
+    });
+    // Repro 2: DROP entirely must not leave routes to a deleted version.
+    await expect(h.exec('DROP /svc@2026-12-12T08:50:00Z;')).rejects.toMatchObject({
+      code: 'CONFLICT_ACTIVE_ROLLOUT',
+    });
+    h.advance(25 * 60_000);
+    await h.plane.tick(); // rollout completes; v1 legitimately becomes PREVIOUS
+    const meta = await h.exec('META FLOW FOR /svc IN LIVE;');
+    expect((meta.data.flow as any).routes).toEqual([{ version: '@2026-12-12T08:51:00Z', weight: 100 }]);
+    expect((meta.data.flow as any).previous_version).toBe('@2026-12-12T08:50:00Z');
+    const res = await h.sdep.dispatch(new Request('https://x/svc'));
+    expect(await res.text()).toBe('v2');
+    // After the transition resolves, DROP works and clears PREVIOUS.
+    await h.exec('DROP /svc@2026-12-12T08:50:00Z IN LIVE;');
+    const meta2 = await h.exec('META FLOW FOR /svc IN LIVE;');
+    expect((meta2.data.flow as any).previous_version).toBeUndefined();
+  });
+
+  test('retention protects fromRoutes versions whose rolled weight rounded to 0', async () => {
+    const h = harness({ policy: { retention: { keepVersions: 3 } } });
+    bind(h);
+    h.plane.registerHandler('sha256:ddd', { signature: 'REQ_RES', handler: () => new Response('v4') });
+    await h.exec(deploy(V1)); // @08:50
+    h.advance(60_000);
+    await h.exec(deploy(V2, 'STAGE')); // @08:51
+    await h.exec(
+      'ROUTE /svc IN LIVE SPLIT @2026-12-12T08:50:00Z WEIGHT 1%, @2026-12-12T08:51:00Z WEIGHT 99% BY RANDOM;',
+    );
+    h.advance(60_000);
+    // STEP 99: v1's rolled weight rounds to 0 and leaves routes, but it is
+    // still in fromRoutes (the breach-restore target).
+    await h.exec(deploy(V3, 'LIVE', 'ROLLED(STEP 99%, INTERVAL 5m)')); // @08:52
+    let meta = await h.exec('META FLOW FOR /svc IN LIVE;');
+    expect((meta.data.flow as any).routes.map((r: any) => r.version)).not.toContain(
+      '@2026-12-12T08:50:00Z',
+    );
+    h.advance(60_000);
+    await h.exec(deploy('sha256:ddd', 'STAGE')); // @08:53; triggers prune to 3
+    meta = await h.exec('META FLOW FOR /svc IN LIVE;');
+    expect((meta.data.bindings as any[]).map((b) => b.version)).toContain('@2026-12-12T08:50:00Z');
+  });
+
   test('refusals audited; historyMaxEntries bounds history; store seam used', async () => {
     const store = new InMemorySdepStore();
     const h = harness({ store, policy: { retention: { historyMaxEntries: 3 } } });

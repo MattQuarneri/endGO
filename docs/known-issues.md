@@ -72,6 +72,8 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
     wire verb does not parse. (#26)
 22. META POLICY provenance: META CAPABILITIES reports effective
     policy values, not where each value came from. (#27)
+## Known issues without pending tests yet (SDEP canonical)
+
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
     `eventSink` run under the per-service lock and must not re-enter
     `plane.execute()` for the same service (deadlock; no timeout).
@@ -88,8 +90,6 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
 26. `ctx.invoke(routeKey, payload, {environment})` lets a handler in
     one environment invoke the other (STAGE code can call LIVE) with
     the caller's actor; no per-environment invoke policy yet.
-
-## Known issues without pending tests yet
 
 From the 2026-12-28 policy audit (~88 configurable / 62 hardcoded to
 externalize / 46 invariants / 15 doc-code disagreements); pending tests

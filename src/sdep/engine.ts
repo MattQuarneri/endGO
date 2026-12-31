@@ -964,7 +964,13 @@ export class SdepControlPlane {
       const env = svc.envs[environment];
       for (const route of env.routes) protectedVersions.add(route.version);
       if (env.previousVersion) protectedVersions.add(env.previousVersion);
-      if (env.transition) protectedVersions.add(env.transition.toVersion);
+      if (env.transition) {
+        protectedVersions.add(env.transition.toVersion);
+        // fromRoutes is the breach-restore target; a version whose rolled
+        // weight rounded to 0 is unrouted but must survive until the
+        // transition resolves.
+        for (const route of env.transition.fromRoutes) protectedVersions.add(route.version);
+      }
     }
     for (const version of [...svc.versions.keys()]) {
       if (svc.versions.size <= keep) break;
@@ -1220,6 +1226,23 @@ export class SdepControlPlane {
       throw new SdepError('VERSION_NOT_FOUND', `${stmt.service}${stmt.version} does not exist`);
     }
     const envs: SdepEnvironment[] = stmt.environment ? [stmt.environment] : ['STAGE', 'LIVE'];
+    if (stmt.version) {
+      // Refuse (shipped behavior) rather than scrub: a version in an active
+      // transition's fromRoutes is the breach-restore / PREVIOUS target, so
+      // dropping it mid-rollout would resurrect it on the next tick or leave
+      // routes pointing at a deleted version. DROP it after the transition
+      // resolves, or DROP the whole environment/service.
+      for (const environment of envs) {
+        const tr = svc.envs[environment].transition;
+        if (tr?.fromRoutes.some((r) => r.version === stmt.version)) {
+          throw new SdepError(
+            'CONFLICT_ACTIVE_ROLLOUT',
+            `${stmt.service}${stmt.version} is the rolled-from version of an active ${tr.kind} transition IN ${environment}; DROP refused until the transition resolves`,
+            { active_version: tr.toVersion, progress_pct: tr.progressPct },
+          );
+        }
+      }
+    }
     if (ifMatch !== undefined) {
       // Checked against the named environment, or LIVE for a whole-service drop.
       this.checkIfMatch(svc, stmt.environment ?? 'LIVE', ifMatch);

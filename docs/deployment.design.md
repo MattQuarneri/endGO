@@ -123,7 +123,10 @@ upload, no artifact fetching/unpacking/execution, and no
 persistence. (Update 2026-12-30, sdep-canonical slice: PROMOTE now
 has a `promoteGuard` precondition seam, DEPLOY-to-LIVE and the
 STAGE header are policy fields, and the manager wires all three —
-direct plane access no longer bypasses the gate.) A "deploy" binds
+direct plane access no longer bypasses the gate — though a direct
+PROMOTE/ROUTE/ROLLBACK that passes still desyncs the manager's
+liveDigest/previousLiveDigest/ledger; drive LIVE through the
+manager.) A "deploy" binds
 a SOURCE string to a handler host code already registered.
 
 So the example builds the missing deployment system *above* the

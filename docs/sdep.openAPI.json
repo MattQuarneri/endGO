@@ -52,7 +52,7 @@
             "name": "If-Match",
             "in": "header",
             "required": false,
-            "description": "Optimistic locking on DEPLOY, PROMOTE, ROUTE, and DROP: the flow-generation ETag from META FLOW / a prior mutation for the target (service, environment) \u2014 DROP without IN checks LIVE, DEPLOY of a new service checks generation \"0\". Stale values fail 412 STALE_FLOW_STATE. ROLLBACK always preempts and ignores If-Match; SUBSCRIBE/UNSUBSCRIBE have no flow state and ignore it.",
+            "description": "Optimistic locking on DEPLOY, PROMOTE, ROUTE, and DROP: the flow-generation ETag from META FLOW / a prior mutation for the target (service, environment) \u2014 DROP without IN checks LIVE, any If-Match on DEPLOY of a new service fails 412 — omit it. Stale values fail 412 STALE_FLOW_STATE. ROLLBACK always preempts and ignores If-Match; SUBSCRIBE/UNSUBSCRIBE have no flow state and ignore it.",
             "schema": {
               "type": "string"
             }
@@ -120,7 +120,7 @@
             "description": "Statement executed (or idempotent replay).",
             "headers": {
               "ETag": {
-                "description": "Flow generation for the affected (service, environment); returned on META and on DEPLOY/PROMOTE/ROUTE/ROLLBACK/DROP.",
+                "description": "Flow generation for the affected (service, environment); returned on META FLOW and on DEPLOY/PROMOTE/ROUTE/ROLLBACK/DROP (not on META CAPABILITIES).",
                 "schema": {
                   "type": "string"
                 }
