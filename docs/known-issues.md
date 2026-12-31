@@ -122,7 +122,7 @@ are added as each wave starts, docs → tests → code:
   doc's "every policy knob is explicit configuration" is not yet true.
 - **Hardcoded tail:** intent TTL 30 min, rolling-window spend semantics,
   disputed-buyer blocking, approval `== threshold` semantics, USD
-  fallback, no global quantity cap, refund reservation never expires on
+  fallback, refund reservation never expires on
   provider error, consent category set + legacy personalization←tracking
   fallback, offer scoring weights, claim token size, beta capabilities
   satisfy requirements without opt-in, META CAPABILITIES exposes binding
@@ -142,7 +142,18 @@ are added as each wave starts, docs → tests → code:
   `endgo/commerce/cloudflare`, fake-double tested, live-unverified —
   truth 28), MCP projection / unified-event emission / Guard dispute
   wiring designed not built. KV cache staleness is TTL-bounded
-  (60s shipped default, unratified; 0 disables).
+  (60s shipped default, 3600s ceiling, unratified; 0 disables);
+  webhook invalidation is ledger-resolved (adjustment/lifecycle
+  payloads may carry no custom_data). Worker gaps from the
+  2026-12-31 adversarial review: anonymous VID/usage ingest has no
+  rate limit (per-VID bounded, VID count unbounded — Cloudflare rate
+  limiting/WAF is the deployment guard); cross-isolate concurrent
+  intents fail closed but can refuse each other (no D1 CAS spend
+  reservation yet); sandbox catalog/webhook-secret values carry no
+  environment marker, so a partial sandbox→live swap is undetectable
+  from values alone; subscription-state events missing
+  `occurred_at` sort before timed events and cannot revoke a timed
+  activation.
 
 ## Shipped defaults awaiting ratification
 
@@ -151,7 +162,8 @@ value (they become policy fields; see policy.design.md §5): past-due
 immediate revoke, agent mandate + approval-above-threshold, refund
 window, connection open/close 10s and idle 300s timeouts and caps,
 `requireRegisteredMandate` permissive default, amount tolerance zero.
-Paddle-Cloudflare Worker: entitlement cache TTL 60s,
+Paddle-Cloudflare Worker: entitlement cache TTL 60s (ceiling 3600s),
+default max quantity per order 100 absent a catalog cap,
 `requireRegisteredMandate: true`, VID cookie 400 days, service-token
 uid assertion shape. Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
 §7): practice `minRequests 6`, `maxErrorRate 0`, `maxP95Ms 1000`,

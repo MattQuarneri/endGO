@@ -25,6 +25,7 @@ import { endGO } from '../../../src/index.js';
 import {
   CommerceError,
   createCommerce,
+  DEFAULT_MAX_QUANTITY_PER_ORDER,
   readBodyCapped,
   type AgentMandate,
   type CatalogItem,
@@ -33,12 +34,14 @@ import {
 } from '../../../src/commerce/index.js';
 import {
   createPaddleProvider,
+  normalizePaddleEvent,
   paddleWebhookHandler,
   type FetchSeam,
 } from '../../../src/commerce/paddle.js';
 import {
   createD1CommerceStore,
   createKvEntitlementCache,
+  MAX_ENTITLEMENT_CACHE_TTL_SEC,
   type CommerceD1DatabaseLike,
   type CommerceKVNamespaceLike,
   type EntitlementCache,
@@ -102,10 +105,14 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
 
   if (!usableSecret(env.PADDLE_API_KEY)) problems.push('PADDLE_API_KEY');
   else if (
-    (env.PADDLE_API_KEY.startsWith('pdl_sdbx_') && environment === 'live') ||
-    (env.PADDLE_API_KEY.startsWith('pdl_live_') && environment === 'sandbox')
+    (environment === 'sandbox' && !env.PADDLE_API_KEY.startsWith('pdl_sdbx_')) ||
+    (environment === 'live' && !env.PADDLE_API_KEY.startsWith('pdl_live_'))
   ) {
-    problems.push('PADDLE_API_KEY'); // cross-environment key
+    // The key prefix must positively match the environment: a
+    // prefix-less or cross-environment key is a config error, not a
+    // key that merely fails later at the Paddle API while webhooks
+    // keep granting.
+    problems.push('PADDLE_API_KEY');
   }
 
   const webhookSecrets = (env.PADDLE_WEBHOOK_SECRETS ?? '')
@@ -122,7 +129,7 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
     typeof clientToken !== 'string' ||
     PLACEHOLDER.test(clientToken) ||
     (environment === 'sandbox' || environment === 'live'
-      ? !clientToken.startsWith(expectedPrefix)
+      ? !new RegExp(`^${expectedPrefix}[A-Za-z0-9_-]{8,}$`).test(clientToken)
       : true)
   ) {
     problems.push('PADDLE_CLIENT_TOKEN');
@@ -130,11 +137,32 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
 
   let catalog: CatalogItem[] = [];
   try {
+    if ((env.ENDGO_CATALOG_JSON?.length ?? 0) > 64 * 1024) {
+      throw new Error('catalog JSON too large');
+    }
     const parsed: unknown = JSON.parse(env.ENDGO_CATALOG_JSON ?? '');
     if (!Array.isArray(parsed)) throw new Error('catalog must be a JSON array');
     catalog = parsed as CatalogItem[];
     // This Worker is the Paddle binding; other providers fail closed.
-    if (catalog.some((item) => !item || item.provider !== 'paddle')) {
+    // Unknown keys are config errors (a typo'd maxQuantityPerOrder
+    // must not silently drop the cap), and price bindings must be
+    // Paddle-shaped pri_ ids.
+    const CATALOG_KEYS = new Set([
+      'sku', 'kind', 'provider', 'providerPriceId', 'grants', 'priceMinor',
+      'currency', 'agentPurchasable', 'maxQuantityPerOrder', 'grantTtlMs',
+    ]);
+    if (
+      catalog.some(
+        (item) =>
+          !item ||
+          typeof item !== 'object' ||
+          Array.isArray(item) ||
+          item.provider !== 'paddle' ||
+          Object.keys(item).some((k) => !CATALOG_KEYS.has(k)) ||
+          typeof item.providerPriceId !== 'string' ||
+          !/^pri_[A-Za-z0-9][A-Za-z0-9_-]{7,}$/.test(item.providerPriceId),
+      )
+    ) {
       problems.push('ENDGO_CATALOG_JSON');
     }
   } catch {
@@ -143,6 +171,26 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
 
   if (!usableSecret(env.ENDGO_SERVICE_TOKEN)) problems.push('ENDGO_SERVICE_TOKEN');
   if (!usableSecret(env.ENDGO_VID_SECRET)) problems.push('ENDGO_VID_SECRET');
+  // Secrets must be distinct: one value serving as service token,
+  // VID HMAC key, webhook secret, and/or API key collapses every
+  // trust boundary into a single compromise.
+  const namedSecrets: [string, string | undefined][] = [
+    ['PADDLE_API_KEY', env.PADDLE_API_KEY],
+    ['ENDGO_SERVICE_TOKEN', env.ENDGO_SERVICE_TOKEN],
+    ['ENDGO_VID_SECRET', env.ENDGO_VID_SECRET],
+    ...webhookSecrets.map((s): [string, string] => ['PADDLE_WEBHOOK_SECRETS', s]),
+  ];
+  for (let i = 0; i < namedSecrets.length; i++) {
+    for (let j = i + 1; j < namedSecrets.length; j++) {
+      if (
+        namedSecrets[i][1] &&
+        namedSecrets[i][1] === namedSecrets[j][1] &&
+        namedSecrets[i][0] !== namedSecrets[j][0]
+      ) {
+        problems.push(namedSecrets[j][0]);
+      }
+    }
+  }
   if (!env.DB || typeof env.DB.prepare !== 'function') problems.push('DB');
   if (
     env.ENTITLEMENT_CACHE !== undefined &&
@@ -159,8 +207,14 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
   let cacheTtlSec = 60;
   if (env.ENDGO_ENTITLEMENT_CACHE_TTL_SEC !== undefined) {
     const parsed = Number(env.ENDGO_ENTITLEMENT_CACHE_TTL_SEC);
-    // 0 disables; KV's minimum expirationTtl is 60.
-    if (!Number.isInteger(parsed) || parsed < 0 || (parsed > 0 && parsed < 60)) {
+    // 0 disables; KV's minimum expirationTtl is 60; the ceiling keeps
+    // a config typo from delaying revocation by years.
+    if (
+      !Number.isInteger(parsed) ||
+      parsed < 0 ||
+      (parsed > 0 && parsed < 60) ||
+      parsed > MAX_ENTITLEMENT_CACHE_TTL_SEC
+    ) {
       problems.push('ENDGO_ENTITLEMENT_CACHE_TTL_SEC');
     } else {
       cacheTtlSec = parsed;
@@ -255,10 +309,110 @@ function escapeHtml(value: string): string {
 // Worker factory
 // ---------------------------------------------------------------------------
 
+interface ComposedWorker {
+  app: InstanceType<typeof endGO>;
+  cache?: EntitlementCache;
+  assertedUid: (req: Request) => string | undefined;
+  fingerprint: string;
+  db: unknown;
+  kv: unknown;
+}
+
+const DEFAULT_DEPS: PaddleCloudflareDeps = {};
+
+/**
+ * Composition cache, keyed by env identity + deps identity.
+ *
+ * Config is still parsed (and fail-closed checked) on every request,
+ * but the composed commerce/EandE/app are reused while the config
+ * fingerprint and bindings are unchanged. This matters for safety,
+ * not just speed: commerce/EandE serialize mandate, intent, claim,
+ * and usage mutations with in-process mutexes, and recomposing per
+ * request silently discarded that serialization within the isolate
+ * (concurrent intents both evaluated against the same pre-spend
+ * snapshot and then both refused at checkout re-evaluation — the
+ * period cap held, but legitimate concurrent intents destroyed each
+ * other). Cross-isolate concurrency still rests on the D1 atomic
+ * primitives (append/insert-if-absent/CAS), which fail closed.
+ */
+const composedByEnv = new WeakMap<object, WeakMap<object, ComposedWorker>>();
+
+/** Sensitive responses are never stored by any cache. */
+function withNoStore(response: Response): Response {
+  try {
+    response.headers.set('cache-control', 'no-store');
+    if (!response.headers.has('x-content-type-options')) {
+      response.headers.set('x-content-type-options', 'nosniff');
+    }
+    if (!response.headers.has('referrer-policy')) {
+      response.headers.set('referrer-policy', 'no-referrer');
+    }
+  } catch {
+    // Immutable headers: return the response as-is.
+  }
+  return response;
+}
+
 export function createPaddleCloudflareWorker(
   env: PaddleCloudflareEnv,
-  deps: PaddleCloudflareDeps = {},
+  deps: PaddleCloudflareDeps = DEFAULT_DEPS,
 ): { fetch: (request: Request) => Promise<Response> } {
+  const fetch = async (request: Request): Promise<Response> => {
+    const parsed = parseConfig(env);
+    if ('problems' in parsed) {
+      return withNoStore(json(503, { error: 'config_error', missing: parsed.problems }));
+    }
+    const config = parsed.config;
+    const fingerprint = JSON.stringify(config);
+    const cacheable = typeof env === 'object' && env !== null;
+    let byDeps = cacheable ? composedByEnv.get(env) : undefined;
+    let composed = byDeps?.get(deps);
+    if (
+      !composed ||
+      composed.fingerprint !== fingerprint ||
+      composed.db !== env.DB ||
+      composed.kv !== env.ENTITLEMENT_CACHE
+    ) {
+      try {
+        composed = composeWorker(env, config, deps, fingerprint);
+      } catch (error) {
+        if (error instanceof CommerceError) {
+          // Catalog/config shape errors name the var, never its values.
+          return withNoStore(json(503, { error: 'config_error', missing: ['ENDGO_CATALOG_JSON'] }));
+        }
+        return withNoStore(json(500, { error: 'internal' }));
+      }
+      if (cacheable) {
+        if (!byDeps) {
+          byDeps = new WeakMap();
+          composedByEnv.set(env, byDeps);
+        }
+        byDeps.set(deps, composed);
+      }
+    }
+    try {
+      const response = await composed.app.fetch(request);
+      // Recovery linking / refund requests change derived entitlements:
+      // drop the acting uid's cache entry after the handler completes.
+      const path = new URL(request.url).pathname;
+      if (composed.cache && (path === '/eande/recover' || path === '/eande/refunds')) {
+        const uid = composed.assertedUid(request);
+        if (uid) await composed.cache.invalidate(uid);
+      }
+      return withNoStore(response);
+    } catch {
+      return withNoStore(json(500, { error: 'internal' }));
+    }
+  };
+  return Object.freeze({ fetch });
+}
+
+function composeWorker(
+  env: PaddleCloudflareEnv,
+  config: Config,
+  deps: PaddleCloudflareDeps,
+  fingerprint: string,
+): ComposedWorker {
   const now = deps.now ?? (() => Date.now());
   let counter = 0;
   const idGen =
@@ -267,136 +421,115 @@ export function createPaddleCloudflareWorker(
       const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
       return c?.randomUUID?.() ?? `id_${now()}_${++counter}`;
     });
+  const store = createD1CommerceStore(env.DB as CommerceD1DatabaseLike);
+  const provider = createPaddleProvider({
+    apiKey: config.apiKey,
+    environment: config.environment,
+    fetch: deps.fetch,
+  });
+  const commerce = createCommerce({
+    catalog: config.catalog, // placeholder price IDs fail here, fail closed
+    providers: { paddle: provider },
+    store,
+    policy: config.policy,
+    // Mandates change only via the service-token owner action.
+    requireRegisteredMandate: true,
+    now,
+    idGen,
+  });
+  const eande = createEandEService({ commerce, provider, now, idGen });
+  const cache: EntitlementCache | undefined = env.ENTITLEMENT_CACHE
+    ? createKvEntitlementCache(env.ENTITLEMENT_CACHE, { ttlSec: config.cacheTtlSec, now })
+    : undefined;
 
-  const fetch = async (request: Request): Promise<Response> => {
-    const parsed = parseConfig(env);
-    if ('problems' in parsed) {
-      return json(503, { error: 'config_error', missing: parsed.problems });
-    }
-    const config = parsed.config;
+  const serviceAuthed = (req: Request): boolean => {
+    const header = req.headers.get('authorization') ?? '';
+    const presented = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
+    return presented.length > 0 && constantTimeEqual(presented, config.serviceToken);
+  };
+  /** Service-token uid assertion; undefined when unauthenticated. */
+  const assertedUid = (req: Request): string | undefined => {
+    if (!serviceAuthed(req)) return undefined;
+    const uid = req.headers.get('x-endgo-uid');
+    return uid && uid.trim() !== '' ? uid : undefined;
+  };
+  const resolveUid = (ctx: { request: { raw: Request } }) => assertedUid(ctx.request.raw);
+  const resolveVid = (ctx: { request: { raw: Request } }) =>
+    verifyVid(config.vidSecret, ctx.request.raw.headers.get('cookie'));
 
-    let commerce;
-    let store;
-    let provider;
-    let eande;
-    let cache: EntitlementCache | undefined;
-    try {
-      store = createD1CommerceStore(env.DB as CommerceD1DatabaseLike);
-      provider = createPaddleProvider({
-        apiKey: config.apiKey,
-        environment: config.environment,
-        fetch: deps.fetch,
-      });
-      commerce = createCommerce({
-        catalog: config.catalog, // placeholder price IDs fail here, fail closed
-        providers: { paddle: provider },
-        store,
-        policy: config.policy,
-        // Mandates change only via the service-token owner action.
-        requireRegisteredMandate: true,
-        now,
-        idGen,
-      });
-      eande = createEandEService({ commerce, provider, now, idGen });
-      cache = env.ENTITLEMENT_CACHE
-        ? createKvEntitlementCache(env.ENTITLEMENT_CACHE, { ttlSec: config.cacheTtlSec, now })
-        : undefined;
-    } catch (error) {
-      if (error instanceof CommerceError) {
-        // Catalog/config shape errors name the var, never its values.
-        return json(503, { error: 'config_error', missing: ['ENDGO_CATALOG_JSON'] });
+  const entitlementsFor = async (uid: string) => {
+    const cached = await cache?.get(uid);
+    if (cached) return cached;
+    const derived = await eande.entitlements(uid);
+    await cache?.put(uid, derived);
+    return derived;
+  };
+
+  const app = new endGO();
+
+  app.end('/health', {
+    GET: async () => {
+      try {
+        const row = await (env.DB as CommerceD1DatabaseLike)
+          .prepare('SELECT 1 AS ok')
+          .first<{ ok: number }>();
+        return row?.ok === 1
+          ? json(200, { ok: true, environment: config.environment })
+          : json(503, { ok: false, error: 'database_unavailable' });
+      } catch {
+        return json(503, { ok: false, error: 'database_unavailable' });
       }
-      return json(500, { error: 'internal' });
-    }
+    },
+  });
 
-    const serviceAuthed = (req: Request): boolean => {
-      const header = req.headers.get('authorization') ?? '';
-      const presented = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : '';
-      return presented.length > 0 && constantTimeEqual(presented, config.serviceToken);
-    };
-    /** Service-token uid assertion; undefined when unauthenticated. */
-    const assertedUid = (req: Request): string | undefined => {
-      if (!serviceAuthed(req)) return undefined;
-      const uid = req.headers.get('x-endgo-uid');
-      return uid && uid.trim() !== '' ? uid : undefined;
-    };
-    const resolveUid = (ctx: { request: { raw: Request } }) => assertedUid(ctx.request.raw);
-    const resolveVid = (ctx: { request: { raw: Request } }) =>
-      verifyVid(config.vidSecret, ctx.request.raw.headers.get('cookie'));
-
-    const entitlementsFor = async (uid: string) => {
-      const cached = await cache?.get(uid);
-      if (cached) return cached;
-      const derived = await eande.entitlements(uid);
-      await cache?.put(uid, derived);
-      return derived;
-    };
-
-    const app = new endGO();
-
-    app.end('/health', {
-      GET: async () => {
-        try {
-          const row = await (env.DB as CommerceD1DatabaseLike)
-            .prepare('SELECT 1 AS ok')
-            .first<{ ok: number }>();
-          return row?.ok === 1
-            ? json(200, { ok: true, environment: config.environment })
-            : json(503, { ok: false, error: 'database_unavailable' });
-        } catch {
-          return json(503, { ok: false, error: 'database_unavailable' });
-        }
-      },
-    });
-
-    app.end('/meta', {
-      GET: async () =>
-        json(200, {
-          name: 'endGO paddle-cloudflare',
-          environment: config.environment,
-          skus: commerce.catalog.items.map((item) => ({
-            sku: item.sku,
-            kind: item.kind,
-            grants: item.grants,
-            priceMinor: item.priceMinor,
-            currency: item.currency,
-          })),
-          policy: {
-            pastDue: config.pastDue,
-            entitlementCacheTtlSec: config.cacheTtlSec,
-            requireRegisteredMandate: true,
-            note: 'shipped defaults awaiting ratification, not decisions',
-          },
-          capabilities: [
-            'checkout', 'webhooks', 'entitlements', 'agent-intents',
-            'subscription-cancel', 'vid-recovery', 'eande',
-          ],
-        }),
-    });
-
-    app.end('/', {
-      GET: async () => {
-        // Publishable values only: client token, environment, price IDs
-        // Paddle.js needs. No secret ever reaches this page.
-        const items = commerce.catalog.items.map((item) => ({
+  app.end('/meta', {
+    GET: async () =>
+      json(200, {
+        name: 'endGO paddle-cloudflare',
+        environment: config.environment,
+        skus: commerce.catalog.items.map((item) => ({
           sku: item.sku,
-          priceId: item.providerPriceId,
+          kind: item.kind,
+          grants: item.grants,
           priceMinor: item.priceMinor,
           currency: item.currency,
-        }));
-        const boot = JSON.stringify({
-          environment: config.environment,
-          clientToken: config.clientToken,
-          items,
-        }).replaceAll('<', '\\u003c');
-        const buttons = items
-          .map(
-            (item) =>
-              `<button data-sku="${escapeHtml(item.sku)}">Buy ${escapeHtml(item.sku)} — ` +
-              `${(item.priceMinor / 100).toFixed(2)} ${escapeHtml(item.currency)}</button>`,
-          )
-          .join('\n');
-        const html = `<!doctype html>
+        })),
+        policy: {
+          pastDue: config.pastDue,
+          entitlementCacheTtlSec: config.cacheTtlSec,
+          requireRegisteredMandate: true,
+          note: 'shipped defaults awaiting ratification, not decisions',
+        },
+        capabilities: [
+          'checkout', 'webhooks', 'entitlements', 'agent-intents',
+          'subscription-cancel', 'vid-recovery', 'eande',
+        ],
+      }),
+  });
+
+  app.end('/', {
+    GET: async () => {
+      // Publishable values only: client token, environment, price IDs
+      // Paddle.js needs. No secret ever reaches this page.
+      const items = commerce.catalog.items.map((item) => ({
+        sku: item.sku,
+        priceId: item.providerPriceId,
+        priceMinor: item.priceMinor,
+        currency: item.currency,
+      }));
+      const boot = JSON.stringify({
+        environment: config.environment,
+        clientToken: config.clientToken,
+        items,
+      }).replaceAll('<', '\\u003c');
+      const buttons = items
+        .map(
+          (item) =>
+            `<button data-sku="${escapeHtml(item.sku)}">Buy ${escapeHtml(item.sku)} — ` +
+            `${(item.priceMinor / 100).toFixed(2)} ${escapeHtml(item.currency)}</button>`,
+        )
+        .join('\n');
+      const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>endGO checkout (${config.environment})</title>
 <script src="https://cdn.paddle.com/paddle/v2/paddle.js"></script>
@@ -410,249 +543,291 @@ const boot = ${boot};
 if (boot.environment === 'sandbox') Paddle.Environment.set('sandbox');
 Paddle.Initialize({ token: boot.clientToken });
 document.querySelectorAll('button[data-sku]').forEach((button) => {
-  button.addEventListener('click', async () => {
-    const item = boot.items.find((i) => i.sku === button.dataset.sku);
-    const vidRes = await fetch('/vid', { method: 'POST' });
-    const { vid } = await vidRes.json();
-    Paddle.Checkout.open({
-      items: [{ priceId: item.priceId, quantity: 1 }],
-      customData: { vid },
-    });
+button.addEventListener('click', async () => {
+  const item = boot.items.find((i) => i.sku === button.dataset.sku);
+  const vidRes = await fetch('/vid', { method: 'POST' });
+  const { vid } = await vidRes.json();
+  Paddle.Checkout.open({
+    items: [{ priceId: item.priceId, quantity: 1 }],
+    customData: { vid },
   });
+});
 });
 </script>
 </body></html>`;
-        return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-      },
-    });
+      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    },
+  });
 
-    app.end('/vid', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        const existing = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
-        const vid = existing ?? `vid_${idGen()}`;
-        const cookie =
-          `${VID_COOKIE}=${await signVid(config.vidSecret, vid)}; HttpOnly; Secure; ` +
-          `SameSite=Lax; Path=/; Max-Age=${VID_MAX_AGE_SEC}`;
-        return Response.json({ vid }, { headers: { 'set-cookie': cookie } });
-      },
-    });
+  app.end('/vid', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      const existing = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
+      const vid = existing ?? `vid_${idGen()}`;
+      const cookie =
+        `${VID_COOKIE}=${await signVid(config.vidSecret, vid)}; HttpOnly; Secure; ` +
+        `SameSite=Lax; Path=/; Max-Age=${VID_MAX_AGE_SEC}`;
+      return Response.json({ vid }, { headers: { 'set-cookie': cookie } });
+    },
+  });
 
-    const webhookHandler = paddleWebhookHandler({
-      secrets: config.webhookSecrets,
-      store,
-      now,
-    });
-    app.end('/webhooks/paddle', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        // Clone before the handler consumes the raw body, solely to
-        // find the buyer uid for cache invalidation after ingest.
-        const clone = request.raw.clone();
-        const response = await webhookHandler(request.raw);
-        if (response.status === 200 && cache) {
-          try {
-            const payload = JSON.parse(await clone.text()) as {
-              data?: { custom_data?: { uid?: unknown } };
-            };
-            const uid = payload.data?.custom_data?.uid;
-            if (typeof uid === 'string' && uid !== '') await cache.invalidate(uid);
-          } catch {
-            // TTL bounds staleness when the uid is not identifiable.
+  const webhookHandler = paddleWebhookHandler({
+    secrets: config.webhookSecrets,
+    store,
+    now,
+  });
+  /**
+   * Invalidate cached entitlements for every uid a verified event can
+   * affect. The event's own custom_data is not enough: adjustment
+   * (refund/chargeback) payloads may carry no custom_data at all, and
+   * vid/email-only purchases name no uid — trusting custom_data.uid
+   * alone left revoked grants (and fresh grants) stale in KV until
+   * TTL. So resolve buyer hints through the VID/email link records
+   * and through every prior ledger entry for the same source
+   * (transaction/subscription), whose buyer hints identify the owner.
+   */
+  const invalidateForWebhook = async (payload: unknown): Promise<void> => {
+    if (!cache) return;
+    const uids = new Set<string>();
+    try {
+      const event = normalizePaddleEvent(payload);
+      const linkMap = async (collection: string) =>
+        new Map(
+          (await store.listRecords<{ uid?: unknown }>(collection))
+            .filter((r) => typeof r.value?.uid === 'string' && r.value.uid !== '')
+            .map((r) => [r.id, r.value.uid as string]),
+        );
+      const vidLinks = await linkMap('eande:vid-links');
+      const emailLinks = await linkMap('eande:email-links');
+      const collect = (buyer: typeof event.buyer) => {
+        if (buyer.uid) uids.add(buyer.uid);
+        const byVid = buyer.vid ? vidLinks.get(buyer.vid) : undefined;
+        if (byVid) uids.add(byVid);
+        const byEmail = buyer.email ? emailLinks.get(buyer.email.toLowerCase()) : undefined;
+        if (byEmail) uids.add(byEmail);
+      };
+      collect(event.buyer);
+      const sourceIds = new Set(
+        [event.sourceId, event.subscription?.id, event.subscriptionId].filter(
+          (s): s is string => typeof s === 'string' && s !== '',
+        ),
+      );
+      if (sourceIds.size > 0) {
+        for (const entry of await store.listEvents()) {
+          const prior = entry.event;
+          if (
+            (prior.sourceId && sourceIds.has(prior.sourceId)) ||
+            (prior.subscription?.id && sourceIds.has(prior.subscription.id)) ||
+            (prior.subscriptionId && sourceIds.has(prior.subscriptionId))
+          ) {
+            collect(prior.buyer);
           }
         }
-        return response;
-      },
-    });
-
-    /** Service-token gate + uid agreement check for body-uid routes. */
-    const serviceUid = (
-      req: Request,
-      bodyUid: unknown,
-    ): { uid: string } | { response: Response } => {
-      if (!serviceAuthed(req)) return { response: json(401, { error: 'unauthorized' }) };
-      const headerUid = req.headers.get('x-endgo-uid') ?? undefined;
-      const uid = typeof bodyUid === 'string' && bodyUid !== '' ? bodyUid : headerUid;
-      if (!uid) return { response: json(400, { error: 'uid_required' }) };
-      if (headerUid && headerUid !== uid) return { response: json(403, { error: 'uid_mismatch' }) };
-      return { uid };
-    };
-
-    app.end('/checkout', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        const gate = serviceUid(request.raw, body.uid);
-        if ('response' in gate) return gate.response;
-        const item = typeof body.sku === 'string' ? commerce.catalog.bySku(body.sku) : undefined;
-        if (!item) return json(400, { error: 'unknown_sku' });
-        const quantity = body.quantity === undefined ? 1 : body.quantity;
-        if (
-          !Number.isInteger(quantity) ||
-          (quantity as number) < 1 ||
-          (item.maxQuantityPerOrder !== undefined &&
-            (quantity as number) > item.maxQuantityPerOrder)
-        ) {
-          return json(400, { error: 'quantity_invalid' });
-        }
+      }
+    } catch {
+      // TTL bounds staleness when invalidation cannot be resolved.
+    }
+    for (const uid of uids) await cache.invalidate(uid);
+  };
+  app.end('/webhooks/paddle', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      // Clone before the handler consumes the raw body, solely to
+      // identify affected uids for cache invalidation after ingest.
+      // Only read the clone on a 200 (body already capped+verified).
+      const clone = request.raw.clone();
+      const response = await webhookHandler(request.raw);
+      if (response.status === 200 && cache) {
         try {
-          const checkout = await provider.createCheckout({
-            item,
-            quantity: quantity as number,
-            buyerUid: gate.uid,
-            buyerVid: typeof body.vid === 'string' ? body.vid : undefined,
-            buyerEmail: typeof body.email === 'string' ? body.email : undefined,
-            customData: Object.freeze({
-              uid: gate.uid,
-              ...(typeof body.vid === 'string' ? { vid: body.vid } : {}),
-              order_ref: idGen(),
-            }),
-          });
-          return json(200, {
-            ...checkout,
-            environment: config.environment,
-            clientToken: config.clientToken,
-          });
-        } catch (error) {
-          return json(502, {
-            error: error instanceof CommerceError ? error.code : 'provider_error',
-          });
+          await invalidateForWebhook(JSON.parse(await clone.text()));
+        } catch {
+          // TTL bounds staleness when the payload is unidentifiable.
         }
-      },
-    });
-
-    app.end('/mandates', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        try {
-          const mandate = await commerce.registerMandate(body.mandate as AgentMandate);
-          return json(200, { mandate });
-        } catch (error) {
-          return json(400, {
-            error: error instanceof CommerceError ? error.code : 'mandate_invalid',
-          });
-        }
-      },
-    });
-
-    app.end('/intents', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        try {
-          const intent = await commerce.createIntent(
-            body.mandate as AgentMandate,
-            body.request as IntentRequest,
-          );
-          return json(200, intent);
-        } catch (error) {
-          return json(400, {
-            error: error instanceof CommerceError ? error.code : 'intent_failed',
-          });
-        }
-      },
-    });
-
-    app.end('/intents/approve', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        if (typeof body.intentId !== 'string' || typeof body.approvedByUid !== 'string') {
-          return json(400, { error: 'intent_id_and_approver_required' });
-        }
-        try {
-          return json(200, await commerce.approveIntent(body.intentId, body.approvedByUid));
-        } catch (error) {
-          return json(400, {
-            error: error instanceof CommerceError ? error.code : 'approval_failed',
-          });
-        }
-      },
-    });
-
-    app.end('/intents/checkout', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        if (typeof body.intentId !== 'string') return json(400, { error: 'intent_id_required' });
-        try {
-          return json(200, await commerce.checkoutIntent(body.intentId));
-        } catch (error) {
-          return json(400, {
-            error: error instanceof CommerceError ? error.code : 'checkout_failed',
-          });
-        }
-      },
-    });
-
-    app.end('/entitlements', {
-      GET: async ({ request }: { request: { raw: Request } }) => {
-        const url = new URL(request.raw.url);
-        const queryUid = url.searchParams.get('uid') ?? undefined;
-        if (serviceAuthed(request.raw)) {
-          const gate = serviceUid(request.raw, queryUid);
-          if ('response' in gate) return gate.response;
-          return json(200, { uid: gate.uid, entitlements: await entitlementsFor(gate.uid) });
-        }
-        const vid = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
-        if (!vid) return json(401, { error: 'unauthorized' });
-        if (queryUid !== undefined) return json(403, { error: 'uid_mismatch' });
-        const link = await store.getRecord<{ uid: string }>('eande:vid-links', vid);
-        if (!link?.uid) return json(200, { vid, linked: false, entitlements: [] });
-        return json(200, {
-          vid, linked: true, uid: link.uid, entitlements: await entitlementsFor(link.uid),
-        });
-      },
-    });
-
-    app.end('/subscriptions/cancel', {
-      POST: async ({ request }: { request: { raw: Request } }) => {
-        const body = await readJsonBody(request.raw);
-        if (body instanceof Response) return body;
-        const gate = serviceUid(request.raw, body.uid);
-        if ('response' in gate) return gate.response;
-        if (typeof body.subscriptionId !== 'string') {
-          return json(400, { error: 'subscription_id_required' });
-        }
-        try {
-          await eande.cancelSubscription(gate.uid, body.subscriptionId);
-          await cache?.invalidate(gate.uid);
-          return json(200, { canceled: true });
-        } catch (error) {
-          return json(400, {
-            error: error instanceof CommerceError ? error.code : 'cancel_failed',
-          });
-        }
-      },
-    });
-
-    // EandE: consent/usage/offers/entitlements/recover/subscriptions/
-    // refunds under /eande, fail-closed resolveUid/resolveVid bindings.
-    // Recovery linking also invalidates the uid's cached entitlements.
-    mountEandE(app as never, eande, { prefix: '/eande', resolveUid, resolveVid });
-
-    try {
-      const response = await app.fetch(request);
-      // Recovery linking / refund requests change derived entitlements:
-      // drop the acting uid's cache entry after the handler completes.
-      const path = new URL(request.url).pathname;
-      if (cache && (path === '/eande/recover' || path === '/eande/refunds')) {
-        const uid = assertedUid(request);
-        if (uid) await cache.invalidate(uid);
       }
       return response;
-    } catch {
-      return json(500, { error: 'internal' });
-    }
+    },
+  });
+
+  /** Service-token gate + uid agreement check for body-uid routes. */
+  const serviceUid = (
+    req: Request,
+    bodyUid: unknown,
+  ): { uid: string } | { response: Response } => {
+    if (!serviceAuthed(req)) return { response: json(401, { error: 'unauthorized' }) };
+    const headerUid = req.headers.get('x-endgo-uid') ?? undefined;
+    const uid = typeof bodyUid === 'string' && bodyUid !== '' ? bodyUid : headerUid;
+    if (!uid) return { response: json(400, { error: 'uid_required' }) };
+    if (headerUid && headerUid !== uid) return { response: json(403, { error: 'uid_mismatch' }) };
+    return { uid };
   };
 
-  return Object.freeze({ fetch });
+  app.end('/checkout', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      const gate = serviceUid(request.raw, body.uid);
+      if ('response' in gate) return gate.response;
+      const item = typeof body.sku === 'string' ? commerce.catalog.bySku(body.sku) : undefined;
+      if (!item) return json(400, { error: 'unknown_sku' });
+      const quantity = body.quantity === undefined ? 1 : body.quantity;
+      if (
+        !Number.isInteger(quantity) ||
+        (quantity as number) < 1 ||
+        (quantity as number) >
+          (item.maxQuantityPerOrder ?? DEFAULT_MAX_QUANTITY_PER_ORDER)
+      ) {
+        return json(400, { error: 'quantity_invalid' });
+      }
+      try {
+        const checkout = await provider.createCheckout({
+          item,
+          quantity: quantity as number,
+          buyerUid: gate.uid,
+          buyerVid: typeof body.vid === 'string' ? body.vid : undefined,
+          buyerEmail: typeof body.email === 'string' ? body.email : undefined,
+          customData: Object.freeze({
+            uid: gate.uid,
+            ...(typeof body.vid === 'string' ? { vid: body.vid } : {}),
+            order_ref: idGen(),
+          }),
+        });
+        return json(200, {
+          ...checkout,
+          environment: config.environment,
+          clientToken: config.clientToken,
+        });
+      } catch (error) {
+        return json(502, {
+          error: error instanceof CommerceError ? error.code : 'provider_error',
+        });
+      }
+    },
+  });
+
+  app.end('/mandates', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      try {
+        const mandate = await commerce.registerMandate(body.mandate as AgentMandate);
+        return json(200, { mandate });
+      } catch (error) {
+        return json(400, {
+          error: error instanceof CommerceError ? error.code : 'mandate_invalid',
+        });
+      }
+    },
+  });
+
+  app.end('/intents', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      try {
+        const intent = await commerce.createIntent(
+          body.mandate as AgentMandate,
+          body.request as IntentRequest,
+        );
+        return json(200, intent);
+      } catch (error) {
+        return json(400, {
+          error: error instanceof CommerceError ? error.code : 'intent_failed',
+        });
+      }
+    },
+  });
+
+  app.end('/intents/approve', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      if (typeof body.intentId !== 'string' || typeof body.approvedByUid !== 'string') {
+        return json(400, { error: 'intent_id_and_approver_required' });
+      }
+      try {
+        return json(200, await commerce.approveIntent(body.intentId, body.approvedByUid));
+      } catch (error) {
+        return json(400, {
+          error: error instanceof CommerceError ? error.code : 'approval_failed',
+        });
+      }
+    },
+  });
+
+  app.end('/intents/checkout', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      if (!serviceAuthed(request.raw)) return json(401, { error: 'unauthorized' });
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      if (typeof body.intentId !== 'string') return json(400, { error: 'intent_id_required' });
+      try {
+        return json(200, await commerce.checkoutIntent(body.intentId));
+      } catch (error) {
+        return json(400, {
+          error: error instanceof CommerceError ? error.code : 'checkout_failed',
+        });
+      }
+    },
+  });
+
+  app.end('/entitlements', {
+    GET: async ({ request }: { request: { raw: Request } }) => {
+      const url = new URL(request.raw.url);
+      const queryUid = url.searchParams.get('uid') ?? undefined;
+      if (serviceAuthed(request.raw)) {
+        const gate = serviceUid(request.raw, queryUid);
+        if ('response' in gate) return gate.response;
+        return json(200, { uid: gate.uid, entitlements: await entitlementsFor(gate.uid) });
+      }
+      const vid = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
+      if (!vid) return json(401, { error: 'unauthorized' });
+      if (queryUid !== undefined) return json(403, { error: 'uid_mismatch' });
+      const link = await store.getRecord<{ uid: string }>('eande:vid-links', vid);
+      if (!link?.uid) return json(200, { vid, linked: false, entitlements: [] });
+      return json(200, {
+        vid, linked: true, uid: link.uid, entitlements: await entitlementsFor(link.uid),
+      });
+    },
+  });
+
+  app.end('/subscriptions/cancel', {
+    POST: async ({ request }: { request: { raw: Request } }) => {
+      const body = await readJsonBody(request.raw);
+      if (body instanceof Response) return body;
+      const gate = serviceUid(request.raw, body.uid);
+      if ('response' in gate) return gate.response;
+      if (typeof body.subscriptionId !== 'string') {
+        return json(400, { error: 'subscription_id_required' });
+      }
+      try {
+        await eande.cancelSubscription(gate.uid, body.subscriptionId);
+        await cache?.invalidate(gate.uid);
+        return json(200, { canceled: true });
+      } catch (error) {
+        return json(400, {
+          error: error instanceof CommerceError ? error.code : 'cancel_failed',
+        });
+      }
+    },
+  });
+
+  // EandE: consent/usage/offers/entitlements/recover/subscriptions/
+  // refunds under /eande, fail-closed resolveUid/resolveVid bindings.
+  // Recovery linking also invalidates the uid's cached entitlements.
+  mountEandE(app as never, eande, { prefix: '/eande', resolveUid, resolveVid });
+
+  return {
+    app,
+    cache,
+    assertedUid,
+    fingerprint,
+    db: env.DB,
+    kv: env.ENTITLEMENT_CACHE,
+  };
 }
 
-/** Cloudflare Workers entry: per-request compose from env. */
+/** Cloudflare Workers entry: config parsed per request, composition cached per env. */
 export default {
   fetch: (request: Request, env: PaddleCloudflareEnv): Promise<Response> =>
     createPaddleCloudflareWorker(env).fetch(request),

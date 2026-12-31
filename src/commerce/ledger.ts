@@ -700,15 +700,6 @@ export function deriveEntitlements(
           notes.push(`empty-items subscription event ignored: ${sub.id} (${event.rawType})`);
           break;
         }
-        if (!uid) {
-          notes.push(`subscription without resolvable buyer grants nothing: ${event.eventId}`);
-          break;
-        }
-        // Re-grant/re-state under a different uid quarantines: the
-        // established owner's grants are left untouched.
-        if (!claimOwnership(sub.id, uid, event)) break;
-        // Newest state replaces the subscription's grants wholesale.
-        revokeSourceGrants(sub.id);
         const periodEnd = sub.currentPeriodEndsAt;
         const periodUsable =
           periodEnd !== undefined && Number.isFinite(periodEnd) && periodEnd > now;
@@ -731,6 +722,33 @@ export function deriveEntitlements(
           grantsNow = sub.cancelAtPeriodEnd === true && periodUsable;
         }
         // paused / incomplete grant nothing.
+        if (!uid) {
+          // No resolvable buyer (provider payload without custom_data
+          // is the realistic shape for lifecycle events): the state
+          // still applies to the established owner of this
+          // subscription — otherwise a past_due/canceled event that
+          // names nobody would leave the grant standing forever.
+          // Conflicting hints quarantine as before; with no owner
+          // established there is nothing to grant or revoke.
+          const ownerUid = resolution.conflict ? undefined : sourceOf(sub.id).ownerUid;
+          if (!ownerUid) {
+            notes.push(`subscription without resolvable buyer grants nothing: ${event.eventId}`);
+            break;
+          }
+          revokeSourceGrants(sub.id);
+          if (grantsNow) grantItems(event, entry, ownerUid, sub.id, 'subscription', periodEnd);
+          break;
+        }
+        // Re-grant/re-state under a different uid quarantines: grants
+        // never transfer. But a revoking state is provider truth
+        // about the subscription itself, so it still revokes the
+        // established owner's grants.
+        if (!claimOwnership(sub.id, uid, event)) {
+          if (!grantsNow) revokeSourceGrants(sub.id);
+          break;
+        }
+        // Newest state replaces the subscription's grants wholesale.
+        revokeSourceGrants(sub.id);
         if (grantsNow) grantItems(event, entry, uid, sub.id, 'subscription', periodEnd);
         break;
       }

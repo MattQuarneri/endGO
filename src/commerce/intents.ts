@@ -34,6 +34,7 @@
  */
 import {
   CommerceError,
+  DEFAULT_MAX_QUANTITY_PER_ORDER,
   type Catalog,
   type CatalogItem,
   type CatalogKind,
@@ -267,7 +268,7 @@ export function evaluateIntent(
   }
   if (!item.agentPurchasable) return refused(base, 'not_agent_purchasable');
   if (!Number.isInteger(quantity) || quantity < 1) return refused(base, 'bad_quantity');
-  if (item.maxQuantityPerOrder !== undefined && quantity > item.maxQuantityPerOrder) {
+  if (quantity > (item.maxQuantityPerOrder ?? DEFAULT_MAX_QUANTITY_PER_ORDER)) {
     return refused(base, 'quantity_over_limit');
   }
   if (mandate.allowedSkus && !mandate.allowedSkus.includes(item.sku)) {

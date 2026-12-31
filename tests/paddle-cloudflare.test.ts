@@ -818,3 +818,267 @@ describe('worker KV cache behavior', () => {
     expect(eventQueries()).toBeGreaterThan(afterFirst);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Adversarial regressions (2026-12-31 review of this branch)
+// ---------------------------------------------------------------------------
+
+describe('adversarial: D1 store failure shapes', () => {
+  test('CAS absent->absent writes nothing and cannot poison the id', async () => {
+    const db = new FakeD1();
+    const store = createD1CommerceStore(db);
+    expect(await store.compareAndSwapRecord!('c', 'id', undefined, undefined)).toBe(true);
+    expect(db.records.size).toBe(0); // no sentinel left behind
+    expect(await store.getRecord('c', 'id')).toBeUndefined();
+    expect(await store.putRecordIfAbsent!('c', 'id', { v: 1 })).toBe(true);
+    // Present -> absent->absent is false.
+    expect(await store.compareAndSwapRecord!('c', 'id', undefined, undefined)).toBe(false);
+  });
+
+  test('appendEvent refuses non-finite receivedAt instead of reporting duplicate', async () => {
+    const store = createD1CommerceStore(new FakeD1());
+    await expect(store.appendEvent(event('evt_nan'), Number.NaN)).rejects.toThrow(/receivedAt/);
+    await expect(store.appendEvent(event('evt_inf'), Number.POSITIVE_INFINITY)).rejects.toThrow(
+      /receivedAt/,
+    );
+    expect((await store.listEvents()).length).toBe(0);
+  });
+
+  test('non-plain record values reject, never silently flatten', async () => {
+    const store = createD1CommerceStore(new FakeD1());
+    await expect(store.putRecord('c', 'date', { at: new Date(0) })).rejects.toThrow(/plain/);
+    await expect(store.putRecord('c', 'bigint', { n: 10n })).rejects.toThrow(/plain/);
+    await expect(store.putRecord('c', 'fn', { f: () => 1 })).rejects.toThrow(/plain/);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    await expect(store.putRecord('c', 'circ', circular)).rejects.toThrow(/circular/);
+    expect(await store.getRecord('c', 'date')).toBeUndefined();
+  });
+
+  test('bad record keys reject instead of binding undefined into D1', async () => {
+    const store = createD1CommerceStore(new FakeD1());
+    await expect(store.getRecord('c', undefined as never)).rejects.toThrow(/record id/);
+    await expect(store.putRecordIfAbsent!('', 'id', { v: 1 })).rejects.toThrow(/collection/);
+    await expect(store.deleteRecord('c', '')).rejects.toThrow(/record id/);
+  });
+
+  test('corrupted stored JSON surfaces as CommerceError, not SyntaxError', async () => {
+    const db = new FakeD1();
+    db.records.set('c\0id', 'not json');
+    const store = createD1CommerceStore(db);
+    await expect(store.getRecord('c', 'id')).rejects.toThrow(/not valid JSON/);
+  });
+});
+
+describe('adversarial: KV cache freshness bounds', () => {
+  test('entry older than the configured TTL is not served (derivedAt enforced)', async () => {
+    const kv = new FakeKV();
+    kv.nowMs = NOW;
+    kv.store.set('ent:u1', {
+      value: JSON.stringify({ derivedAt: NOW - 3600_000, entitlements: [ENT] }),
+      expiresAt: NOW + 3600_000, // KV expiration has not fired
+    });
+    const cache = createKvEntitlementCache(kv, { ttlSec: 60, now: () => NOW });
+    expect(await cache.get('u1')).toBeUndefined();
+  });
+
+  test('entry naming a different uid is never served for this uid', async () => {
+    const kv = new FakeKV();
+    kv.nowMs = NOW;
+    kv.store.set('ent:u2', {
+      value: JSON.stringify({ derivedAt: NOW, entitlements: [ENT] }), // ENT.uid is u1
+      expiresAt: NOW + 60_000,
+    });
+    const cache = createKvEntitlementCache(kv, { ttlSec: 60, now: () => NOW });
+    expect(await cache.get('u2')).toEqual([]);
+  });
+
+  test('TTL is clamped to the ceiling; non-finite TTL disables', async () => {
+    const kv = new FakeKV();
+    kv.nowMs = NOW;
+    const cache = createKvEntitlementCache(kv, { ttlSec: 99_999_999, now: () => NOW });
+    await cache.put('u1', [ENT]);
+    expect(kv.puts[0].expirationTtl).toBe(3600);
+    const disabled = createKvEntitlementCache(kv, {
+      ttlSec: Number.POSITIVE_INFINITY,
+      now: () => NOW,
+    });
+    await disabled.put('u1', [ENT]);
+    expect(kv.puts.length).toBe(1); // no second put
+    expect(await disabled.get('u1')).toBeUndefined();
+  });
+});
+
+function subscriptionPayloadNoCustom(eventType: string, eventId: string, status: string) {
+  return JSON.stringify({
+    event_id: eventId,
+    event_type: eventType,
+    occurred_at: new Date(NOW).toISOString(),
+    data: {
+      id: 'sub_1', status, customer_id: 'ctm_1', currency_code: 'USD',
+      // No custom_data: the realistic lifecycle-payload shape.
+      items: [{ price: { id: 'pri_01sub000000000000000000' }, quantity: 1, totals: { total: '1000' } }],
+      current_billing_period: {
+        starts_at: new Date(NOW).toISOString(),
+        ends_at: new Date(NOW + 30 * 24 * 3600 * 1000).toISOString(),
+      },
+    },
+  });
+}
+
+describe('adversarial: webhook revocation without custom_data', () => {
+  test('refund adjustment with no custom_data revokes and invalidates cache', async () => {
+    const { worker, req } = makeWorker();
+    await webhook(worker, purchasePayload());
+    expect(await entitlements(req)).toEqual(['app.pro']); // now cached
+    const refund = JSON.stringify({
+      event_id: 'evt_refund_nocustom',
+      event_type: 'adjustment.created',
+      occurred_at: new Date(NOW).toISOString(),
+      data: {
+        action: 'refund', status: 'approved', transaction_id: 'txn_1',
+        customer_id: 'ctm_1', totals: { total: '2000' },
+      },
+    });
+    expect((await webhook(worker, refund)).status).toBe(200);
+    expect(await entitlements(req)).toEqual([]);
+  });
+
+  test('past_due with no custom_data revokes the established owner', async () => {
+    const { worker, req } = makeWorker();
+    await webhook(worker, subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    expect(await entitlements(req)).toEqual(['app.sub']); // now cached
+    await webhook(worker, subscriptionPayloadNoCustom('subscription.past_due', 'evt_sub_2', 'past_due'));
+    expect(await entitlements(req)).toEqual([]);
+  });
+
+  test('canceled claiming a different uid revokes owner, grants claimant nothing', async () => {
+    const { worker, req } = makeWorker({ ENDGO_ENTITLEMENT_CACHE_TTL_SEC: '0' });
+    await webhook(worker, subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    expect(await entitlements(req)).toEqual(['app.sub']);
+    const canceled = JSON.parse(subscriptionPayload('subscription.canceled', 'evt_sub_2', 'canceled'));
+    canceled.data.custom_data = { uid: 'u2' };
+    canceled.data.current_billing_period = undefined;
+    await webhook(worker, JSON.stringify(canceled));
+    expect(await entitlements(req)).toEqual([]);
+    expect(await entitlements(req, 'u2')).toEqual([]);
+  });
+
+  test('vid-only purchase after linking invalidates the cached empty answer', async () => {
+    const { worker, req } = makeWorker();
+    const vidRes = await req('/vid', { method: 'POST' });
+    const cookie = (vidRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const { vid } = (await vidRes.json()) as { vid: string };
+    const linked = await req('/eande/recover', {
+      method: 'POST', token: SECRETS.service, uid: 'u1', cookie, body: { vid },
+    });
+    expect(linked.status).toBe(200);
+    expect(await entitlements(req)).toEqual([]); // cached empty
+    await webhook(worker, purchasePayload({}, { custom_data: { vid } }));
+    expect(await entitlements(req)).toEqual(['app.pro']);
+  });
+});
+
+describe('adversarial: quantity and catalog config', () => {
+  test('direct checkout quantity is capped even without maxQuantityPerOrder', async () => {
+    const { req, calls } = makeWorker();
+    const over = await req('/checkout', {
+      method: 'POST', token: SECRETS.service,
+      body: { sku: 'app.pro', uid: 'u1', quantity: 1_000_000 },
+    });
+    expect(over.status).toBe(400);
+    expect(calls.length).toBe(0);
+    const atCap = await req('/checkout', {
+      method: 'POST', token: SECRETS.service,
+      body: { sku: 'app.pro', uid: 'u1', quantity: 100 },
+    });
+    expect(atCap.status).toBe(200);
+  });
+
+  test('agent intent quantity is capped even without maxQuantityPerOrder', async () => {
+    const { req, calls } = makeWorker();
+    const mandate = {
+      id: 'mandate_big', agentId: 'agent_1', buyerUid: 'u1',
+      maxPerPurchaseMinor: 100_000_000, maxPerPeriodMinor: 100_000_000,
+      periodMs: 30 * 24 * 3600 * 1000, allowRecurring: false,
+      approvalThresholdMinor: 100_000_000, expiresAt: NOW + 30 * 24 * 3600 * 1000,
+      currency: 'USD',
+    };
+    await req('/mandates', { method: 'POST', token: SECRETS.service, body: { mandate } });
+    const intent = await req('/intents', {
+      method: 'POST', token: SECRETS.service,
+      body: { mandate, request: { sku: 'app.pro', quantity: 101 } },
+    });
+    const json = (await intent.json()) as { status: string; reason?: string };
+    expect(json.status).toBe('refused');
+    expect(json.reason).toBe('quantity_over_limit');
+    expect(calls.length).toBe(0);
+  });
+
+  test('catalog/config confusion fails closed: unknown key, string boolean, non-pri id, identical secrets, huge TTL, prefix-less live key', async () => {
+    const item = {
+      sku: 'app.pro', kind: 'digital', provider: 'paddle',
+      providerPriceId: 'pri_01pro000000000000000000', grants: ['app.pro'],
+      priceMinor: 2000, currency: 'USD',
+    };
+    const cases: Partial<PaddleCloudflareEnv>[] = [
+      { ENDGO_CATALOG_JSON: JSON.stringify([{ ...item, maxQuantityPerOrdre: 1 }]) },
+      { ENDGO_CATALOG_JSON: JSON.stringify([{ ...item, agentPurchasable: 'false' }]) },
+      { ENDGO_CATALOG_JSON: JSON.stringify([{ ...item, providerPriceId: 'abc123def456' }]) },
+      { ENDGO_CATALOG_JSON: JSON.stringify([{ ...item, grants: ['app.pro', 'app.pro'] }]) },
+      { ENDGO_SERVICE_TOKEN: SECRETS.vid },
+      { ENDGO_ENTITLEMENT_CACHE_TTL_SEC: '3601' },
+      {
+        PADDLE_ENVIRONMENT: 'live',
+        PADDLE_API_KEY: 'totally-fake-key-0123456789',
+        PADDLE_CLIENT_TOKEN: 'live_0123456789abcdef',
+      },
+      { PADDLE_CLIENT_TOKEN: 'test_x' },
+    ];
+    for (const over of cases) {
+      const { req } = makeWorker(over);
+      const res = await req('/health');
+      expect(res.status).toBe(503);
+      const text = await res.text();
+      expect(text).toContain('config_error');
+      for (const secret of Object.values(SECRETS)) expect(text).not.toContain(secret);
+    }
+  });
+});
+
+describe('adversarial: concurrent intents and response headers', () => {
+  test('concurrent intents under a one-purchase period cap: exactly one proceeds', async () => {
+    const { req, calls } = makeWorker();
+    const mandate = {
+      id: 'mandate_race', agentId: 'agent_1', buyerUid: 'u1',
+      maxPerPurchaseMinor: 5000, maxPerPeriodMinor: 2000,
+      periodMs: 30 * 24 * 3600 * 1000, allowRecurring: false,
+      approvalThresholdMinor: 999_999, expiresAt: NOW + 30 * 24 * 3600 * 1000,
+      currency: 'USD',
+    };
+    await req('/mandates', { method: 'POST', token: SECRETS.service, body: { mandate } });
+    const [a, b] = await Promise.all([
+      req('/intents', { method: 'POST', token: SECRETS.service, body: { mandate, request: { sku: 'app.pro' } } }),
+      req('/intents', { method: 'POST', token: SECRETS.service, body: { mandate, request: { sku: 'app.pro' } } }),
+    ]);
+    const statuses = [
+      ((await a.json()) as { status: string }).status,
+      ((await b.json()) as { status: string }).status,
+    ].sort();
+    expect(statuses).toEqual(['ready', 'refused']);
+    expect(calls.length).toBe(1); // exactly one provider checkout
+  });
+
+  test('sensitive responses carry cache-control: no-store', async () => {
+    const { req } = makeWorker();
+    for (const res of [
+      await req('/meta'),
+      await req('/'),
+      await req('/entitlements?uid=u1', { token: SECRETS.service }),
+      await req('/health'),
+    ]) {
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    }
+  });
+});

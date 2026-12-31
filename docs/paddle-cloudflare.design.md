@@ -72,7 +72,10 @@ Paddle.js (browser) ──checkout──▶ Paddle ──webhook──▶ Worker
 Host service ──service token──▶ Worker /checkout /intents /entitlements ...
 Browser ──signed VID cookie──▶ Worker / (checkout page) /vid /eande/*
 Worker = examples/paddle-cloudflare/src/worker.ts
-  per-request compose from env (fail closed on any misconfig):
+  config parsed per request from env (fail closed on any misconfig);
+  composition cached per env while the config fingerprint is
+  unchanged, so commerce/EandE in-process mutexes actually serialize
+  within the isolate (adversarial review 2026-12-31):
     createPaddleProvider({apiKey, environment})        endgo/commerce/paddle
     createD1CommerceStore(env.DB)                      endgo/commerce/cloudflare (new)
     createCommerce({catalog, providers, store, policy, requireRegisteredMandate: true})
@@ -134,20 +137,28 @@ and policy-controlled:
 - Cache value per uid: `{derivedAt, entitlements}` in KV under
   `ent:{uid}`, `expirationTtl` from policy
   `ENDGO_ENTITLEMENT_CACHE_TTL_SEC` (default 60 — also KV's minimum
-  TTL; `0` disables the cache entirely even when KV is bound).
-- D1 remains truth. A cache read filters out entitlements whose
-  `expiresAt` has passed, so a cached grant never outlives its own
-  expiry.
+  TTL; `0` disables the cache entirely even when KV is bound; values
+  above the 3600s ceiling are config errors in the Worker and clamped
+  in the library, so a typo cannot delay revocation by years).
+- D1 remains truth. A cache read enforces freshness from `derivedAt`
+  (not KV expiration alone), filters out entitlements whose
+  `expiresAt` has passed, and never serves an entry naming a
+  different uid.
 - Invalidation: a verified webhook that inserts (or duplicates) an
-  event deletes the cache entry for the event's buyer uid when known;
-  VID-recovery linking and cancel/refund requests delete the acting
-  uid's entry.
-- Residual risk, stated plainly: an event whose buyer uid is not known
-  at ingest (vid/email-only, linked later) can leave a stale cached
-  answer for at most the TTL (60s default). That is a shipped default
-  awaiting ratification, not a decision of Matthew's; set the TTL to
-  `0` for always-derive. If that bound is unacceptable, the correct
-  move is TTL 0, not a cleverer cache.
+  event deletes the cache entry for every uid the event can affect,
+  resolved ledger-side — buyer hints through VID/email link records
+  plus prior ledger entries for the same transaction/subscription —
+  because adjustment/lifecycle payloads may carry no `custom_data`
+  at all. VID-recovery linking and cancel/refund requests delete the
+  acting uid's entry. Derivation likewise applies a buyer-less
+  subscription-state event to the established source owner, so a
+  past-due/cancel that names nobody still revokes.
+- Residual risk, stated plainly: a read racing a webhook can still
+  re-put a pre-revocation derivation after invalidation, and KV
+  propagation is eventual — both bounded by the TTL (60s default).
+  That is a shipped default awaiting ratification, not a decision of
+  Matthew's; set the TTL to `0` for always-derive. If that bound is
+  unacceptable, the correct move is TTL 0, not a cleverer cache.
 - KV is eventually consistent across regions; the same TTL bound
   covers propagation delay. The cache is an optimization for the
   entitlement endpoint, never a grant source: cache misses and cache
@@ -256,8 +267,11 @@ verified here.
 - **Agent approval threshold**: mandate `approvalThresholdMinor`
   semantics (above ⇒ recorded buyer approval before checkout) as built
   in the commerce slice. Unratified.
-- **Entitlement cache TTL 60s** and the bounded-staleness acceptance in
-  §3.2. Unratified; `0` disables.
+- **Entitlement cache TTL 60s** (ceiling 3600s) and the
+  bounded-staleness acceptance in §3.2. Unratified; `0` disables.
+- **Default max quantity per order 100** when a catalog item declares
+  no `maxQuantityPerOrder` (the catalog field remains the per-item
+  policy knob and may raise or lower it). Unratified.
 - **`requireRegisteredMandate: true`** in the Worker (stricter than the
   library's permissive shipped default, which is itself unratified).
 - Webhook replay tolerance 300s (existing provider default), VID
@@ -291,3 +305,21 @@ runbook gives literal commands for each step, sandbox first.
   the Worker does not bind one, so email-claim issuance is unavailable
   until the host wires a mailer. VID recovery works without it.
 - Refund requests go through EandE policy; no admin UI.
+- Anonymous VID minting + consent/usage ingest have no rate limit in
+  the Worker: per-VID records are bounded, VID count is not. Put
+  Cloudflare rate limiting / WAF in front before exposing `/vid` and
+  `/eande/*` publicly (known-issues).
+- Cross-isolate concurrent intents fail closed (checkout
+  re-evaluation counts reserving intents, so the period cap holds)
+  but can refuse each other; within-isolate serialization is the
+  composition cache above. A D1 CAS spend reservation is future work.
+- Catalog price IDs and webhook secrets carry no environment marker:
+  a partial sandbox→live swap (live env/key/token, sandbox catalog +
+  webhook secret) cannot be detected from the values. The runbook's
+  separate-D1/secrets checklist is the guard; a sandbox purchase
+  signed by the sandbox destination would grant in a live deployment
+  misconfigured that way.
+- A subscription-state event with a missing/invalid `occurred_at`
+  sorts before timed events in derivation, so a buyer-less cancel
+  with no timestamp cannot revoke a timed activation. Paddle sends
+  `occurred_at`; truth 27 verifies the real shape.

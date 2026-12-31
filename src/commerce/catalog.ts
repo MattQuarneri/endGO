@@ -45,6 +45,16 @@ export interface CatalogItem {
   grantTtlMs?: number;
 }
 
+/**
+ * Shipped default ceiling on quantity per order when a catalog item
+ * declares no `maxQuantityPerOrder` — an unratified default, not a
+ * decision. The catalog field is the policy knob and may raise or
+ * lower it per item; what must not exist is an unbounded quantity on
+ * a money path (a typo'd/absent cap field once allowed quantity
+ * 1,000,000 through direct checkout).
+ */
+export const DEFAULT_MAX_QUANTITY_PER_ORDER = 100;
+
 export class CommerceError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -81,8 +91,8 @@ export function validateCatalog(items: readonly CatalogItem[]): readonly Catalog
   const seen = new Set<string>();
   const seenPrices = new Set<string>();
   for (const item of items) {
-    if (!item || typeof item.sku !== 'string' || item.sku.trim() === '') {
-      fail('catalog_sku', 'catalog item is missing a sku');
+    if (!item || typeof item.sku !== 'string' || item.sku.trim() === '' || item.sku !== item.sku.trim()) {
+      fail('catalog_sku', 'catalog item is missing a sku (or it has surrounding whitespace)');
     }
     if (seen.has(item.sku)) fail('catalog_duplicate_sku', `duplicate catalog sku: ${item.sku}`);
     seen.add(item.sku);
@@ -109,8 +119,17 @@ export function validateCatalog(items: readonly CatalogItem[]): readonly Catalog
     if (typeof item.currency !== 'string' || !/^[A-Z]{3}$/.test(item.currency)) {
       fail('catalog_currency', `catalog item ${item.sku} currency must be an ISO 4217 code`);
     }
-    if (!Array.isArray(item.grants) || item.grants.some((g: unknown) => typeof g !== 'string' || g === '')) {
-      fail('catalog_grants', `catalog item ${item.sku} grants must be capability names`);
+    if (
+      !Array.isArray(item.grants) ||
+      item.grants.some((g: unknown) => typeof g !== 'string' || g === '' || g !== (g as string).trim()) ||
+      new Set(item.grants).size !== item.grants.length
+    ) {
+      fail('catalog_grants', `catalog item ${item.sku} grants must be distinct capability names`);
+    }
+    // Catalogs arrive as JSON config: a string "false" is truthy and
+    // must never silently make an item agent-purchasable.
+    if (item.agentPurchasable !== undefined && typeof item.agentPurchasable !== 'boolean') {
+      fail('catalog_agent_purchasable', `catalog item ${item.sku} agentPurchasable must be a boolean`);
     }
     if (item.kind !== 'physical' && item.grants.length === 0) {
       fail('catalog_grants', `catalog item ${item.sku} (${item.kind}) grants no capabilities`);

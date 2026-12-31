@@ -91,25 +91,76 @@ CREATE TABLE IF NOT EXISTS commerce_records (
 // D1 store
 // ---------------------------------------------------------------------------
 
-/** Canonical JSON: recursively sorted object keys, so string equality is deep equality. */
-function canonicalJson(value: unknown): string {
+/**
+ * Canonical JSON: recursively sorted object keys, so string equality
+ * is deep equality. Only plain JSON data is storable: non-finite
+ * numbers, bigint/function/symbol, non-plain objects (Date, class
+ * instances — JSON would silently flatten them to `{}`), and circular
+ * structures are rejected with CommerceError, never silently mangled.
+ */
+function canonicalJson(value: unknown, seen: Set<object> = new Set()): string {
   if (typeof value === 'number' && !Number.isFinite(value)) {
     throw new CommerceError('record_non_finite', 'commerce record numbers must be finite');
   }
   if (value === null || typeof value !== 'object') {
-    const json = JSON.stringify(value);
-    if (json === undefined) {
-      throw new CommerceError('record_undefined', 'commerce record value must not be undefined');
+    if (
+      typeof value !== 'string' &&
+      typeof value !== 'number' &&
+      typeof value !== 'boolean' &&
+      value !== null
+    ) {
+      throw new CommerceError(
+        'record_undefined',
+        'commerce record value must be plain JSON data (no undefined/bigint/function/symbol)',
+      );
     }
-    return json;
+    return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => canonicalJson(v === undefined ? null : v)).join(',')}]`;
+  if (seen.has(value)) {
+    throw new CommerceError('record_circular', 'commerce record value must not be circular');
   }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((v) => canonicalJson(v === undefined ? null : v, seen)).join(',')}]`;
+    }
+    const proto = Object.getPrototypeOf(value) as unknown;
+    if (proto !== Object.prototype && proto !== null) {
+      throw new CommerceError(
+        'record_non_plain',
+        'commerce record value must be plain JSON data (no Date/class instances)',
+      );
+    }
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v, seen)}`).join(',')}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Collection/id must be non-empty strings. Real D1 rejects undefined
+ * binds and `INSERT OR IGNORE` silently swallows NOT NULL violations
+ * (changes=0 looks exactly like a duplicate/absent result), so bad
+ * keys are refused here instead of being misreported downstream.
+ */
+function assertRecordKey(collection: unknown, id?: unknown, requireId = true): void {
+  if (typeof collection !== 'string' || collection === '') {
+    throw new CommerceError('record_key', 'commerce record collection must be a non-empty string');
+  }
+  if (requireId && (typeof id !== 'string' || id === '')) {
+    throw new CommerceError('record_key', 'commerce record id must be a non-empty string');
+  }
+}
+
+function parseStoredJson<T>(json: string, what: string): T {
+  try {
+    return JSON.parse(json) as T;
+  } catch {
+    throw new CommerceError('record_corrupt', `stored commerce ${what} is not valid JSON`);
+  }
 }
 
 export interface D1CommerceStore extends CommerceStore {
@@ -123,6 +174,7 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
   }
   const changes = (result: CommerceD1ResultLike): number => result.meta?.changes ?? 0;
   const putIfAbsent = async (collection: string, id: string, value: unknown): Promise<boolean> => {
+    assertRecordKey(collection, id);
     const result = await db
       .prepare(
         'INSERT OR IGNORE INTO commerce_records (collection, id, value_json) VALUES (?, ?, ?)',
@@ -141,11 +193,19 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
       if (!event || typeof event.eventId !== 'string' || event.eventId === '') {
         throw new CommerceError('ledger_event_id', 'ledger event requires an eventId');
       }
+      // A non-finite receivedAt would bind as NULL in SQLite and
+      // INSERT OR IGNORE would swallow the NOT NULL violation,
+      // reporting 'duplicate' for an event that was never stored —
+      // silent ledger loss acked as success. Refuse instead, so the
+      // webhook fails (500) and the provider retries.
+      if (typeof receivedAt !== 'number' || !Number.isFinite(receivedAt)) {
+        throw new CommerceError('ledger_received_at', 'ledger receivedAt must be a finite number');
+      }
       const result = await db
         .prepare(
           'INSERT OR IGNORE INTO commerce_events (event_id, received_at, event_json) VALUES (?, ?, ?)',
         )
-        .bind(event.eventId, receivedAt, JSON.stringify(event))
+        .bind(event.eventId, receivedAt, canonicalJson(event))
         .run();
       return changes(result) > 0 ? 'inserted' : 'duplicate';
     },
@@ -160,12 +220,13 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
         Object.freeze({
           seq: row.seq,
           receivedAt: row.received_at,
-          event: freezeClone(JSON.parse(row.event_json) as CommerceEvent),
+          event: freezeClone(parseStoredJson<CommerceEvent>(row.event_json, 'event')),
         }),
       );
     },
 
     async putRecord(collection: string, id: string, value: unknown): Promise<void> {
+      assertRecordKey(collection, id);
       await db
         .prepare(
           'INSERT INTO commerce_records (collection, id, value_json) VALUES (?, ?, ?) ' +
@@ -183,21 +244,19 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
       expected: unknown,
       value: unknown,
     ): Promise<boolean> {
+      assertRecordKey(collection, id);
       if (expected === undefined) {
         if (value === undefined) {
-          // Absent -> absent: claim with a sentinel insert, then remove
-          // only our sentinel. If a concurrent writer overwrote it in
-          // between, the conditional delete leaves their value alone
-          // and this swap still linearizes at the insert.
-          const inserted = await putIfAbsent(collection, id, null);
-          if (!inserted) return false;
-          await db
-            .prepare(
-              'DELETE FROM commerce_records WHERE collection = ? AND id = ? AND value_json = ?',
-            )
-            .bind(collection, id, canonicalJson(null))
-            .run();
-          return true;
+          // Absent -> absent: a pure existence check, linearizing at
+          // the read. (An earlier sentinel insert+delete could crash
+          // between the two statements and leave a permanent `null`
+          // record poisoning the id: getRecord returned null instead
+          // of undefined and putRecordIfAbsent failed forever.)
+          const row = await db
+            .prepare('SELECT value_json FROM commerce_records WHERE collection = ? AND id = ?')
+            .bind(collection, id)
+            .first<{ value_json: string }>();
+          return !row;
         }
         return putIfAbsent(collection, id, value);
       }
@@ -221,17 +280,19 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
     },
 
     async getRecord<T = unknown>(collection: string, id: string): Promise<T | undefined> {
+      assertRecordKey(collection, id);
       const row = await db
         .prepare('SELECT value_json FROM commerce_records WHERE collection = ? AND id = ?')
         .bind(collection, id)
         .first<{ value_json: string }>();
       if (!row) return undefined;
-      return freezeClone(JSON.parse(row.value_json) as T);
+      return freezeClone(parseStoredJson<T>(row.value_json, 'record'));
     },
 
     async listRecords<T = unknown>(
       collection: string,
     ): Promise<readonly { id: string; value: T }[]> {
+      assertRecordKey(collection, undefined, false);
       const result = await db
         .prepare(
           'SELECT id, value_json FROM commerce_records WHERE collection = ? ORDER BY id ASC',
@@ -240,11 +301,12 @@ export function createD1CommerceStore(db: CommerceD1DatabaseLike): D1CommerceSto
         .all<{ id: string; value_json: string }>();
       return (result.results ?? []).map((row) => ({
         id: row.id,
-        value: freezeClone(JSON.parse(row.value_json) as T),
+        value: freezeClone(parseStoredJson<T>(row.value_json, 'record')),
       }));
     },
 
     async deleteRecord(collection: string, id: string): Promise<void> {
+      assertRecordKey(collection, id);
       await db
         .prepare('DELETE FROM commerce_records WHERE collection = ? AND id = ?')
         .bind(collection, id)
@@ -265,12 +327,22 @@ export interface EntitlementCache {
   invalidate(uid: string): Promise<void>;
 }
 
+/**
+ * Hard ceiling on entitlement-cache staleness, in seconds. Config may
+ * narrow the TTL, never widen it past this: an unbounded TTL would
+ * let a cached grant survive revocation for as long as the config
+ * typo says. Shipped ceiling, unratified (design §5).
+ */
+export const MAX_ENTITLEMENT_CACHE_TTL_SEC = 3600;
+
 export interface KvEntitlementCachePolicy {
   /**
    * Cache TTL in seconds. 0 disables the cache (always derive from
    * D1). KV's minimum expirationTtl is 60; smaller positive values
-   * are raised to 60. Shipped default in the Worker example is 60 —
-   * an unratified default, not a decision (design §5).
+   * are raised to 60, and values above
+   * MAX_ENTITLEMENT_CACHE_TTL_SEC are clamped to it. Shipped default
+   * in the Worker example is 60 — an unratified default, not a
+   * decision (design §5).
    */
   ttlSec: number;
   now?: () => number;
@@ -285,7 +357,10 @@ export function createKvEntitlementCache(
   kv: CommerceKVNamespaceLike,
   policy: KvEntitlementCachePolicy,
 ): EntitlementCache {
-  const ttlSec = policy.ttlSec;
+  const ttlSec =
+    Number.isFinite(policy.ttlSec) && policy.ttlSec > 0
+      ? Math.min(policy.ttlSec, MAX_ENTITLEMENT_CACHE_TTL_SEC)
+      : 0;
   const now = policy.now ?? (() => Date.now());
   const key = (uid: string) => `ent:${uid}`;
   return Object.freeze({
@@ -297,9 +372,27 @@ export function createKvEntitlementCache(
         const parsed = JSON.parse(raw) as Partial<CachedEntitlements>;
         if (!Array.isArray(parsed.entitlements)) return undefined;
         const at = now();
-        // A cached grant never outlives its own expiry.
+        // Freshness is enforced from derivedAt, not trusted to KV
+        // expiration alone: an entry written under a longer TTL (or
+        // whose expiration KV has not yet honored) must not outlive
+        // the currently configured bound. Future derivedAt (clock
+        // skew) is tolerated up to the TTL.
+        if (
+          typeof parsed.derivedAt !== 'number' ||
+          !Number.isFinite(parsed.derivedAt) ||
+          at - parsed.derivedAt > ttlSec * 1000
+        ) {
+          return undefined;
+        }
+        // A cached grant never outlives its own expiry, and an entry
+        // naming a different uid is never served for this uid.
         return parsed.entitlements.filter(
-          (e) => e && typeof e.capability === 'string' && (e.expiresAt === undefined || e.expiresAt > at),
+          (e) =>
+            e &&
+            e.uid === uid &&
+            typeof e.capability === 'string' &&
+            (e.expiresAt === undefined ||
+              (typeof e.expiresAt === 'number' && e.expiresAt > at)),
         );
       } catch {
         return undefined; // cache failure falls through to derivation
