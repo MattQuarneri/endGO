@@ -125,7 +125,8 @@ describe('SDEP deploying SDEP (deployment example proof)', () => {
     const hello = await app.fetch(new Request('https://proof.example/api/inner/hello'));
     expect(hello.status).toBe(200);
     expect(((await hello.json()) as any).inner).toBe(true);
-    expect(hello.headers.get('x-sdep-service')).toBe('/inner/hello');
+    // Outer plane stamps its own service header over the inner one.
+    expect(hello.headers.get('x-sdep-service')).toBe('/api/*');
 
     // Big hook: inner package pulled, notes v1 restored, inner plane gone.
     const hooked = await app.manager.bigHook('proof complete');

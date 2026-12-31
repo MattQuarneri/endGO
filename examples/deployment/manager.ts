@@ -17,15 +17,25 @@
  *   bigHook        ROLLBACK to PREVIOUS — drag the failing act off
  *                  stage, restore the previous working one
  *
+ * The manager wires its gate into the plane itself
+ * (options.promoteGuard + policy deploy.allowToLive=false +
+ * dispatch.stageHeader='deny'), so a direct PROMOTE/DEPLOY-TO-LIVE
+ * through the manager's plane is refused by the same rules — the
+ * gate is configured into the protocol seam, not just a convention
+ * (docs/sdep-canonical.design.md #5-#7).
+ *
  * Honest limits (pending truths, pending-tests/deployment.pending.ts):
  * everything is in-memory (restart loses packages/reports/ledger/
- * PREVIOUS), uploads are unsigned (uploaded code is trusted code
- * execution — see README), and a caller holding the SDEP plane
- * directly can bypass this gate. The gate is the manager's, not yet
- * the protocol's.
+ * PREVIOUS) and uploads are unsigned (uploaded code is trusted code
+ * execution — see README).
  */
-import { endGO } from '../../src/index.js';
-import { createSdep, parseSdepStatement, type SdepActor } from '../../src/sdep.js';
+import { defineEndpoint, endGO } from '../../src/index.js';
+import {
+  createSdep,
+  defineSdepControlEndpoint,
+  parseSdepStatement,
+  type SdepActor,
+} from '../../src/sdep.js';
 
 // ---------------------------------------------------------------------------
 // Policy — configuration over codification. Thresholds are data with
@@ -158,6 +168,10 @@ export interface PracticeCheck {
   readonly method?: string;
   readonly path: string;
   readonly body?: unknown;
+  /** Extra request headers (e.g. content-type/authorization for a rawBody check). */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Raw request body, sent verbatim instead of JSON-encoding `body`. */
+  readonly rawBody?: string;
   readonly expectStatus?: number;
 }
 
@@ -360,8 +374,13 @@ async function loadPackageHandlers(
   // The host seam: package code builds real endGO endpoints +
   // middleware without resolving a bare `endgo` specifier from a
   // data: URL. Separate instances for STAGE and LIVE so practice
-  // traffic cannot pollute live state.
-  const host = { endGO };
+  // traffic cannot pollute live state. The sdep slice lets a package
+  // mount its own SDEP control plane (SDEP deploying SDEP).
+  const host = {
+    endGO,
+    defineEndpoint,
+    sdep: { createSdep, defineSdepControlEndpoint, parseSdepStatement },
+  };
   const stage = (createHandler as (h: typeof host) => unknown)(host);
   const live = (createHandler as (h: typeof host) => unknown)(host);
   if (typeof stage !== 'function' || typeof live !== 'function') {
@@ -415,10 +434,10 @@ export class DeploymentManager {
   readonly policy: DeploymentPolicy;
   readonly servicePath: string;
   /**
-   * The SDEP plane underneath. Exposed deliberately: it is the seam
-   * SDEP provides, and holding it bypasses this manager's gate —
-   * that gap is a pending truth (deployment.pending.ts), not a
-   * feature to use in production wiring.
+   * The SDEP plane underneath, with the manager's practice gate and
+   * policy wired in: direct PROMOTE without practice and DEPLOY TO
+   * LIVE through this plane are refused by the same rules the
+   * manager enforces.
    */
   readonly plane: ReturnType<typeof createSdep>['plane'];
 
@@ -455,6 +474,21 @@ export class DeploymentManager {
       ...(options.authToken
         ? { authToken: options.authToken }
         : { allowUnauthenticated: true }),
+      policy: {
+        // STAGE first, always: packages reach LIVE only via PROMOTE.
+        deploy: { allowToLive: false },
+        // STAGE is reachable only through the manager, never by a
+        // data-plane caller asking for it with a header.
+        dispatch: { stageHeader: 'deny' },
+      },
+      promoteGuard: ({ version }) => {
+        const record = [...this.packages.values()].find((r) => r.sdepVersion === version);
+        if (!record) {
+          return `PROMOTE refused: ${version} is not a package this manager staged`;
+        }
+        const refusal = this.practiceGateRefusal(record);
+        return refusal ? `${refusal.code}: ${refusal.message}` : true;
+      },
     });
     this.plane = this.sdep.plane;
   }
@@ -798,10 +832,12 @@ export class DeploymentManager {
   }
 
   private dispatchStage(check: PracticeCheck): Promise<Response> {
-    const headers = new Headers({ [ENV_HEADER]: 'STAGE' });
+    const headers = new Headers({ [ENV_HEADER]: 'STAGE', ...(check.headers ?? {}) });
     let body: string | undefined;
-    if (check.body !== undefined) {
-      headers.set('content-type', 'application/json');
+    if (check.rawBody !== undefined) {
+      body = check.rawBody;
+    } else if (check.body !== undefined) {
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
       body = JSON.stringify(check.body);
     }
     return this.plane.dispatch(
@@ -820,6 +856,49 @@ export class DeploymentManager {
     return this.enqueue(() => this.promoteInternal(version));
   }
 
+  /**
+   * The practice gate as a pure check, shared by promote() and the
+   * plane's promoteGuard so both paths enforce identical rules.
+   */
+  private practiceGateRefusal(
+    record: PackageRecord,
+  ): { code: string; message: string } | null {
+    const report = [...this.reports].reverse().find((r) => r.digest === record.digest);
+    if (!report) {
+      return {
+        code: 'PRACTICE_REQUIRED',
+        message:
+          `no practice performance for ${record.versionLabel} (${record.digest.slice(0, 12)}…): ` +
+          'promotion requires a passing practice report for the exact package digest',
+      };
+    }
+    if (!report.passed) {
+      return {
+        code: 'PRACTICE_FAILED',
+        message: `latest practice for ${record.versionLabel} failed: ${report.reasons.join('; ')}`,
+      };
+    }
+    const hookedAt = this.quarantinedAt.get(record.digest);
+    if (hookedAt !== undefined && Date.parse(report.finishedAt) <= hookedAt) {
+      return {
+        code: 'PRACTICE_REQUIRED',
+        message:
+          `${record.versionLabel} was pulled by the big hook and is quarantined: ` +
+          'a fresh practice performance after the hook is required before it can return to LIVE',
+      };
+    }
+    const ageMs = this.nowFn() - Date.parse(report.finishedAt);
+    if (ageMs > this.policy.practice.maxPracticeAgeMs) {
+      return {
+        code: 'PRACTICE_STALE',
+        message:
+          `practice report for ${record.versionLabel} is ${ageMs}ms old, ` +
+          `policy maxPracticeAgeMs is ${this.policy.practice.maxPracticeAgeMs}`,
+      };
+    }
+    return null;
+  }
+
   private async promoteInternal(version: string): Promise<PackageSummary> {
     const record = this.resolvePackage(version);
     const refuse = async (code: string, message: string): Promise<never> => {
@@ -829,36 +908,9 @@ export class DeploymentManager {
     if (this.liveDigest === record.digest) {
       return refuse('ALREADY_LIVE', `${record.versionLabel} is already LIVE`);
     }
-    const report = [...this.reports].reverse().find((r) => r.digest === record.digest);
-    if (!report) {
-      return refuse(
-        'PRACTICE_REQUIRED',
-        `no practice performance for ${record.versionLabel} (${record.digest.slice(0, 12)}…): ` +
-          'promotion requires a passing practice report for the exact package digest',
-      );
-    }
-    if (!report.passed) {
-      return refuse(
-        'PRACTICE_FAILED',
-        `latest practice for ${record.versionLabel} failed: ${report.reasons.join('; ')}`,
-      );
-    }
-    const hookedAt = this.quarantinedAt.get(record.digest);
-    if (hookedAt !== undefined && Date.parse(report.finishedAt) <= hookedAt) {
-      return refuse(
-        'PRACTICE_REQUIRED',
-        `${record.versionLabel} was pulled by the big hook and is quarantined: ` +
-          'a fresh practice performance after the hook is required before it can return to LIVE',
-      );
-    }
-    const ageMs = this.nowFn() - Date.parse(report.finishedAt);
-    if (ageMs > this.policy.practice.maxPracticeAgeMs) {
-      return refuse(
-        'PRACTICE_STALE',
-        `practice report for ${record.versionLabel} is ${ageMs}ms old, ` +
-          `policy maxPracticeAgeMs is ${this.policy.practice.maxPracticeAgeMs}`,
-      );
-    }
+    const gateRefusal = this.practiceGateRefusal(record);
+    if (gateRefusal) return refuse(gateRefusal.code, gateRefusal.message);
+    const report = [...this.reports].reverse().find((r) => r.digest === record.digest)!;
     await this.plane.execute(
       parseSdepStatement(
         `PROMOTE ${this.servicePath}${record.sdepVersion} TO LIVE FLOW IMMEDIATE;`,
@@ -924,13 +976,13 @@ export class DeploymentManager {
   // -- live data plane + auto-rollback ------------------------------------
 
   /**
-   * Dispatch a request to LIVE. Incoming environment headers are
-   * stripped: STAGE is reachable only through the manager, never by
-   * a data-plane caller asking for it.
+   * Dispatch a request to LIVE. The plane's policy
+   * dispatch.stageHeader='deny' makes any incoming
+   * x-sdep-environment header inert: STAGE is reachable only through
+   * the manager, never by a data-plane caller asking for it.
    */
   async dispatchLive(request: Request): Promise<Response> {
     const headers = new Headers(request.headers);
-    headers.delete('x-sdep-environment');
     headers.set(ENV_HEADER, 'LIVE');
     // Rebuild rather than mutate: Request headers are immutable, and
     // buffering the body keeps this portable across Bun/Node.

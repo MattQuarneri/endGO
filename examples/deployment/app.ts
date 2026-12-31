@@ -45,7 +45,7 @@ export { samplePackage } from './packages.js';
 export interface DeploymentApp {
   readonly fetch: (request: Request) => Promise<Response>;
   readonly manager: DeploymentManager;
-  /** SDEP plane underneath (see manager.ts: holding it bypasses the gate). */
+  /** SDEP plane underneath, practice gate + policy wired in (see manager.ts). */
   readonly plane: DeploymentManager['plane'];
 }
 
