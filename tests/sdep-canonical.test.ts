@@ -862,3 +862,40 @@ describe('SDEP canonical composable endpoint', () => {
     expect(get2.status).toBe(400);
   });
 });
+
+describe('SDEP idempotency concurrency', () => {
+  test('concurrent duplicate is REQUEST_IN_FLIGHT; failed mutation releases key', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let failFirst = true;
+    const sdep = createSdep({
+      allowUnauthenticated: true,
+      artifactResolver: async () => {
+        await gate;
+        if (failFirst) return undefined; // ARTIFACT_INVALID
+        return { signature: 'REQ_RES' as const, handler: () => new Response('v1') };
+      },
+    });
+    const post = () =>
+      sdep.control(
+        new Request('https://x/v1/sdep', {
+          method: 'POST',
+          headers: { 'content-type': 'application/sdep', 'idempotency-key': 'race-1' },
+          body: deploy('slow-source', 'STAGE'),
+        }),
+      );
+    const first = post();
+    const duplicate = post();
+    const dupRes = await duplicate;
+    expect(dupRes.status).toBe(409);
+    expect(((await dupRes.json()) as any).error.code).toBe('REQUEST_IN_FLIGHT');
+    release();
+    const firstRes = await first;
+    expect(firstRes.status).toBe(422); // failed mutation
+    failFirst = false;
+    const retry = await post(); // same key released after failure
+    expect(retry.status).toBe(200);
+  });
+});

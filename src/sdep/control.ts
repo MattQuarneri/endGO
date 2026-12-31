@@ -213,6 +213,10 @@ async function sha256Hex(text: string): Promise<string> {
  */
 export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMiddleware {
   const runtime = runtimeFrom(source);
+  // In-process in-flight claims, set synchronously after fingerprinting
+  // so a concurrent duplicate cannot slip between the store check and
+  // the store write (the store seam may be async).
+  const inflight = new Map<string, string>();
   return async (ctx, next) => {
     const request = ctx.request.raw;
     const locals = await ensureParsed(request);
@@ -228,6 +232,34 @@ export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMi
     }
     const storeKey = `${actor.subject}\n${key}`;
     const fingerprint = await sha256Hex((locals.body ?? '').trim().replace(/\s+/g, ' '));
+    const claimed = inflight.get(storeKey);
+    if (claimed !== undefined) {
+      if (claimed !== fingerprint) {
+        throw new SdepError(
+          'IDEMPOTENCY_MISMATCH',
+          'Idempotency-Key reused with a different statement body',
+        );
+      }
+      throw new SdepError(
+        'REQUEST_IN_FLIGHT',
+        'a request with the same Idempotency-Key is still executing',
+      );
+    }
+    inflight.set(storeKey, fingerprint);
+    try {
+      return await executeIdempotent(runtime, storeKey, fingerprint, next);
+    } finally {
+      inflight.delete(storeKey);
+    }
+  };
+}
+
+async function executeIdempotent(
+  runtime: ControlRuntime,
+  storeKey: string,
+  fingerprint: string,
+  next: () => Promise<Response>,
+): Promise<Response> {
     const nowMs = runtime.nowMs();
     const existing = await runtime.store.getIdempotency(storeKey);
     if (existing) {
@@ -268,10 +300,12 @@ export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMi
         },
       };
     })();
+    const pending = run.then((x) => x.captured);
+    pending.catch(() => undefined);
     await runtime.store.putIdempotency(storeKey, {
       fingerprint,
       expiresMs: nowMs + runtime.policy.idempotency.ttlMs,
-      pending: run.then((x) => x.captured),
+      pending,
     });
     try {
       const { response, captured } = await run;
@@ -289,7 +323,6 @@ export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMi
       await runtime.store.deleteIdempotency(storeKey);
       throw err;
     }
-  };
 }
 
 function terminalHandler(plane: SdepControlPlane) {
