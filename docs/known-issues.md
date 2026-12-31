@@ -48,8 +48,10 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
     Desired: signed upload verification before code loads. (§5, §7)
 14. ~~SDEP core does not enforce the practice gate~~ — graduated
     2026-12-30: `options.promoteGuard` seam in the protocol, wired
-    by the deployment manager by default, so direct PROMOTE through
-    the manager's plane is gated (tests/sdep-deployment-proof.test.ts).
+    by the deployment manager by default, so every LIVE-entry verb
+    (PROMOTE, ROUTE IN LIVE, ROLLBACK IN LIVE, DEPLOY TO LIVE, and
+    DELAYED activation) through the manager's plane is gated
+    (tests/sdep-deployment-proof.test.ts, tests/sdep-adversarial.test.ts).
     An unconfigured plane still promotes without a gate, by design.
 15. Polyglot/wasm packages do not execute: `RUNTIME wasm` is a
     label SDEP checks against the advertised list; only JS handlers
@@ -70,6 +72,22 @@ SDEP truths 17–22 in sdep-canonical.design.md §1:
     wire verb does not parse. (#26)
 22. META POLICY provenance: META CAPABILITIES reports effective
     policy values, not where each value came from. (#27)
+23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
+    `eventSink` run under the per-service lock and must not re-enter
+    `plane.execute()` for the same service (deadlock; no timeout).
+    Health probes may re-enter dispatch. Desired: re-entrancy
+    detection or a guard timeout policy.
+24. SDEP idempotency across processes: the in-flight claim is
+    in-process (shared per store); two processes sharing a durable
+    store can both execute a duplicate whose pending record is not
+    yet visible. Desired: store compare-and-swap claim.
+25. SDEP empty-scopes actor is unrestricted (compatibility,
+    sdep-canonical.design.md #42): hosts that scope get enforcement;
+    `authorize()` returning `scopes: []` grants full control.
+    Tightening is Matthew's call.
+26. `ctx.invoke(routeKey, payload, {environment})` lets a handler in
+    one environment invoke the other (STAGE code can call LIVE) with
+    the caller's actor; no per-environment invoke policy yet.
 
 ## Known issues without pending tests yet
 
