@@ -69,16 +69,22 @@ interface ControlRuntime {
 }
 
 const runtimeByOptions = new WeakMap<SdepOptions, ControlRuntime>();
+const runtimeByPlane = new WeakMap<SdepControlPlane, ControlRuntime>();
 
 function runtimeFrom(source: SdepControlPlane | SdepOptions): ControlRuntime {
   if (source instanceof SdepControlPlane) {
-    return {
-      plane: source,
-      opts: source.opts,
-      policy: source.policy,
-      store: source.store,
-      nowMs: () => (source.opts.now ? source.opts.now() : Date.now()),
-    };
+    let runtime = runtimeByPlane.get(source);
+    if (!runtime) {
+      runtime = {
+        plane: source,
+        opts: source.opts,
+        policy: source.policy,
+        store: source.store,
+        nowMs: () => (source.opts.now ? source.opts.now() : Date.now()),
+      };
+      runtimeByPlane.set(source, runtime);
+    }
+    return runtime;
   }
   let runtime = runtimeByOptions.get(source);
   if (!runtime) {
@@ -129,7 +135,8 @@ async function ensureParsed(request: Request): Promise<SdepRequestLocals> {
     throw new SdepError('SYNTAX_ERROR', 'SDEP control plane accepts POST /v1/sdep only');
   }
   const contentType = request.headers.get('content-type') ?? '';
-  if (!contentType.toLowerCase().startsWith('application/sdep')) {
+  const mediaType = contentType.split(';')[0].trim().toLowerCase();
+  if (mediaType !== 'application/sdep') {
     throw new SdepError(
       'SYNTAX_ERROR',
       `Content-Type must be application/sdep, got ${contentType || '(none)'}`,
@@ -158,19 +165,52 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Authenticated actors, keyed by request AND runtime. The public
+ * sdepLocals().actor is informational only: trusting it would let a
+ * Request object first authenticated against one plane (or mutated
+ * by user middleware) carry that actor into another plane's pipeline.
+ */
+const actorByRequest = new WeakMap<Request, Map<ControlRuntime, SdepActor>>();
+
+function validatedActor(actor: SdepActor): SdepActor {
+  if (
+    typeof actor.subject !== 'string' ||
+    actor.subject.length === 0 ||
+    !Array.isArray(actor.scopes) ||
+    actor.scopes.some((scope) => typeof scope !== 'string')
+  ) {
+    throw new SdepError('UNAUTHORIZED', 'authorize() returned a malformed actor');
+  }
+  // Copy + freeze: later mutation of the host's object/array must not
+  // widen the actor this request was authenticated as.
+  return Object.freeze({
+    subject: actor.subject,
+    scopes: Object.freeze([...actor.scopes]),
+  });
+}
+
 async function ensureActor(
   runtime: ControlRuntime,
   request: Request,
   locals: SdepRequestLocals,
 ): Promise<SdepActor> {
-  if (locals.actor) return locals.actor;
+  const cached = actorByRequest.get(request)?.get(runtime);
+  if (cached) return cached;
   const stmt = locals.statement!;
   const header = request.headers.get('authorization') ?? '';
   const token = /^Bearer\s+(.+)$/i.exec(header)?.[1] ?? null;
   const opts = runtime.opts;
   let actor: SdepActor | null | false;
-  if (opts.authorize) actor = await opts.authorize(token, stmt);
-  else if (opts.authToken !== undefined) {
+  if (opts.authorize) {
+    const maybeActor = opts.authorize(token, stmt);
+    // Validate/copy a synchronously-returned actor before yielding,
+    // so same-tick mutation of the host's object cannot widen it.
+    actor =
+      maybeActor instanceof Promise
+        ? await maybeActor
+        : maybeActor && validatedActor(maybeActor);
+  } else if (opts.authToken !== undefined) {
     actor =
       token !== null && constantTimeEqual(token, opts.authToken)
         ? { subject: 'sdep-operator', scopes: ['sdep:admin'] }
@@ -178,6 +218,7 @@ async function ensureActor(
   } else if (opts.allowUnauthenticated) actor = { subject: 'anonymous', scopes: [] };
   else actor = null;
   if (!actor) throw new SdepError('UNAUTHORIZED', 'missing or invalid bearer token');
+  actor = validatedActor(actor);
   try {
     checkSdepScopes(actor, stmt);
   } catch (err) {
@@ -186,6 +227,12 @@ async function ensureActor(
     }
     throw err;
   }
+  let byRuntime = actorByRequest.get(request);
+  if (!byRuntime) {
+    byRuntime = new Map();
+    actorByRequest.set(request, byRuntime);
+  }
+  byRuntime.set(runtime, actor);
   locals.actor = actor;
   return actor;
 }
@@ -211,12 +258,53 @@ async function sha256Hex(text: string): Promise<string> {
  * detection, policy TTL with expired-record eviction. Failed
  * mutations release the key so they can be retried.
  */
+/**
+ * In-process in-flight claims, shared by every middleware instance
+ * backed by the same store (two mounted endpoints, hand-composed
+ * pipelines): set synchronously after fingerprinting so a concurrent
+ * duplicate cannot slip between the store check and the store write
+ * (the store seam may be async). Cross-process duplicates still rely
+ * on the store's pending record.
+ */
+const inflightByStore = new WeakMap<SdepStore, Map<string, string>>();
+
+function inflightFor(store: SdepStore): Map<string, string> {
+  let inflight = inflightByStore.get(store);
+  if (!inflight) {
+    inflight = new Map();
+    inflightByStore.set(store, inflight);
+  }
+  return inflight;
+}
+
+/** Collapse whitespace runs outside quoted strings only. */
+function normalizeStatementBody(body: string): string {
+  let out = '';
+  let quote: string | undefined;
+  let pendingSpace = false;
+  for (const ch of body.trim()) {
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'") {
+      if (pendingSpace && out) out += ' ';
+      pendingSpace = false;
+      quote = ch;
+      out += ch;
+    } else if (/\s/.test(ch)) {
+      pendingSpace = true;
+    } else {
+      if (pendingSpace && out) out += ' ';
+      pendingSpace = false;
+      out += ch;
+    }
+  }
+  return out;
+}
+
 export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMiddleware {
   const runtime = runtimeFrom(source);
-  // In-process in-flight claims, set synchronously after fingerprinting
-  // so a concurrent duplicate cannot slip between the store check and
-  // the store write (the store seam may be async).
-  const inflight = new Map<string, string>();
+  const inflight = inflightFor(runtime.store);
   return async (ctx, next) => {
     const request = ctx.request.raw;
     const locals = await ensureParsed(request);
@@ -230,8 +318,8 @@ export function sdepIdempotency(source: SdepControlPlane | SdepOptions): endGOMi
         `Idempotency-Key header is required on mutating verb ${stmt.command}`,
       );
     }
-    const storeKey = `${actor.subject}\n${key}`;
-    const fingerprint = await sha256Hex((locals.body ?? '').trim().replace(/\s+/g, ' '));
+    const storeKey = JSON.stringify([actor.subject, key]);
+    const fingerprint = await sha256Hex(normalizeStatementBody(locals.body ?? ''));
     const claimed = inflight.get(storeKey);
     if (claimed !== undefined) {
       if (claimed !== fingerprint) {
@@ -288,19 +376,16 @@ async function executeIdempotent(
         }
       }
     }
-    const run = (async () => {
-      const response = await next();
-      const body = await response.clone().text();
-      return {
-        response,
-        captured: {
-          status: response.status,
-          body,
-          etag: response.headers.get('etag') ?? undefined,
-        },
-      };
-    })();
-    const pending = run.then((x) => x.captured);
+    // Claim the key in the store BEFORE executing: if the claim write
+    // fails, nothing has mutated and the client may safely retry.
+    let resolvePending!: (captured: { status: number; body: string; etag?: string }) => void;
+    let rejectPending!: (err: unknown) => void;
+    const pending = new Promise<{ status: number; body: string; etag?: string }>(
+      (resolve, reject) => {
+        resolvePending = resolve;
+        rejectPending = reject;
+      },
+    );
     pending.catch(() => undefined);
     await runtime.store.putIdempotency(storeKey, {
       fingerprint,
@@ -308,19 +393,34 @@ async function executeIdempotent(
       pending,
     });
     try {
-      const { response, captured } = await run;
-      if (captured.status >= 400) {
-        await runtime.store.deleteIdempotency(storeKey);
-      } else {
-        await runtime.store.putIdempotency(storeKey, {
-          fingerprint,
-          expiresMs: nowMs + runtime.policy.idempotency.ttlMs,
-          done: captured,
-        });
+      const response = await next();
+      const body = await response.clone().text();
+      const captured = {
+        status: response.status,
+        body,
+        etag: response.headers.get('etag') ?? undefined,
+      };
+      resolvePending(captured);
+      try {
+        if (captured.status >= 400) {
+          await runtime.store.deleteIdempotency(storeKey);
+        } else {
+          await runtime.store.putIdempotency(storeKey, {
+            fingerprint,
+            expiresMs: nowMs + runtime.policy.idempotency.ttlMs,
+            done: captured,
+          });
+        }
+      } catch (err) {
+        // The mutation already happened; failing the response would
+        // invite a duplicate retry. Keep the pending record (retries
+        // see REQUEST_IN_FLIGHT until expiry) and log.
+        runtime.opts.logger?.error('[sdep] idempotency record write failed', err);
       }
       return response;
     } catch (err) {
-      await runtime.store.deleteIdempotency(storeKey);
+      rejectPending(err);
+      await Promise.resolve(runtime.store.deleteIdempotency(storeKey)).catch(() => undefined);
       throw err;
     }
 }
@@ -330,7 +430,10 @@ function terminalHandler(plane: SdepControlPlane) {
     const request = ctx.request.raw;
     const locals = await ensureParsed(request);
     const stmt = locals.statement!;
-    const actor = locals.actor ?? { subject: 'anonymous', scopes: [] };
+    const actor = actorByRequest.get(request)?.get(runtimeFrom(plane));
+    if (!actor) {
+      throw new SdepError('UNAUTHORIZED', 'SDEP control endpoint requires sdepAuth before the terminal');
+    }
     if (stmt.command === 'META' && (stmt as MetaStatement).capabilities) {
       return new Response(JSON.stringify(plane.capabilities()), {
         status: 200,

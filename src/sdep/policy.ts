@@ -117,7 +117,9 @@ export function resolveSdepPolicy(input: SdepPolicyInput = {}): SdepPolicy {
       bad(`policy.${section} must be an object`);
     }
     for (const key of Object.keys(given)) {
-      if (!(key in defaults)) {
+      // Own keys only: `key in defaults` would accept __proto__ /
+      // constructor / toString via the prototype chain.
+      if (!Object.keys(defaults).includes(key)) {
         bad(
           `unknown policy key ${JSON.stringify(`${section}.${key}`)} ` +
             `(known: ${Object.keys(defaults).map((k) => `${section}.${k}`).join(', ')})`,
@@ -171,6 +173,9 @@ export function resolveSdepPolicy(input: SdepPolicyInput = {}): SdepPolicy {
     bad('policy.webhook.allowedHosts must be an array of non-empty host strings');
   }
 
+  // Copy + freeze the one reference-typed value so later mutation of
+  // the caller's array cannot widen the resolved policy.
+  merged.webhook.allowedHosts = Object.freeze([...policy.webhook.allowedHosts]);
   for (const section of SECTIONS) Object.freeze(merged[section]);
   return Object.freeze(policy);
 }
