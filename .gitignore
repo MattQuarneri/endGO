@@ -156,3 +156,6 @@ cloudC.plan.md
 gateway-development-plan.md
 docs/Why endGO.md
 docs/Making endGO a real Hono alternative.md
+# Cloudflare local dev (secrets/state, never commit)
+.dev.vars
+.wrangler/

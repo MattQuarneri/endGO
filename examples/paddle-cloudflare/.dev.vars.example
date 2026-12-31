@@ -1,0 +1,9 @@
+# Copy to .dev.vars for `wrangler dev` (git-ignored; never commit real
+# values). Placeholder values only — the Worker fails closed until
+# every value is real. Vars (PADDLE_ENVIRONMENT, PADDLE_CLIENT_TOKEN,
+# ENDGO_CATALOG_JSON, policy) live in wrangler.toml [vars]; for local
+# dev you may also override them here.
+PADDLE_API_KEY="pdl_sdbx_apikey_placeholder_replace_me"
+PADDLE_WEBHOOK_SECRETS="pdl_ntfset_placeholder_replace_me"
+ENDGO_SERVICE_TOKEN="placeholder_replace_me_service_token"
+ENDGO_VID_SECRET="placeholder_replace_me_vid_secret"

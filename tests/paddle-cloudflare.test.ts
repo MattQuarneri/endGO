@@ -583,7 +583,9 @@ describe('worker checkout + webhook grant', () => {
     const json = (await res.json()) as { transactionId: string };
     expect(json.transactionId).toBeTruthy();
     expect(calls[0].url).toBe('https://sandbox-api.paddle.com/transactions');
-    expect(JSON.parse(calls[0].body).custom_data).toEqual({ uid: 'u1' });
+    const customData = JSON.parse(calls[0].body).custom_data;
+    expect(customData.uid).toBe('u1');
+    expect(customData.order_ref).toBeTruthy();
     const unknown = await req('/checkout', {
       method: 'POST', token: SECRETS.service, body: { sku: 'nope', uid: 'u1' },
     });

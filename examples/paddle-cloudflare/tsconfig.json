@@ -1,0 +1,25 @@
+{
+  // Strict typecheck for the example Worker against this checkout.
+  // Run from repo root:
+  //   npx tsc -p examples/paddle-cloudflare/tsconfig.json
+  // (Examples are not part of `npm run check:all`.)
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "paths": {
+      "node:fs/promises": ["../../src/platform/node-fs-promises.d.ts"],
+      "node:http": ["../../src/platform/node-http.d.ts"],
+      "node:net": ["../../src/platform/node-net.d.ts"],
+      "node:dgram": ["../../src/platform/node-dgram.d.ts"],
+      "node:http2": ["../../src/platform/node-http2.d.ts"],
+      "bun:sqlite": ["../../src/platform/bun-sqlite.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}

@@ -1,0 +1,49 @@
+# endGO Paddle-on-Cloudflare example Worker.
+# Runbook: README.md in this folder. Design: ../../docs/paddle-cloudflare.design.md
+#
+# Placeholders only — no real IDs or secrets in this file. Secrets are
+# set with `wrangler secret put` (see README), never here. Vars below
+# are non-secret but still must be replaced with your sandbox values;
+# the Worker fails closed (503 config_error) until they are real.
+
+name = "endgo-paddle-cloudflare"
+main = "src/worker.ts"
+compatibility_date = "2026-11-10"
+
+# D1 = truth (ledger + records). Create with:
+#   npx wrangler d1 create endgo-commerce
+# then paste the returned database_id here.
+[[d1_databases]]
+binding = "DB"
+database_name = "endgo-commerce"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# KV = derived-entitlement cache only (optional; delete this block and
+# the Worker derives from D1 on every read). Create with:
+#   npx wrangler kv namespace create ENTITLEMENT_CACHE
+# then paste the returned id here.
+[[kv_namespaces]]
+binding = "ENTITLEMENT_CACHE"
+id = "00000000000000000000000000000000"
+
+[vars]
+# Explicit environment, no default. Start sandbox; go live by changing
+# this AND every key/token/catalog binding to its live counterpart.
+PADDLE_ENVIRONMENT = "sandbox"
+# Publishable Paddle.js client token (test_… sandbox / live_… live).
+# Placeholder: the Worker refuses to serve until replaced.
+PADDLE_CLIENT_TOKEN = "test_placeholder_replace_me"
+# Catalog JSON: array of items with REAL sandbox pri_… price IDs from
+# your Paddle sandbox. Placeholder price IDs fail catalog validation.
+ENDGO_CATALOG_JSON = "[{\"sku\":\"app.pro\",\"kind\":\"digital\",\"provider\":\"paddle\",\"providerPriceId\":\"pri_placeholder_replace_me\",\"grants\":[\"app.pro\"],\"priceMinor\":2000,\"currency\":\"USD\",\"agentPurchasable\":true}]"
+# Policy (shipped defaults awaiting ratification, not decisions):
+# past-due immediate revoke; entitlement cache TTL 60s (0 disables).
+ENDGO_PAST_DUE_POLICY = "revoke"
+ENDGO_ENTITLEMENT_CACHE_TTL_SEC = "60"
+
+# Secrets (NOT here — `npx wrangler secret put <NAME>` each):
+#   PADDLE_API_KEY          pdl_sdbx_… / pdl_live_…
+#   PADDLE_WEBHOOK_SECRETS  notification-destination secret(s), comma-separated for rotation
+#   ENDGO_SERVICE_TOKEN     self-chosen, >= 16 chars
+#   ENDGO_VID_SECRET        self-chosen, >= 16 chars
