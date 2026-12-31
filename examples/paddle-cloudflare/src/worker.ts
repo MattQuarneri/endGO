@@ -485,7 +485,12 @@ document.querySelectorAll('button[data-sku]').forEach((button) => {
         const item = typeof body.sku === 'string' ? commerce.catalog.bySku(body.sku) : undefined;
         if (!item) return json(400, { error: 'unknown_sku' });
         const quantity = body.quantity === undefined ? 1 : body.quantity;
-        if (!Number.isInteger(quantity) || (quantity as number) < 1) {
+        if (
+          !Number.isInteger(quantity) ||
+          (quantity as number) < 1 ||
+          (item.maxQuantityPerOrder !== undefined &&
+            (quantity as number) > item.maxQuantityPerOrder)
+        ) {
           return json(400, { error: 'quantity_invalid' });
         }
         try {

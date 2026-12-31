@@ -274,6 +274,7 @@ describe('D1 commerce store', () => {
     const store = createD1CommerceStore(new FakeD1());
     await expect(store.putRecord('c', 'id', undefined)).rejects.toThrow(/undefined/);
     await expect(store.putRecordIfAbsent!('c', 'id', undefined)).rejects.toThrow(/undefined/);
+    await expect(store.putRecord('c', 'id', { n: Number.NaN })).rejects.toThrow(/finite/);
   });
 
   test('schema constant matches example migration file', () => {

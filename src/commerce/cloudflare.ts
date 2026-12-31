@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS commerce_records (
 
 /** Canonical JSON: recursively sorted object keys, so string equality is deep equality. */
 function canonicalJson(value: unknown): string {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new CommerceError('record_non_finite', 'commerce record numbers must be finite');
+  }
   if (value === null || typeof value !== 'object') {
     const json = JSON.stringify(value);
     if (json === undefined) {
