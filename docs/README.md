@@ -51,6 +51,7 @@ followed them; where that happens the table says so.
 | --- | --- | --- |
 | [SDEP_Unified_Event_model_implemented_by_endGO.md](./SDEP_Unified_Event_model_implemented_by_endGO.md) | Canonical Unified Event Model: five handler signatures, effects, enriched context | implemented (canonical spec) |
 | [unified-sdep-event-plan.md](./unified-sdep-event-plan.md) | Phased plan that built the unified core, ws, rpc | implemented phases 1–3; phase 4 catalog seam only; phase 5 not started |
+| [sdep-canonical.design.md](./sdep-canonical.design.md) | SDEP audit + canonical composable model (policy, endpoint/middleware, pending truths) | implemented (a); pending (b) |
 | [sdep.implementation.md](./sdep.implementation.md) | What the SDEP control plane in `endgo/sdep` actually does | implemented |
 | [sdep.openAPI.json](./sdep.openAPI.json) | OpenAPI description of the SDEP wire surface | spec/reference |
 | [SDEP Spec.md](./SDEP%20Spec.md) | Original SDEP v0.1 specification; Unified Event Model wins on conflict | spec |

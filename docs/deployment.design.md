@@ -104,9 +104,9 @@ not Matthew's decisions, until he ratifies them.
   ledger, LIVE/PREVIOUS).
 - Signed upload verification (a manifest signature checked against a
   trusted key before any code loads).
-- SDEP **core** enforcing the practice gate — today a caller with
-  direct plane access can PROMOTE without practice; the gate is the
-  manager's, not the protocol's.
+- ~~SDEP **core** enforcing the practice gate~~ — graduated
+  2026-12-30 via the `options.promoteGuard` seam wired by the
+  manager (sdep-canonical.design.md #5).
 - Polyglot / wasm package execution (`RUNTIME wasm` is a label in
   SDEP today; only JS handlers run).
 - Durable PREVIOUS across restart (the big hook's target surviving
@@ -118,19 +118,19 @@ From the 2026-12-30 audit of `src/sdep.ts`: SDEP is a real in-memory
 control plane + per-request dispatcher (8 verbs, STAGE/LIVE route
 state, IMMEDIATE/ROLLED/DELAYED flow, preemptive ROLLBACK to a
 single-slot PREVIOUS, guard/health during ROLLED progression, META
-telemetry, bearer auth on the wire handler). It has **no** upload,
-no artifact fetching/unpacking/execution, no persistence, no
-practice gate, and no precondition on PROMOTE; DEPLOY may target
-LIVE directly, and STAGE dispatch is selectable by an unauthenticated
-header. A "deploy" binds a SOURCE string to a handler host code
-already registered.
+telemetry, bearer verification on the wire handler). It has **no**
+upload, no artifact fetching/unpacking/execution, and no
+persistence. (Update 2026-12-30, sdep-canonical slice: PROMOTE now
+has a `promoteGuard` precondition seam, DEPLOY-to-LIVE and the
+STAGE header are policy fields, and the manager wires all three —
+direct plane access no longer bypasses the gate.) A "deploy" binds
+a SOURCE string to a handler host code already registered.
 
 So the example builds the missing deployment system *above* the
 seams SDEP does provide — `registerHandler`, STAGE dispatch,
-`execute(parseSdepStatement(...))`, ROLLBACK — and is honest that
-the enforcement lives in the manager. Anyone holding the plane can
-bypass it; that gap is a pending truth with a failing test, not a
-footnote.
+`execute(parseSdepStatement(...))`, ROLLBACK, `promoteGuard`,
+policy — and the enforcement lives in the manager's configuration
+of the plane.
 
 ## 4. Design: the manager
 
@@ -217,7 +217,5 @@ here); practice checks are synthetic rehearsals, not shadow
 traffic; the ledger hash chain has no key.
 
 Next steps, in order: persistent store binding (the seam the
-pending tests name), signed uploads, then the question of whether
-the practice gate graduates into SDEP core (a protocol decision —
-PROMOTE preconditions change SDEP's contract) or stays a manager
-convention other managers must also honor.
+pending tests name), signed uploads, polyglot execution. (The
+practice gate graduated into the protocol seam 2026-12-30.)

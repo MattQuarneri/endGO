@@ -42,7 +42,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Required on all mutating verbs (all except META). Exact replays within 24h return the cached response with X-SDEP-Idempotent-Replay: true; reuse with a different statement is 422 IDEMPOTENCY_MISMATCH; a concurrent duplicate is 409 REQUEST_IN_FLIGHT.",
+            "description": "Required on all mutating verbs (all except META). Keys are scoped by actor subject. Exact replays within the policy TTL (default/floor 24h) return the cached response with X-SDEP-Idempotent-Replay: true; reuse with a different statement is 422 IDEMPOTENCY_MISMATCH; a concurrent duplicate is 409 REQUEST_IN_FLIGHT; failed mutations release the key.",
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -52,7 +52,7 @@
             "name": "If-Match",
             "in": "header",
             "required": false,
-            "description": "Optimistic locking for ROUTE (and other flow mutations): the flow-generation ETag from META FLOW / a prior mutation. Stale values fail 412 STALE_FLOW_STATE. ROLLBACK always preempts and ignores If-Match.",
+            "description": "Optimistic locking on DEPLOY, PROMOTE, ROUTE, and DROP: the flow-generation ETag from META FLOW / a prior mutation for the target (service, environment) \u2014 DROP without IN checks LIVE, DEPLOY of a new service checks generation \"0\". Stale values fail 412 STALE_FLOW_STATE. ROLLBACK always preempts and ignores If-Match; SUBSCRIBE/UNSUBSCRIBE have no flow state and ignore it.",
             "schema": {
               "type": "string"
             }
@@ -120,7 +120,7 @@
             "description": "Statement executed (or idempotent replay).",
             "headers": {
               "ETag": {
-                "description": "Flow generation for the affected (service, environment); returned on META FLOW and mutating commands.",
+                "description": "Flow generation for the affected (service, environment); returned on META and on DEPLOY/PROMOTE/ROUTE/ROLLBACK/DROP.",
                 "schema": {
                   "type": "string"
                 }
@@ -286,7 +286,7 @@
             }
           },
           "429": {
-            "description": "Control-plane rate limit exceeded (see Retry-After).",
+            "description": "PENDING: RATE_LIMITED is reserved in the error table but no rate limiter is implemented yet (pending-tests/sdep.pending.ts); this response is not currently produced.",
             "content": {
               "application/json": {
                 "schema": {
@@ -909,6 +909,16 @@
                 }
               }
             }
+          },
+          "deployment": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Reconciled deployment capability summary, when the host provides one."
+          },
+          "policy": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Effective SDEP policy values (SdepPolicy; provenance is a pending truth)."
           }
         }
       },
@@ -1024,6 +1034,39 @@
                 }
               }
             }
+          },
+          "previous_version": {
+            "$ref": "#/components/schemas/Version",
+            "description": "Version ROLLBACK TO PREVIOUS would restore, when recorded."
+          },
+          "transition": {
+            "type": "object",
+            "description": "Active ROLLED/DELAYED transition detail, when one is in flight.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ROLLED",
+                  "DELAYED"
+                ]
+              },
+              "to_version": {
+                "$ref": "#/components/schemas/Version"
+              },
+              "progress_pct": {
+                "type": "number"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "action": {
+                "type": "string"
+              },
+              "activate_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
           }
         }
       },
@@ -1034,7 +1077,8 @@
             "$ref": "#/components/schemas/Version"
           },
           "action": {
-            "type": "string"
+            "type": "string",
+            "description": "DEPLOY/PROMOTE/ROUTE/ROLLBACK/DROP, or <VERB>_REFUSED for audited refusals."
           },
           "actor": {
             "type": "string"
@@ -1060,6 +1104,10 @@
           "timestamp": {
             "type": "string",
             "format": "date-time"
+          },
+          "errorCode": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "Present on <VERB>_REFUSED entries."
           }
         }
       },
@@ -1108,6 +1156,12 @@
             "items": {
               "$ref": "#/components/schemas/HistoryEntry"
             }
+          },
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Binding"
+            }
           }
         }
       },
@@ -1140,7 +1194,7 @@
           "occurred_at",
           "channel"
         ],
-        "description": "Webhook/sink delivery envelope (lifecycle, heartbeat, alert channels). Deliveries are HMAC-signed (X-SDEP-Signature: sha256=<hmac> over raw body, X-SDEP-Timestamp) with at-least-once retries in the delivery slice; event_id is the consumer idempotency key.",
+        "description": "Webhook/sink delivery envelope (lifecycle, heartbeat, alert channels). Events are emitted to the host sink and the in-memory outbox today; the signed HTTP webhook delivery engine (X-SDEP-Signature HMAC, retries) is a pending truth (pending-tests/sdep.pending.ts). event_id is the consumer idempotency key.",
         "properties": {
           "event_id": {
             "type": "string",
@@ -1428,6 +1482,47 @@
           },
           "interval": {
             "type": "string"
+          },
+          "owner": {
+            "type": "string",
+            "description": "Subject that created the subscription; UNSUBSCRIBE requires the owner or sdep:admin."
+          }
+        }
+      },
+      "Binding": {
+        "type": "object",
+        "description": "Effective per-version binding facts (extensions doc), returned in every META response.",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/Version"
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "signature": {
+            "$ref": "#/components/schemas/Signature"
+          },
+          "shape": {
+            "type": "string"
+          },
+          "affinity": {
+            "$ref": "#/components/schemas/Affinity"
+          },
+          "source": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string",
+            "description": "Artifact digest hex, when the binding carried one."
+          },
+          "environments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Environment"
+            }
+          },
+          "bound": {
+            "type": "boolean"
           }
         }
       }

@@ -5,15 +5,18 @@ non-working/underspecified work) and next steps bridging documented
 intention ([policy.design.md](./policy.design.md),
 [deployment.design.md](./deployment.design.md), step 1) and code
 (step 4). Pending truths are specified by failing tests in
-`pending-tests/policy.pending.ts` and
-`pending-tests/deployment.pending.ts` (`npm run test:pending` runs
-both); this file is the prose index of that gap. Updated 2026-12-30.
+`pending-tests/policy.pending.ts`,
+`pending-tests/deployment.pending.ts`, and
+`pending-tests/sdep.pending.ts` (`npm run test:pending` runs all
+three); this file is the prose index of that gap. Updated 2026-12-30
+(SDEP canonical-model slice, docs/sdep-canonical.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-16 pending tests, 0 passing — by design. Policy truths 1–11 name
+21 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2; deployment truths
-12–16 in deployment.design.md §2/§7:
+12–16 in deployment.design.md §2/§7 (14 graduated 2026-12-30);
+SDEP truths 17–22 in sdep-canonical.design.md §1:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -43,15 +46,30 @@ their desired truth in policy.design.md §2; deployment truths
     match the manifest, not that the manifest is trusted; uploaded
     code is trusted code execution gated only by the bearer token.
     Desired: signed upload verification before code loads. (§5, §7)
-14. SDEP core does not enforce the practice gate: a caller with
-    direct plane access can PROMOTE without practice. The gate is
-    the example manager's convention, not the protocol's. (§3, §7)
+14. ~~SDEP core does not enforce the practice gate~~ — graduated
+    2026-12-30: `options.promoteGuard` seam in the protocol, wired
+    by the deployment manager by default, so direct PROMOTE through
+    the manager's plane is gated (tests/sdep-deployment-proof.test.ts).
+    An unconfigured plane still promotes without a gate, by design.
 15. Polyglot/wasm packages do not execute: `RUNTIME wasm` is a
     label SDEP checks against the advertised list; only JS handlers
     run. (§7)
 16. PREVIOUS (the big hook's target) is a single in-memory slot:
-    lost on restart, toggles on rollback, remembers only
-    `routes[0]` of a split. Desired: durable PREVIOUS. (§7)
+    lost on restart, remembers only `routes[0]` of a split.
+    (Toggle-vs-consume is now `policy.rollback.previousMode`,
+    default toggle.) Desired: durable PREVIOUS. (§7)
+17. Webhook delivery engine: subscriptions emit to sink/outbox
+    only; no signed HTTP delivery, retries, or backoff.
+    (sdep-canonical §1 #22)
+18. IMMEDIATE guard watch: GUARD on an IMMEDIATE flow is stored,
+    never watched after the swap. (#23)
+19. AFFINITY pinning: SESSION/REQUESTOR affinity is recorded and
+    exposed, not enforced in dispatch. (#24)
+20. Rate limiting: `RATE_LIMITED`/429 reserved, no limiter. (#25)
+21. RESUME grammar verb: `plane.resume()` exists in-process; the
+    wire verb does not parse. (#26)
+22. META POLICY provenance: META CAPABILITIES reports effective
+    policy values, not where each value came from. (#27)
 
 ## Known issues without pending tests yet
 
@@ -104,6 +122,14 @@ Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
 `requiredChecks [health, list-notes, create-note]`,
 `maxPracticeAgeMs 15m`, `retention.keepVersions 5`,
 `autoRollback {enabled, windowRequests 20, maxErrorRate 0.5}`.
+SDEP (`DEFAULT_SDEP_POLICY`, sdep-canonical.design.md §2):
+`deploy.allowToLive true`, `promote.requireStaged false`,
+`dispatch.stageHeader 'allow'`, `idempotency.ttlMs 24h` (floor),
+`retention` unlimited (0/0), `guard {threatRatio 0.8, minSamples 1}`,
+`telemetry.maxSamples 100000`, `rollback.previousMode 'toggle'`,
+`webhook.allowedHosts []`; capability lists (runtimes incl. wasm/
+go/python the JS binding cannot execute) likewise shipped defaults
+awaiting ratification — hosts narrow via options.
 
 ## Next steps (sequence)
 
@@ -123,9 +149,11 @@ Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment.design
 5. **Privacy/retention + hardcoded tail:** consent categories, offer
    weights, Guard weights/decay, cache bounds.
 6. **Deployment durability:** persistent store binding (pending
-   tests 12, 16), signed uploads (13), then the protocol question —
-   practice gate in SDEP core (14) or manager convention — and
-   polyglot execution (15) last.
+   tests 12, 16), signed uploads (13), polyglot execution (15) last.
+   (Practice gate graduated 2026-12-30, see 14.)
+7. **SDEP pending truths:** webhook delivery (17), IMMEDIATE guard
+   watch (18), AFFINITY pinning (19), rate limiting (20), RESUME
+   verb (21), META POLICY provenance (22) — order is Matthew's call.
 
 Each wave: adversarial review before merge, full gate
 (`check:all`, default suite, build, package smoke), compare-verified.

@@ -297,9 +297,14 @@ subpath exports, never imported by the root entry:
   route manifest; `createRpcHandler` / `registerRpcRoutes` serve it;
   transports HTTP unary, multiplexed WS frames, internal invoke, or
   `auto` (WS with HTTP fallback on connection failure).
-- **`endgo/sdep`** — SDEP deployment control plane (`POST /v1/sdep`,
-  `createSdep()`) and data-plane dispatch over the unified core.
-  See [sdep.implementation.md](./sdep.implementation.md).
+- **`endgo/sdep`** — SDEP deployment control plane (`POST /v1/sdep`)
+  and data-plane dispatch over the unified core. Canonical form:
+  `defineSdepControlEndpoint()` / `mountSdep()` endpoint module +
+  middleware (`sdepErrorEnvelope`/`sdepParse`/`sdepAuth`/
+  `sdepIdempotency`), `SdepPolicy`/`DEFAULT_SDEP_POLICY` policy
+  object, `createSdep()` standalone facade on the same pipeline.
+  See [sdep.implementation.md](./sdep.implementation.md) and
+  [sdep-canonical.design.md](./sdep-canonical.design.md).
 - **`endgo/mcp`** — **catalog seam only**: descriptor projection
   (`toMcpDescriptor`, `buildMcpCatalog`), provider/transform
   interfaces, hidden-means-uncallable enforcement

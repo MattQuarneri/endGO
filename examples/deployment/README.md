@@ -185,10 +185,15 @@ widen policy.
 ## How it works
 
 `manager.ts` is the deployment system SDEP does not provide: SDEP
-has no upload, no practice gate, and no precondition on PROMOTE, so
-the manager builds those above SDEP's seams (`registerHandler`,
-STAGE dispatch, `execute(parseSdepStatement(...))`, ROLLBACK) and
-enforces the gate itself. Upload registers the handler under
+has no upload and no built-in practice gate, so the manager builds
+those above SDEP's seams (`registerHandler`, STAGE dispatch,
+`execute(parseSdepStatement(...))`, ROLLBACK) and wires its gate
+into the plane (`options.promoteGuard` + policy
+`deploy.allowToLive=false`, `dispatch.stageHeader='deny'`), so
+direct statements through the manager's plane obey the same rules.
+Package code receives host `{endGO, defineEndpoint, sdep}` — a
+package can mount its own SDEP control plane (SDEP deploying SDEP;
+see tests/sdep-deployment-proof.test.ts). Upload registers the handler under
 `SOURCE sha256:<packageDigest>` and issues
 `DEPLOY /api/* RUNTIME node22 SIGNATURE REQ_RES SOURCE sha256:…
 TO STAGE FLOW IMMEDIATE` (the `/api/*` wildcard is what routes
@@ -205,9 +210,7 @@ example, `../../src/sdep.js` becomes the `endgo/sdep` specifier and
 ## Honest limits
 
 Everything is in-memory: restart loses packages, practice reports,
-the ledger, and PREVIOUS. Uploads are unsigned. A caller holding
-the SDEP plane directly can PROMOTE without practice — the gate is
-the manager's, not yet the protocol's. Packages are JS only (no
+the ledger, and PREVIOUS. Uploads are unsigned. Packages are JS only (no
 wasm/polyglot execution). One service (`/api/*`) per manager,
 IMMEDIATE flow only, synthetic rehearsals rather than shadow
 traffic. Each gap is a pending truth with a must-fail test in

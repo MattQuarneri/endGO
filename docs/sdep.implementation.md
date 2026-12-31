@@ -2,23 +2,26 @@
 
 Status: SDEP checked in at `905eaa9c` (OpenAPI spec, control plane, wire
 handler, tests) on top of `af7f9d5` (Unified Event Model documentation),
-plus the unified-core slice implemented locally on top of that (uncommitted
-at time of writing). On 2026-12-17 Matthew made the SDEP **Unified Event
-Model canonical/ultimate**: it is endGO's functional core, every transport
-is a shell over it, and the legacy tripartite handler is its `REQ_CTX_RES`
-HTTP binding. `ACTOR_EVT_SRV` is the default signature for new
-multi-transport operations.
+plus the unified-core slice. On 2026-12-17 Matthew made the SDEP **Unified
+Event Model canonical/ultimate**: it is endGO's functional core, every
+transport is a shell over it, and the legacy tripartite handler is its
+`REQ_CTX_RES` HTTP binding. `ACTOR_EVT_SRV` is the default signature for
+new multi-transport operations. On 2026-12-30 the canonical-model slice
+(`docs/sdep-canonical.design.md`) rebuilt the control plane from endGO's
+own composable parts (endpoint module + middleware), added the
+`SdepPolicy` object, and closed the audit findings classified (a) there;
+pending truths are failing tests in `pending-tests/sdep.pending.ts`.
 
 Wire contract: [`docs/sdep.openAPI.json`](./sdep.openAPI.json) (OpenAPI 3.1).
-Code: `src/sdep.ts` (exported as `endgo/sdep`) over the shared unified core
-(`src/types.ts`, `src/effects.ts`, `src/context.ts`,
+Code: `src/sdep.ts` facade (exported as `endgo/sdep`) over
+`src/sdep/{parser,policy,store,engine,control}.ts` and the shared unified
+core (`src/types.ts`, `src/effects.ts`, `src/context.ts`,
 `src/routers/envelope.ts`, `src/unified.ts`), `src/ws/` (`endgo/ws`),
 `src/rpc/` (`endgo/rpc`), `src/mcp/` (`endgo/mcp`, catalog seam only).
-Tests: `tests/sdep.test.ts`, `tests/unified.test.ts`, `tests/ws.test.ts`,
-`tests/rpc.test.ts`, `tests/mcp-seam.test.ts` — 129 pass / 1 fail / 1 error,
-the fail+error being the pre-existing cloudland stale-import issue (Phase 0
-below, deliberately not fixed in this slice); `tsc` clean; the build emits
-the `ws` / `rpc` / `mcp` subpaths.
+Tests: `tests/sdep.test.ts`, `tests/sdep-canonical.test.ts`,
+`tests/sdep-deployment-proof.test.ts`, `tests/unified.test.ts`,
+`tests/ws.test.ts`, `tests/rpc.test.ts`, `tests/mcp-seam.test.ts`;
+`check:all` clean.
 
 Sources, newest first — where they conflict, the newest wins (resolutions
 recorded below):
@@ -38,17 +41,19 @@ recorded below):
 
 | Spec area | Implementation |
 | --- | --- |
-| Grammar (RCF §4 + v0.2 §5.1) | `parseSdepStatement`: all 8 verbs, `SHAPE`, `AFFINITY`, `HEALTH`/`GUARD … ON_BREACH`, `FORCE`, split keys `REQUESTOR`/`HEADER("…")`/`RANDOM`, heartbeat/alert subscriptions, `--` comments, case-insensitive keywords. `SYNTAX_ERROR` carries line/column/offset. |
-| Immutable `@timestamp` versions, STAGE/LIVE | Server-assigned authoritative version on DEPLOY (1s bump on collision; explicit duplicate `VERSION` rejected); per-environment route state, history, generation/ETag. |
-| Flow control (RCF §5) | `IMMEDIATE` atomic swap; `ROLLED(STEP, INTERVAL)` progression with injectable clock (lazy advance + `plane.tick()`); `DELAYED(duration\|timestamp)` activation; weighted `ROUTE` splits, deterministic FNV-1a bucketing BY REQUESTOR/HEADER, injectable RANDOM; `ROLLBACK` incl. `PREVIOUS`, always preempts; `DROP` service/version/environment. |
-| Concurrency (RCF §7) | Per-(service, environment) state; one active ROLLED/DELAYED transition, else `CONFLICT_ACTIVE_ROLLOUT` unless `FORCE`; `ROUTE` during a transition conflicts; ETag/`If-Match` → `STALE_FLOW_STATE`. |
-| Wire (RCF §2, §7) | `createSdep().control` / `.fetch`: `POST /v1/sdep`, `application/sdep` enforced, bearer auth via injectable `authorize` (or `authToken`, or explicit `allowUnauthenticated` — a separate hook from the accessControl evaluator), scope checks (`sdep:read/write/live/admin` when scopes present), required `Idempotency-Key` on mutations with 24h replay (`X-SDEP-Idempotent-Replay`), `IDEMPOTENCY_MISMATCH`, `REQUEST_IN_FLIGHT`, uniform success/error envelopes, full RFC error-code → HTTP table. |
-| META (RCF §2, §6; v0.2 §5.2) | `META CAPABILITIES` (v0.2 shape: all five signatures, all eight `context_extensions` — `conn`, `session`, `cache`, `side_channel`, `kv`, `secrets`, `invoke`, `telemetry` — shapes, plus extensions-doc `actor_policies`/`payload_encodings`/`host_interface_versions`); `HISTORY`, `FLOW`, `THROUGHPUT`, `LATENCY(p50/p95/p99)`, `ALL`, `WINDOW`, version filter; effective per-version `bindings` in every META response (extensions doc). |
-| Telemetry | Injectable `SdepTelemetryStore`; in-memory default records every dispatched request (service/env/version/latency/error), feeding META and GUARD evaluation. |
-| Handler registry + dispatch | `plane.registerHandler(source, binding)` and injectable `artifactResolver`; unknown SOURCE → `ARTIFACT_INVALID` (or `allowUnboundArtifacts`, dispatch then 503). Signature mismatch at DEPLOY → `ARTIFACT_INVALID`. `plane.dispatch(request)` resolves exact → `$message/$connect/$disconnect` → parent wildcard, selects version through the flow controller, invokes per SIGNATURE, stamps `X-SDEP-Version/Environment/Service`. For `ACTOR_EVT_SRV`, the event's `routeKey` is extracted per the deployed SHAPE (Thin Envelope Rule) and preserved alongside the resolved `servicePath`. |
+| Grammar (RCF §4 + v0.2 §5.1) | `parseSdepStatement`: all 8 verbs, `SHAPE`, `AFFINITY`, `HEALTH`/`GUARD … ON_BREACH`, `FORCE`, split keys `REQUESTOR`/`HEADER("…")`/`RANDOM`, heartbeat/alert subscriptions, `--` comments, case-insensitive keywords; durations and `FAILURES` validated > 0. `SYNTAX_ERROR` carries line/column/offset. |
+| Immutable `@timestamp` versions, STAGE/LIVE | Server-assigned authoritative version on DEPLOY (1s bump on collision; explicit duplicate `VERSION` rejected); per-environment route state, generation/ETag; audit history via the `SdepStore` seam. |
+| Flow control (RCF §5) | `IMMEDIATE` atomic swap; `ROLLED(STEP, INTERVAL)` progression with injectable clock (lazy advance + `plane.tick()`); `DELAYED(duration\|timestamp)` activation; weighted `ROUTE` splits (duplicate versions and 0% weights rejected), deterministic FNV-1a bucketing BY REQUESTOR/HEADER, injectable RANDOM; `ROLLBACK` incl. `PREVIOUS` (toggle or consume per policy), always preempts; `DROP` service/version/environment (clears dangling PREVIOUS, returns ETag); `plane.resume()` un-pauses in-process. |
+| Concurrency (RCF §7) | Per-(service, environment) async mutex around execute/tick-advance; one active ROLLED/DELAYED transition, else `CONFLICT_ACTIVE_ROLLOUT` unless `FORCE`; `ROUTE` during a transition conflicts; ETag/`If-Match` on DEPLOY/PROMOTE/ROUTE/DROP → `STALE_FLOW_STATE` (ROLLBACK spec-exempt). |
+| Canonical endpoint | `defineSdepControlEndpoint(planeOrOptions, {path, middleware})` → `EndpointModule` via `defineEndpoint` (ANY terminal: non-POST stays 400 `SYNTAX_ERROR`); `mountSdep(app, …)` structural (register or end, no app-class import); middleware factories `sdepErrorEnvelope` / `sdepParse` / `sdepAuth` / `sdepIdempotency` as real `endGOMiddleware`, locals via `sdepLocals(request)`; `createSdep` rebuilt on `composePipeline`, same `{fetch, control, dispatch, plane}`. Pipeline: envelope → parse → auth+scopes → user middleware → idempotency → execute. |
+| Policy | `SdepPolicy` pure data + `DEFAULT_SDEP_POLICY` (= shipped behavior, snapshot-tested) + `resolveSdepPolicy` (unknown keys boot-error, config narrows never widens): `deploy.allowToLive`, `promote.requireStaged`, `dispatch.stageHeader`, `idempotency.ttlMs` (24h floor), `retention.{keepVersions,historyMaxEntries}`, `guard.{threatRatio,minSamples}`, `telemetry.maxSamples`, `rollback.previousMode`, `webhook.allowedHosts`. Seams (`promoteGuard`, `authorize`, `artifactResolver`, `eventSink`, `store`) stay in options. Defaults are shipped defaults awaiting ratification, not decisions. |
+| Wire (RCF §2, §7) | `POST /v1/sdep`, `application/sdep` enforced, bearer verification via injectable `authorize` (or `authToken` — constant-time compare, actor scopes `['sdep:admin']` — or explicit `allowUnauthenticated`), scope checks (`sdep:read/write/live/admin` when scopes present, enforced in the auth middleware **and** `plane.execute`; DROP-without-env and SUBSCRIBE IN LIVE require `sdep:live`; UNSUBSCRIBE is owner-or-admin), required `Idempotency-Key` on mutations, actor-scoped keys, policy-TTL replay (`X-SDEP-Idempotent-Replay`), `IDEMPOTENCY_MISMATCH`, `REQUEST_IN_FLIGHT`, uniform envelopes, full RFC error-code → HTTP table. |
+| META (RCF §2, §6; v0.2 §5.2) | `META CAPABILITIES` (v0.2 shape: all five signatures, all eight `context_extensions`, shapes, extensions-doc lists, deployment summary when provided, effective `policy` values); `HISTORY` (incl. audited `<VERB>_REFUSED` entries), `FLOW` (incl. `previous_version` and transition detail), `THROUGHPUT`, `LATENCY(p50/p95/p99)`, `ALL`, `WINDOW`, version filter; effective per-version `bindings` (incl. `digest` when carried) in every META response. |
+| Telemetry | Injectable `SdepTelemetryStore`; in-memory default (cap `policy.telemetry.maxSamples`) records every dispatched request (service/env/version/latency/error), feeding META and GUARD evaluation. |
+| Handler registry + dispatch | `plane.registerHandler(source, binding)` and injectable `artifactResolver`; unknown SOURCE → `ARTIFACT_INVALID` (or `allowUnboundArtifacts`, dispatch then 503). Signature mismatch at DEPLOY → `ARTIFACT_INVALID`; binding `digest` vs `SOURCE sha256:<64 hex>` mismatch → `ARTIFACT_INVALID`. `options.promoteGuard` seam enforced on PROMOTE when configured. Retention pruning on DEPLOY protects routed/PREVIOUS/transition versions. `plane.dispatch(request)` resolves exact → `$message/$connect/$disconnect` → parent wildcard, selects version through the flow controller, invokes per SIGNATURE, stamps `X-SDEP-Version/Environment/Service`; STAGE header selection is `policy.dispatch.stageHeader`. For `ACTOR_EVT_SRV`, the event's `routeKey` is extracted per the deployed SHAPE (Thin Envelope Rule) and preserved alongside the resolved `servicePath`. |
 | Unified Event Model (v0.2 §2–§5) | The shared core types/effects from `src/types.ts` / `src/effects.ts`, re-exported from `endgo/sdep` for compatibility — SDEP is the deployment control plane over that core, not a parallel copy. Effect execution via the core executor (first reply = HTTP response; emit → event outbox with payload preserved; setSession → session store; close → `x-sdep-close-code`), `ACTOR_STREAM_BIDI` streamed back without full buffering, enriched context (all eight capabilities) with in-memory defaults. Per-event version shifts for `ACTOR_EVT_SRV`; BY REQUESTOR pins a requestor to one revision. |
-| Subscriptions/events (Spec §3, RCF §6) | Lifecycle/heartbeat/alert `SUBSCRIBE`/`UNSUBSCRIBE` state, pattern matching (`*`, `/prefix/*`, environment), emission to injectable `eventSink` per matching subscription plus an in-memory outbox (`plane.events`); heartbeat emission on `tick()`. |
-| HEALTH/GUARD (Spec §2, RCF §5) | Parsed and stored; evaluated at each ROLLED step boundary against telemetry since rollout start (error rate, latency percentile; `GUARD_THREAT` alert at 80% of error-rate threshold) and the binding's optional `health()` probe (consecutive-failure count, `HEALTH_DEGRADED`). `ON_BREACH ROLLBACK/PAUSE/NOTIFY` executed in the injectable-clock model. |
+| Subscriptions/events (Spec §3, RCF §6) | Lifecycle/heartbeat/alert `SUBSCRIBE`/`UNSUBSCRIBE` state (owner recorded), pattern matching (`*`, `/prefix/*`, environment), webhook URL validation (https, or http on localhost; `policy.webhook.allowedHosts`), emission to injectable `eventSink` per matching subscription plus an in-memory outbox (`plane.events`); sink errors logged, never swallowed; heartbeat on `tick()` carries subscribed metrics (throughput/latency/flow). Signed HTTP webhook delivery is a pending truth. |
+| HEALTH/GUARD (Spec §2, RCF §5) | Evaluated before the first ROLLED step, at each step boundary, and at DELAYED activation, against telemetry since rollout start (error rate, latency percentile; `GUARD_THREAT` at `policy.guard.threatRatio` of threshold; `policy.guard.minSamples` floor) and the binding's `health()` probe racing `TIMEOUT` (missing probe while HEALTH declared fails closed; consecutive-failure count, `HEALTH_DEGRADED`). `ON_BREACH ROLLBACK/PAUSE/NOTIFY` executed in the injectable-clock model. IMMEDIATE has no watch window yet (pending truth). |
 
 ### Unified core and transport shells
 
@@ -112,8 +117,11 @@ copies) fixed these divergences, covered by the parity tests in
 - **Signatures/shapes/vendor.** v0.2 wins over v0.1: five signatures,
   `sdep_version: "0.2"`, vendor `endgo`, default shape `vendor:endgo-v1`,
   all eight context extensions advertised. Runtimes default to the v0.2
-  example list (`wasm`, `go1.23`, `node22`, `python3.12`); all capability
-  lists are host-configurable.
+  example list (`wasm`, `go1.23`, `node22`, `python3.12`) — a shipped
+  default awaiting ratification: the JS binding cannot execute wasm/go/
+  python artifacts, and DEPLOY validation checks against the advertised
+  list, so hosts should narrow `options.runtimes` to what they can run.
+  All capability lists are host-configurable.
 - **Handler binding.** SDEP deploys artifacts by SOURCE reference; endGO v1
   binds JS handlers to sources in-process (`registerHandler` /
   `artifactResolver`). An unbound source is `ARTIFACT_INVALID` by default —
@@ -125,16 +133,23 @@ copies) fixed these divergences, covered by the parity tests in
 - **ROUTE default split key** is `RANDOM` (grammar makes `BY` optional);
   weights must sum to exactly 100% (`ARTIFACT_INVALID` otherwise).
 - **META default environment** is `LIVE`, default window `1h`.
-- **ROLLED first step** applies at commit (progress starts at STEP%), then
-  one step per INTERVAL; guard/health are evaluated before each subsequent
-  step. With no prior routes, ROLLED/DELAYED collapse to IMMEDIATE.
+- **ROLLED first step** is health/guard-checked, then applies at commit
+  (progress starts at STEP%), then one step per INTERVAL with evaluation
+  before each step. DELAYED evaluates at activation. With no prior
+  routes, ROLLED/DELAYED collapse to IMMEDIATE (no evaluation).
 - **PREVIOUS** is the version displaced by the last flow change, including
-  the target of a preempted rollout.
+  the target of a preempted rollout; exposed as META FLOW
+  `previous_version`. `policy.rollback.previousMode: 'consume'` clears it
+  after a rollback-to-previous (default `'toggle'` preserves shipped
+  behavior; both are shipped defaults).
 - **Data-plane environment selection** defaults to LIVE;
-  `X-SDEP-Environment: STAGE` (or the dispatch option) selects STAGE.
-  STAGE is never served by default.
+  `X-SDEP-Environment: STAGE` selects STAGE per
+  `policy.dispatch.stageHeader` (default `'allow'` preserves documented
+  behavior — shipped default; the deployment manager sets `'deny'`). An
+  explicit dispatch option always wins. STAGE is never served by default.
 - **Idempotency fingerprint** is SHA-256 of the whitespace-normalized
-  statement; failed mutations release the key so they can be retried.
+  statement; keys are scoped by actor subject; failed mutations release
+  the key so they can be retried.
 - **StreamPolicy thresholds** are host-configured; the runtime invents no
   defaults — `auto` promotes a stream to dedicated only past configured
   rate/payload thresholds (or when `requiresBackpressure` / the
@@ -150,12 +165,17 @@ copies) fixed these divergences, covered by the parity tests in
 - Polyglot artifact fetching/execution: wasm/python/go SOURCE provisioning,
   checksum verification, sandboxing. The resolver seam is where it plugs in.
 - Real webhook HTTP delivery: HMAC signing (`X-SDEP-Signature`/
-  `X-SDEP-Timestamp`), exponential backoff, at-least-once retries. Events
-  and subscription state work now; delivery consumes `plane.events`/sink.
-- Persistent storage: versions/flow/history/subscriptions/idempotency are
-  in-memory behind the control-plane object; a durable store (D1/KV/R2 via
-  CloudC) is the natural next slice. Multi-replica affinity/side-channel
-  forwarding is likewise stubbed to in-process emission.
+  `X-SDEP-Timestamp`), exponential backoff, at-least-once retries —
+  pending truth in `pending-tests/sdep.pending.ts`. Events and
+  subscription state work now; delivery consumes `plane.events`/sink.
+- Persistent storage: versions/flow/subscriptions are in-memory behind
+  the control-plane object; idempotency + audit-history records go
+  through the `SdepStore` seam (in-memory default). A durable binding
+  (D1/KV/R2 via CloudC) and restart survival are pending truths.
+  Multi-replica coordination likewise waits on the durable store.
+- IMMEDIATE guard watch, AFFINITY pinning enforcement, RESUME grammar
+  verb, META POLICY provenance: pending truths in
+  `pending-tests/sdep.pending.ts`.
 - Execution-binding manifest (extensions doc): method/route-template/actor
   policy descriptors pinned by digest alongside SOURCE, invocation-level
   idempotency/replay policy, shared-state dependency declaration. META
@@ -164,7 +184,7 @@ copies) fixed these divergences, covered by the parity tests in
   control/dispatch calls and on explicit `tick()`; hosts wanting wall-clock
   progression should call `tick()` from a timer/alarm.
 - Rate limiting (`RATE_LIMITED` is in the error table/envelope but no
-  limiter is built in).
+  limiter is built in; pending truth, OpenAPI 429 marked pending).
 
 ## Usage sketch
 
@@ -179,7 +199,22 @@ sdep.plane.registerHandler('sha256:9f86…', {
   handler: (actor, event, ctx) => reply({ hello: actor.subject }),
 });
 export default { fetch: sdep.fetch }; // POST /v1/sdep + data-plane dispatch
-// app.mount('/', sdep.fetch) also works inside an endGO app.
+```
+
+Canonical composable form — the control plane as an endGO endpoint
+module, with policy and user middleware:
+
+```ts
+import { endGO } from 'endgo';
+import { mountSdep } from 'endgo/sdep';
+
+const app = new endGO();
+const { plane } = mountSdep(app, {
+  authToken: process.env.SDEP_TOKEN,
+  policy: { deploy: { allowToLive: false }, dispatch: { stageHeader: 'deny' } },
+}, { path: '/v1/sdep' });
+plane.registerHandler('sha256:9f86…', { handler: () => new Response('hi') });
+export default app;
 ```
 
 WebSockets (`endgo/ws`) — the same `ACTOR_EVT_SRV` handlers, multiplexed
