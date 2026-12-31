@@ -21,7 +21,6 @@ import {
 } from '../src/builtins/index.js';
 import { defineConnectionEndpoint } from '../src/connections/index.js';
 import { createCatalog, deriveEntitlements } from '../src/commerce/index.js';
-import { createPaddleProvider } from '../src/commerce/paddle.js';
 import { defineEndpoint } from '../src/endpoint.js';
 
 const anon = { requestor: { user: null } } as never;
@@ -90,43 +89,10 @@ describe('pending: unknown keys are boot errors (policy.design §2.4)', () => {
   });
 });
 
-describe('pending: environment selection explicit (policy.design §2.8)', () => {
-  test('Paddle environment typo from config is rejected, not live', async () => {
-    const seen: string[] = [];
-    const provider = createPaddleProvider({
-      apiKey: 'test-key',
-      // As parsed from a config file/env: a typo must boot-error.
-      environment: 'sandbx',
-      fetch: async (url: string) => {
-        seen.push(String(url));
-        return new Response(JSON.stringify({ data: { id: 'txn_1' } }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    } as never);
-    // Desired: construction (above) throws. If it did not, the checkout
-    // must at least never reach the live API host.
-    await provider
-      .createCheckout({
-        item: { sku: 'app.pro', providerPriceId: 'pri_pro' },
-        quantity: 1,
-        customData: {},
-      } as never)
-      .catch(() => undefined);
-    expect(seen.some((u) => u.startsWith('https://api.paddle.com'))).toBe(
-      false,
-    );
-    // Reaching here without a construction throw is itself the failure.
-    expect('environment validated at construction').toBe('thrown');
-  });
-
-  test('Paddle environment omitted is rejected, not defaulted live', () => {
-    expect(() =>
-      createPaddleProvider({ apiKey: 'test-key' } as never),
-    ).toThrow(/environment/i);
-  });
-});
+// Graduated 2026-12-31 (pending truths 5-6, policy.design §2.8):
+// createPaddleProvider now requires explicit environment
+// 'sandbox' | 'live'; typo/omitted throw at construction. Tests moved
+// to tests/commerce-paddle.test.ts ('paddle environment is explicit').
 
 describe('pending: money-path tolerance is policy (policy.design §2.9)', () => {
   test('amountToleranceMinor policy grants a within-tolerance purchase', () => {

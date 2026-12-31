@@ -38,8 +38,8 @@
  *
  * Storage is a cloudC-shaped seam: append/list for the ledger plus
  * small named records (consent, mandates, audit). The in-memory
- * reference implementation ships here; durable bindings (D1/KV/SQLite
- * via cloudC) implement the same interface — no fake D1/KV ships.
+ * reference implementation ships here; the D1 durable binding ships
+ * in src/commerce/cloudflare.ts (`endgo/commerce/cloudflare`).
  * Records/events are deep-cloned and deep-frozen on ingest so caller
  * mutation can never rewrite history.
  */

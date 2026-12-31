@@ -6,7 +6,8 @@
  * second as a documented seam, Shopify parked for physical goods),
  * append-only idempotent ledger, entitlement derivation, purchase
  * intents under agent mandates, and a cloudC-shaped storage seam
- * with an in-memory reference. Zero runtime dependencies, structural
+ * with an in-memory reference and a D1 binding (`endgo/commerce/cloudflare`).
+ * Zero runtime dependencies, structural
  * seams, fail closed. Design: docs/commerce.design.md.
  *
  * Mandates/intents/approvals persist in the store: period spend is

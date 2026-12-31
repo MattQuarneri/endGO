@@ -224,9 +224,9 @@ describe('paddle server transaction creation (fake fetch, no live calls)', () =>
   });
 
   test('API failure and missing key fail closed', async () => {
-    expect(() => createPaddleProvider({ apiKey: '' })).toThrow(/fail closed/);
+    expect(() => createPaddleProvider({ apiKey: '', environment: 'sandbox' })).toThrow(/fail closed/);
     const failing: FetchSeam = async () => ({ ok: false, status: 500, json: async () => ({}) });
-    const provider = createPaddleProvider({ apiKey: 'k', fetch: failing });
+    const provider = createPaddleProvider({ apiKey: 'k', environment: 'sandbox', fetch: failing });
     await expect(
       provider.createCheckout({ item: catalog[0], quantity: 1, buyerUid: 'u1', customData: { uid: 'u1' } }),
     ).rejects.toThrow(/500/);

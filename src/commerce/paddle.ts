@@ -313,13 +313,25 @@ export function normalizePaddleEvent(payload: unknown): CommerceEvent {
 
 export interface PaddleProviderOptions {
   apiKey: string;
-  environment?: 'sandbox' | 'live';
+  /**
+   * Explicit, required: 'sandbox' | 'live'. Omitted or typo'd values
+   * (as they arrive from config files/env) throw at construction —
+   * environment selection never defaults to live (policy.design §2.8;
+   * graduated pending truths 5-6).
+   */
+  environment: 'sandbox' | 'live';
   fetch?: FetchSeam;
 }
 
 export function createPaddleProvider(options: PaddleProviderOptions): CommerceProvider {
   if (!options.apiKey) {
     throw new CommerceError('paddle_api_key', 'Paddle provider requires an apiKey (fail closed)');
+  }
+  if (options.environment !== 'sandbox' && options.environment !== 'live') {
+    throw new CommerceError(
+      'paddle_environment',
+      "Paddle provider requires explicit environment 'sandbox' | 'live' (fail closed; never defaults live)",
+    );
   }
   const fetchSeam = options.fetch ?? defaultFetch();
   const baseUrl =

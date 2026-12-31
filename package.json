@@ -111,6 +111,10 @@
       "types": "./dist/commerce/paddle.d.ts",
       "import": "./dist/commerce/paddle.js"
     },
+    "./commerce/cloudflare": {
+      "types": "./dist/commerce/cloudflare.d.ts",
+      "import": "./dist/commerce/cloudflare.js"
+    },
     "./EandE": {
       "types": "./dist/EandE/index.d.ts",
       "import": "./dist/EandE/index.js"

@@ -12,6 +12,10 @@ import type {
   CloudObjectStubLike,
   CloudflareQueuedJob,
 } from '../src/adapters/cloudflare.js';
+import type {
+  CommerceD1DatabaseLike,
+  CommerceKVNamespaceLike,
+} from '../src/commerce/cloudflare.js';
 
 type AssertAssignable<From, To> = From extends To ? true : never;
 
@@ -32,7 +36,9 @@ const vecCheck: AssertAssignable<VectorizeIndex, VectorizeIndexLike> = true;
 const aiCheck: AssertAssignable<Ai, WorkersAILike> = true;
 const queueCheck: AssertAssignable<Queue<CloudflareQueuedJob>, QueueLike<CloudflareQueuedJob>> = true;
 const workflowCheck: AssertAssignable<Workflow<CloudflareQueuedJob>, WorkflowLike<CloudflareQueuedJob>> = true;
+const commerceD1Check: AssertAssignable<D1Database, CommerceD1DatabaseLike> = true;
+const commerceKvCheck: AssertAssignable<KVNamespace, CommerceKVNamespaceLike> = true;
 const objectsCheck: AssertAssignable<DurableObjectNamespace<CloudObjectRpc>, DurableObjectNamespaceLike> = true;
 
 export const bindings = { d1, kv, r2, vec, ai, queue, workflow, objects };
-export { d1Check, kvCheck, r2Check, vecCheck, aiCheck, queueCheck, workflowCheck, objectsCheck };
+export { d1Check, kvCheck, r2Check, vecCheck, aiCheck, queueCheck, workflowCheck, objectsCheck, commerceD1Check, commerceKvCheck };
