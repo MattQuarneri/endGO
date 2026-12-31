@@ -232,3 +232,31 @@ describe('paddle server transaction creation (fake fetch, no live calls)', () =>
     ).rejects.toThrow(/500/);
   });
 });
+
+describe('paddle environment is explicit (graduated pending truths 5-6)', () => {
+  test('environment typo from config throws at construction, never live', () => {
+    expect(() =>
+      createPaddleProvider({ apiKey: 'k', environment: 'sandbx' } as never),
+    ).toThrow(/environment/);
+  });
+
+  test('environment omitted throws at construction, never defaults live', () => {
+    expect(() => createPaddleProvider({ apiKey: 'k' } as never)).toThrow(/environment/);
+  });
+
+  test('explicit live selects the live API host', async () => {
+    const urls: string[] = [];
+    const provider = createPaddleProvider({
+      apiKey: 'k',
+      environment: 'live',
+      fetch: async (url: string) => {
+        urls.push(url);
+        return { ok: true, status: 201, json: async () => ({ data: { id: 'txn_live' } }) };
+      },
+    });
+    await provider.createCheckout({
+      item: catalog[0], quantity: 1, buyerUid: 'u1', customData: { uid: 'u1' },
+    });
+    expect(urls[0]).toBe('https://api.paddle.com/transactions');
+  });
+});
