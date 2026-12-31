@@ -435,9 +435,9 @@ export class DeploymentManager {
   readonly servicePath: string;
   /**
    * The SDEP plane underneath, with the manager's practice gate and
-   * policy wired in: direct PROMOTE without practice and DEPLOY TO
-   * LIVE through this plane are refused by the same rules the
-   * manager enforces.
+   * policy wired in: every LIVE-entry verb through this plane
+   * (PROMOTE, ROUTE IN LIVE, ROLLBACK IN LIVE, DEPLOY TO LIVE) is
+   * refused without practice by the same rules the manager enforces.
    */
   readonly plane: ReturnType<typeof createSdep>['plane'];
 
@@ -481,12 +481,18 @@ export class DeploymentManager {
         // data-plane caller asking for it with a header.
         dispatch: { stageHeader: 'deny' },
       },
-      promoteGuard: ({ version }) => {
+      // The plane consults this on every LIVE-entry path (PROMOTE,
+      // ROUTE IN LIVE, ROLLBACK IN LIVE, DEPLOY TO LIVE), so no verb
+      // can route around the practice gate.
+      promoteGuard: ({ version, statement }) => {
         const record = [...this.packages.values()].find((r) => r.sdepVersion === version);
         if (!record) {
-          return `PROMOTE refused: ${version} is not a package this manager staged`;
+          return `${statement.command} refused: ${version} is not a package this manager staged`;
         }
-        const refusal = this.practiceGateRefusal(record);
+        const refusal =
+          statement.command === 'ROLLBACK'
+            ? this.rollbackGateRefusal(record)
+            : this.practiceGateRefusal(record);
         return refusal ? `${refusal.code}: ${refusal.message}` : true;
       },
     });
@@ -894,6 +900,37 @@ export class DeploymentManager {
         message:
           `practice report for ${record.versionLabel} is ${ageMs}ms old, ` +
           `policy maxPracticeAgeMs is ${this.policy.practice.maxPracticeAgeMs}`,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Rollback gate: restoring a version that once passed practice is
+   * always allowed (staleness must not block an emergency restore),
+   * but a quarantined version needs a fresh passing practice after
+   * the hook, and a never-practiced version cannot enter LIVE via
+   * ROLLBACK either.
+   */
+  private rollbackGateRefusal(
+    record: PackageRecord,
+  ): { code: string; message: string } | null {
+    const report = [...this.reports].reverse().find((r) => r.digest === record.digest);
+    if (!report || !report.passed) {
+      return {
+        code: 'PRACTICE_REQUIRED',
+        message:
+          `no passing practice performance for ${record.versionLabel}: ` +
+          'ROLLBACK cannot bring an unpracticed package to LIVE',
+      };
+    }
+    const hookedAt = this.quarantinedAt.get(record.digest);
+    if (hookedAt !== undefined && Date.parse(report.finishedAt) <= hookedAt) {
+      return {
+        code: 'PRACTICE_REQUIRED',
+        message:
+          `${record.versionLabel} was pulled by the big hook and is quarantined: ` +
+          'a fresh practice performance after the hook is required before it can return to LIVE',
       };
     }
     return null;

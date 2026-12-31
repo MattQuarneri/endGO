@@ -63,6 +63,13 @@ export const SDEP_SIGNATURES: readonly string[] = [
   'ACTOR_STREAM_BIDI',
 ];
 
+/** Statements that can bring a version into LIVE (promoteGuard input). */
+export type SdepLiveGuardStatement =
+  | DeployStatement
+  | PromoteStatement
+  | RouteStatement
+  | RollbackStatement;
+
 export interface SdepOptions {
   readonly vendor?: string;
   readonly runtimes?: readonly string[];
@@ -98,15 +105,19 @@ export interface SdepOptions {
   /** Policy overrides over DEFAULT_SDEP_POLICY (unknown keys boot-error). */
   readonly policy?: SdepPolicyInput;
   /**
-   * Practice-gate seam: consulted on every PROMOTE when configured.
-   * Return true/undefined to allow; false or a reason string refuses
-   * with FORBIDDEN. Absent = no precondition (current behavior).
+   * Practice-gate seam: consulted on every path that brings a version
+   * into LIVE when configured — PROMOTE, ROUTE IN LIVE (per split
+   * version), ROLLBACK IN LIVE, DEPLOY TO LIVE — and again when a
+   * DELAYED LIVE transition activates. Return true/undefined to
+   * allow; false or a reason string refuses with FORBIDDEN. Absent =
+   * no precondition (current behavior). The guard must not re-enter
+   * execute() for the same service (the per-service lock is held).
    */
   readonly promoteGuard?: (input: {
     readonly service: string;
     readonly version: string;
     readonly actor: SdepActor;
-    readonly statement: PromoteStatement;
+    readonly statement: SdepLiveGuardStatement;
   }) => boolean | string | void | Promise<boolean | string | void>;
   /** Idempotency + audit-history record store. Default in-memory. */
   readonly store?: SdepStore;
@@ -148,6 +159,8 @@ interface ActiveTransition {
   action: string;
   /** rollback.previousMode 'consume': clear PREVIOUS on completion. */
   consumePrevious?: boolean;
+  /** Re-consult promoteGuard when a DELAYED LIVE transition activates. */
+  liveGuard?: { actor: SdepActor; statement: SdepLiveGuardStatement; version: string };
 }
 
 interface EnvState {
@@ -161,6 +174,9 @@ interface EnvState {
 
 interface ServiceState {
   path: string;
+  /** Plane-unique incarnation; part of the ETag so a dropped and
+   * recreated service never reissues a previous incarnation's ETag. */
+  incarnation: number;
   versions: Map<string, VersionRecord>;
   envs: Record<SdepEnvironment, EnvState>;
 }
@@ -168,6 +184,11 @@ interface ServiceState {
 /** Keyed async mutex: serializes critical sections per key in-process. */
 class KeyedMutex {
   private readonly tails = new Map<string, Promise<void>>();
+  private readonly held = new Set<string>();
+  /** True while a critical section for `key` is executing. */
+  isHeld(key: string): boolean {
+    return this.held.has(key);
+  }
   async run<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prior = this.tails.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -177,9 +198,11 @@ class KeyedMutex {
     const tail = prior.then(() => gate);
     this.tails.set(key, tail);
     await prior;
+    this.held.add(key);
     try {
       return await fn();
     } finally {
+      this.held.delete(key);
       release();
       if (this.tails.get(key) === tail) this.tails.delete(key);
     }
@@ -237,6 +260,7 @@ export class SdepControlPlane {
   readonly store: SdepStore;
   readonly opts: SdepOptions;
   private readonly mutex = new KeyedMutex();
+  private incarnationCounter = 0;
 
   constructor(opts: SdepOptions = {}) {
     this.opts = opts;
@@ -306,7 +330,12 @@ export class SdepControlPlane {
   private service(path: string, create = false): ServiceState | undefined {
     let svc = this.services.get(path);
     if (!svc && create) {
-      svc = { path, versions: new Map(), envs: { STAGE: emptyEnv(), LIVE: emptyEnv() } };
+      svc = {
+        path,
+        incarnation: ++this.incarnationCounter,
+        versions: new Map(),
+        envs: { STAGE: emptyEnv(), LIVE: emptyEnv() },
+      };
       this.services.set(path, svc);
     }
     return svc;
@@ -399,8 +428,8 @@ export class SdepControlPlane {
     });
   }
 
-  private etag(env: EnvState): string {
-    return `"${env.generation}"`;
+  private etag(svc: ServiceState, env: EnvState): string {
+    return `"${svc.incarnation}:${env.generation}"`;
   }
 
   private flowData(svc: ServiceState, environment: SdepEnvironment): Record<string, unknown> {
@@ -455,6 +484,12 @@ export class SdepControlPlane {
     const before = this.events.length;
     for (const svc of this.services.values()) {
       for (const environment of ['STAGE', 'LIVE'] as const) {
+        if (!svc.envs[environment].transition) continue;
+        // Never queue behind an in-flight execute for the same env:
+        // a slow promoteGuard/health probe would otherwise block every
+        // dispatch/execute (and deadlock a probe that re-enters
+        // dispatch). The holder, or the next tick, advances it.
+        if (this.mutex.isHeld(`${svc.path}:${environment}`)) continue;
         await this.withLock(svc.path, environment, () => this.advance(svc, environment));
       }
     }
@@ -536,6 +571,28 @@ export class SdepControlPlane {
     const now = this.nowMs();
     if (tr.kind === 'DELAYED') {
       if (tr.activateMs !== undefined && now >= tr.activateMs) {
+        // The practice gate is re-consulted at activation: a version
+        // quarantined (or un-staged) during the delay must not go LIVE
+        // on a stale approval.
+        const guardRefusal = await this.delayedActivationRefusal(svc, environment, tr);
+        if (guardRefusal) {
+          env.transition = undefined;
+          env.strategy = 'IMMEDIATE';
+          env.generation++;
+          this.emit('alert', 'POLICY_VIOLATION', svc.path, environment, tr.toVersion, {
+            rule: 'promoteGuard',
+            action: tr.action,
+            reason: guardRefusal,
+          });
+          await this.recordHistory(svc, {
+            version: tr.toVersion,
+            action: `${tr.action}_REFUSED`,
+            actor: tr.liveGuard?.actor.subject ?? 'sdep',
+            environment,
+            errorCode: 'FORBIDDEN',
+          });
+          return;
+        }
         // Health/guard are evaluated at activation, before the swap.
         const breach = await this.evaluateGuards(svc, environment, tr);
         if (breach) {
@@ -671,8 +728,61 @@ export class SdepControlPlane {
       this.emit('lifecycle', 'ROLLED_BACK', svc.path, environment, revertedTo, details);
     } else if (action === 'PAUSE') {
       tr.paused = true;
+      env.generation++;
     }
     // NOTIFY: events above are the notification; traffic unchanged.
+  }
+
+  /** Consult the practice gate for one version entering LIVE. */
+  private async checkLiveGuard(
+    statement: SdepLiveGuardStatement,
+    version: string,
+    actor: SdepActor,
+  ): Promise<void> {
+    if (!this.opts.promoteGuard) return;
+    let verdict: boolean | string | void;
+    try {
+      verdict = await this.opts.promoteGuard({
+        service: statement.service,
+        version,
+        actor,
+        statement,
+      });
+    } catch (err) {
+      if (err instanceof SdepError) throw err;
+      throw new SdepError(
+        'FORBIDDEN',
+        `${statement.command} refused by promote guard: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (verdict === false || typeof verdict === 'string') {
+      throw new SdepError(
+        'FORBIDDEN',
+        typeof verdict === 'string' ? verdict : `${statement.command} refused by promote guard`,
+      );
+    }
+  }
+
+  private async delayedActivationRefusal(
+    svc: ServiceState,
+    environment: SdepEnvironment,
+    tr: ActiveTransition,
+  ): Promise<string | undefined> {
+    if (environment !== 'LIVE') return undefined;
+    if (
+      tr.action === 'PROMOTE' &&
+      this.policy.promote.requireStaged &&
+      !svc.versions.get(tr.toVersion)?.environments.has('STAGE')
+    ) {
+      return `promote.requireStaged: ${svc.path}${tr.toVersion} is no longer in STAGE`;
+    }
+    if (!tr.liveGuard || !this.opts.promoteGuard) return undefined;
+    try {
+      await this.checkLiveGuard(tr.liveGuard.statement, tr.liveGuard.version, tr.liveGuard.actor);
+      return undefined;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
 
   private async applyFlow(
@@ -687,6 +797,7 @@ export class SdepControlPlane {
       action: string;
       preempt?: boolean;
       consumePrevious?: boolean;
+      liveGuard?: ActiveTransition['liveGuard'];
     },
   ): Promise<void> {
     const env = svc.envs[environment];
@@ -723,6 +834,7 @@ export class SdepControlPlane {
         paused: false,
         action: opts.action,
         consumePrevious: opts.consumePrevious,
+        liveGuard: opts.liveGuard,
       };
       env.transition = tr;
       env.strategy = 'ROLLED';
@@ -764,6 +876,7 @@ export class SdepControlPlane {
         paused: false,
         action: opts.action,
         consumePrevious: opts.consumePrevious,
+        liveGuard: opts.liveGuard,
       };
       env.strategy = 'DELAYED';
     }
@@ -777,16 +890,12 @@ export class SdepControlPlane {
     opts: { ifMatch?: string } = {},
   ): Promise<SdepResult> {
     await this.tick();
-    const keys =
-      stmt.command === 'DROP' && !stmt.environment
-        ? [`${stmt.service}:LIVE`, `${stmt.service}:STAGE`]
-        : stmt.service
-          ? [
-              `${stmt.service}:${
-                stmt.environment ?? (stmt.command === 'META' ? 'LIVE' : '*')
-              }`,
-            ]
-          : ['*:*'];
+    // Both environments per service: STAGE and LIVE state interact
+    // (retention pruning, PROMOTE target, PREVIOUS), so a STAGE op
+    // must not interleave with a LIVE op on the same service.
+    const keys = stmt.service
+      ? [`${stmt.service}:LIVE`, `${stmt.service}:STAGE`]
+      : ['*:*'];
     return this.withKeys(keys, async () => {
       try {
         checkSdepScopes(actor, stmt);
@@ -839,7 +948,7 @@ export class SdepControlPlane {
 
   private checkIfMatch(svc: ServiceState, environment: SdepEnvironment, ifMatch?: string): void {
     if (ifMatch === undefined) return;
-    const current = this.etag(svc.envs[environment]);
+    const current = this.etag(svc, svc.envs[environment]);
     if (ifMatch !== current && ifMatch !== current.replaceAll('"', '')) {
       throw new SdepError('STALE_FLOW_STATE', `If-Match ${ifMatch} does not match current flow state ${current}`, {
         current_etag: current,
@@ -880,10 +989,12 @@ export class SdepControlPlane {
     }
     const existing = this.service(stmt.service);
     if (existing) this.checkIfMatch(existing, stmt.environment, ifMatch);
-    else if (ifMatch !== undefined && ifMatch !== '"0"' && ifMatch !== '0') {
-      throw new SdepError('STALE_FLOW_STATE', `If-Match ${ifMatch} does not match current flow state "0"`, {
-        current_etag: '"0"',
-      });
+    else if (ifMatch !== undefined) {
+      throw new SdepError(
+        'STALE_FLOW_STATE',
+        `If-Match ${ifMatch} does not match: service ${stmt.service} does not exist yet`,
+        {},
+      );
     }
     const caps = this.capabilities();
     if (!(caps.runtimes as string[]).includes(stmt.runtime)) {
@@ -948,11 +1059,15 @@ export class SdepControlPlane {
     };
     svc.versions.set(version, record);
     try {
+      if (stmt.environment === 'LIVE') await this.checkLiveGuard(stmt, version, actor);
       await this.applyFlow(svc, stmt.environment, version, stmt.flow, {
         force: stmt.force,
         health: stmt.health,
         guard: stmt.guard,
         action: 'DEPLOY',
+        ...(stmt.environment === 'LIVE'
+          ? { liveGuard: { actor, statement: stmt, version } }
+          : {}),
       });
     } catch (err) {
       svc.versions.delete(version);
@@ -974,7 +1089,7 @@ export class SdepControlPlane {
     return this.result(
       stmt,
       { flow: this.flowData(svc, stmt.environment) },
-      { version, etag: this.etag(svc.envs[stmt.environment]) },
+      { version, etag: this.etag(svc, svc.envs[stmt.environment]) },
     );
   }
 
@@ -995,34 +1110,13 @@ export class SdepControlPlane {
         `PROMOTE refused by policy promote.requireStaged: ${stmt.service}${stmt.version} is not in STAGE`,
       );
     }
-    if (this.opts.promoteGuard) {
-      let verdict: boolean | string | void;
-      try {
-        verdict = await this.opts.promoteGuard({
-          service: stmt.service,
-          version: stmt.version,
-          actor,
-          statement: stmt,
-        });
-      } catch (err) {
-        if (err instanceof SdepError) throw err;
-        throw new SdepError(
-          'FORBIDDEN',
-          `PROMOTE refused by promote guard: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      if (verdict === false || typeof verdict === 'string') {
-        throw new SdepError(
-          'FORBIDDEN',
-          typeof verdict === 'string' ? verdict : 'PROMOTE refused by promote guard',
-        );
-      }
-    }
+    await this.checkLiveGuard(stmt, stmt.version, actor);
     await this.applyFlow(svc, 'LIVE', stmt.version, stmt.flow, {
       force: stmt.force,
       health: stmt.health,
       guard: stmt.guard,
       action: 'PROMOTE',
+      liveGuard: { actor, statement: stmt, version: stmt.version },
     });
     record.environments.add('LIVE');
     await this.recordHistory(svc, {
@@ -1037,7 +1131,7 @@ export class SdepControlPlane {
       environment: 'LIVE',
     });
     this.emit('lifecycle', 'PROMOTED', stmt.service, 'LIVE', stmt.version, {});
-    return this.result(stmt, { flow: this.flowData(svc, 'LIVE') }, { version: stmt.version, etag: this.etag(svc.envs.LIVE) });
+    return this.result(stmt, { flow: this.flowData(svc, 'LIVE') }, { version: stmt.version, etag: this.etag(svc, svc.envs.LIVE) });
   }
 
   private async execRoute(stmt: RouteStatement, actor: SdepActor, ifMatch?: string): Promise<SdepResult> {
@@ -1070,6 +1164,9 @@ export class SdepControlPlane {
         { active_version: env.transition.toVersion, progress_pct: env.transition.progressPct },
       );
     }
+    if (stmt.environment === 'LIVE') {
+      for (const rule of stmt.split) await this.checkLiveGuard(stmt, rule.version, actor);
+    }
     env.previousVersion = env.routes[0]?.version;
     env.routes = stmt.split.map((r) => ({ ...r }));
     env.splitBy = stmt.by;
@@ -1081,7 +1178,7 @@ export class SdepControlPlane {
       split: stmt.split,
       by: stmt.by.kind,
     });
-    return this.result(stmt, { flow: this.flowData(svc, stmt.environment) }, { etag: this.etag(env) });
+    return this.result(stmt, { flow: this.flowData(svc, stmt.environment) }, { etag: this.etag(svc, env) });
   }
 
   private async execRollback(stmt: RollbackStatement, actor: SdepActor): Promise<SdepResult> {
@@ -1096,17 +1193,21 @@ export class SdepControlPlane {
           : `${stmt.service}${stmt.to} does not exist`,
       );
     }
+    if (stmt.environment === 'LIVE') await this.checkLiveGuard(stmt, target, actor);
     // ROLLBACK always preempts active rollouts (RCF §7); no FORCE/If-Match needed.
     await this.applyFlow(svc, stmt.environment, target, stmt.flow, {
       preempt: true,
       action: 'ROLLBACK',
       consumePrevious:
         stmt.to === 'PREVIOUS' && this.policy.rollback.previousMode === 'consume',
+      ...(stmt.environment === 'LIVE'
+        ? { liveGuard: { actor, statement: stmt, version: target } }
+        : {}),
     });
     svc.versions.get(target)!.environments.add(stmt.environment);
     await this.recordHistory(svc, { version: target, action: 'ROLLBACK', actor: actor.subject, environment: stmt.environment });
     this.emit('lifecycle', 'ROLLED_BACK', stmt.service, stmt.environment, target, {});
-    return this.result(stmt, { flow: this.flowData(svc, stmt.environment) }, { version: target, etag: this.etag(env) });
+    return this.result(stmt, { flow: this.flowData(svc, stmt.environment) }, { version: target, etag: this.etag(svc, env) });
   }
 
   private async execDrop(
@@ -1150,7 +1251,7 @@ export class SdepControlPlane {
     return this.result(
       stmt,
       { dropped: true },
-      { version: stmt.version, etag: this.etag(svc.envs[stmt.environment ?? 'LIVE']) },
+      { version: stmt.version, etag: this.etag(svc, svc.envs[stmt.environment ?? 'LIVE']) },
     );
   }
 
@@ -1209,7 +1310,7 @@ export class SdepControlPlane {
       environments: [...v.environments],
       bound: !!v.binding,
     }));
-    return this.result(stmt, data, { environment, etag: this.etag(svc.envs[environment]) });
+    return this.result(stmt, data, { environment, etag: this.etag(svc, svc.envs[environment]) });
   }
 
   private execSubscribe(stmt: SubscribeStatement, actor: SdepActor): SdepResult {
@@ -1218,6 +1319,12 @@ export class SdepControlPlane {
       url = new URL(stmt.webhookUrl);
     } catch {
       throw new SdepError('ARTIFACT_INVALID', `webhook URL ${JSON.stringify(stmt.webhookUrl)} is not a valid URL`);
+    }
+    if (url.username || url.password) {
+      throw new SdepError(
+        'ARTIFACT_INVALID',
+        'webhook URL must not embed credentials; use SECRET_REF',
+      );
     }
     const localHttp =
       url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
@@ -1446,14 +1553,17 @@ export class SdepControlPlane {
     const started = this.nowMs();
     const traceId = nextId('trace');
     const ctx = this.makeContext(svc, environment, version, actor, traceId, opts);
-    let response: Response;
+    let out: Response;
     try {
-      response = await this.invokeHandler(record, svc, environment, actor, request, ctx, opts);
+      const response = await this.invokeHandler(record, svc, environment, actor, request, ctx, opts);
+      if (!(response instanceof Response)) {
+        throw new Error(`handler for ${servicePath}${version} did not return a Response`);
+      }
+      out = new Response(response.body, response);
     } catch (err) {
       this.opts.logger?.error(`[sdep] handler error ${servicePath}${version}`, err);
-      response = fail('INTERNAL_ERROR', err instanceof Error ? err.message : 'handler error');
+      out = fail('INTERNAL_ERROR', err instanceof Error ? err.message : 'handler error');
     }
-    const out = new Response(response.body, response);
     out.headers.set('x-sdep-version', version);
     out.headers.set('x-sdep-environment', environment);
     out.headers.set('x-sdep-service', servicePath);
@@ -1592,6 +1702,10 @@ function valueToResponse(value: unknown, status = 200, headers?: Record<string, 
 
 /** Scope rules, enforced in plane.execute and by the auth middleware. */
 export function checkSdepScopes(actor: SdepActor, stmt: SdepStatement): void {
+  if (!Array.isArray(actor.scopes) || actor.scopes.some((x) => typeof x !== 'string')) {
+    // A string scopes value would substring-match 'sdep:admin'.
+    throw new SdepError('FORBIDDEN', 'actor scopes must be an array of strings');
+  }
   if (actor.scopes.length === 0) return; // unrestricted actor (host chose not to scope)
   const has = (...scopes: string[]) => scopes.some((x) => actor.scopes.includes(x));
   if (stmt.command === 'META') {
@@ -1605,7 +1719,10 @@ export function checkSdepScopes(actor: SdepActor, stmt: SdepStatement): void {
   }
   // PROMOTE's environment is always LIVE, so it is covered here.
   const touchesLive =
-    stmt.environment === 'LIVE' || (stmt.command === 'DROP' && !stmt.environment);
+    stmt.environment === 'LIVE' ||
+    // No-environment DROP deletes LIVE; no-environment SUBSCRIBE
+    // receives LIVE events. Both need the live scope.
+    ((stmt.command === 'DROP' || stmt.command === 'SUBSCRIBE') && !stmt.environment);
   if (touchesLive && !has('sdep:live', 'sdep:admin')) {
     throw new SdepError('FORBIDDEN', `${stmt.command} in LIVE requires sdep:live scope`);
   }

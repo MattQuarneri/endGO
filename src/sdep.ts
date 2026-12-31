@@ -88,6 +88,7 @@ export {
 
 export {
   SdepControlPlane,
+  type SdepLiveGuardStatement,
   type SdepOptions,
   type SdepResult,
 } from './sdep/engine.js';

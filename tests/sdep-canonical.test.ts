@@ -514,14 +514,18 @@ describe('SDEP audit fixes: scopes, subscriptions, sink', () => {
     await expect(
       h.exec('SUBSCRIBE DEPLOYED FOR /svc IN LIVE TO "https://hooks.example/x";', writer),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    const sub = await h.exec('SUBSCRIBE DEPLOYED FOR /svc TO "https://hooks.example/x";', writer);
+    // No-environment SUBSCRIBE receives LIVE events: also needs sdep:live.
+    await expect(
+      h.exec('SUBSCRIBE DEPLOYED FOR /svc TO "https://hooks.example/x";', writer),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const sub = await h.exec('SUBSCRIBE DEPLOYED FOR /svc IN STAGE TO "https://hooks.example/x";', writer);
     const subId = sub.data.subscription_id as string;
     // UNSUBSCRIBE ownership: another writer cannot, owner and admin can.
     await expect(
       h.exec(`UNSUBSCRIBE ${subId};`, { subject: 'other', scopes: ['sdep:write'] }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await h.exec(`UNSUBSCRIBE ${subId};`, writer);
-    const sub2 = await h.exec('SUBSCRIBE DEPLOYED FOR /svc TO "https://hooks.example/x";', writer);
+    const sub2 = await h.exec('SUBSCRIBE DEPLOYED FOR /svc IN STAGE TO "https://hooks.example/x";', writer);
     await h.exec(`UNSUBSCRIBE ${sub2.data.subscription_id};`, admin);
     // Reader cannot mutate; empty-scopes actor unrestricted (compat).
     await expect(h.exec(deploy(V2, 'STAGE'), reader)).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -577,7 +581,7 @@ describe('SDEP audit fixes: scopes, subscriptions, sink', () => {
 });
 
 describe('SDEP audit fixes: concurrency and idempotency', () => {
-  test('per-(service,env) mutex serializes concurrent executes', async () => {
+  test('per-service mutex serializes concurrent executes', async () => {
     const entered: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>((r) => {
