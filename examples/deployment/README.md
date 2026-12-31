@@ -6,7 +6,7 @@ against success criteria set in advance, promote to live only when
 the practice passes, and keep a vaudeville **big hook** ready to
 drag a failing act off stage and restore the previous working one.
 SDEP (`endgo/sdep`) is the control plane underneath: `DEPLOY … TO
-STAGE`, `PROMOTE … TO LIVE`, `ROLLBACK … TO PREVIOUS`.
+STAGE`, `PROMOTE … TO LIVE`, explicit-version `ROLLBACK … TO <previous version>`.
 
 Design and honest limits: [docs/deployment.design.md](../../docs/deployment.design.md).
 
@@ -34,6 +34,7 @@ serves v1 again. Exits non-zero if any stage misbehaves.
 
 ```sh
 ENDGO_DEPLOY_TOKEN=choose-a-secret bun examples/deployment/server.ts
+bun examples/deployment/server.ts
 # ENDGO_PORT defaults to 3200, binds 127.0.0.1
 ```
 
@@ -107,8 +108,9 @@ bun -e "import('./examples/deployment/app.ts').then(async (m) => {
 6. **The big hook.** One call rolls LIVE back to the previous
    working act; it refuses when there is no previous version.
    `GET /deploy/status` always shows the hook's target
-   (`previousLive`) before you pull it. Note SDEP's PREVIOUS
-   toggles: a second hook brings the pulled act back.
+   (`previousLive`) before you pull it. The hook is explicit-version:
+   the target is consumed, a second hook refuses `NO_PREVIOUS`, and
+   the pulled act is quarantined until a fresh passing practice.
 
    ```sh
    curl -s -X POST -H 'Authorization: Bearer choose-a-secret' \
@@ -193,8 +195,9 @@ TO STAGE FLOW IMMEDIATE` (the `/api/*` wildcard is what routes
 subpaths in SDEP dispatch). Practice dispatches rehearsals to
 STAGE; promote checks the report (exists, passing, same digest, not
 stale) before issuing `PROMOTE /api/*@<version> TO LIVE FLOW
-IMMEDIATE`; the big hook issues `ROLLBACK /api/* IN LIVE TO
-PREVIOUS FLOW IMMEDIATE`. Upload/practice/promote/hook are
+IMMEDIATE`; the big hook issues an explicit-version `ROLLBACK /api/* IN LIVE
+TO <previous version> FLOW IMMEDIATE`, consumes the hook target,
+and quarantines the pulled act until a fresh passing practice. Upload/practice/promote/hook are
 serialized through a mutex. In a published-package copy of this
 example, `../../src/sdep.js` becomes the `endgo/sdep` specifier and
 `../../src/index.js` becomes `endgo`.

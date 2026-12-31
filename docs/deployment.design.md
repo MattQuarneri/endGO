@@ -81,7 +81,9 @@ not Matthew's decisions, until he ratifies them.
    for another digest, a failed report, a stale report, or criteria
    weakened after the fact all refuse.
 6. **Big hook**: `bigHook(reason)` issues SDEP
-   `ROLLBACK /api/* IN LIVE TO PREVIOUS FLOW IMMEDIATE` and refuses
+   explicit-version `ROLLBACK /api/* IN LIVE TO <previous version>
+   FLOW IMMEDIATE`, consumes the hook target, quarantines the pulled
+   act until a fresh passing practice, and refuses `NO_PREVIOUS`
    when there is no previous live version. Live outcomes are
    observed; when the error rate over the policy window breaches,
    the hook pulls automatically (policy-gated).
@@ -150,9 +152,11 @@ footnote.
 - **Promote** checks the report (exists, passing, same digest, not
   stale per `maxPracticeAgeMs`) before issuing PROMOTE; refusals are
   ledgered with reasons.
-- **Big hook** refuses without a previous live version, else issues
-  ROLLBACK TO PREVIOUS. SDEP's PREVIOUS toggles, so a second hook
-  brings the pulled act back — `status()` always shows the hook's
+- **Big hook** refuses `NO_PREVIOUS` without a previous live
+  version, else issues an explicit-version ROLLBACK to that act,
+  consumes the hook target (a second hook refuses, never toggles
+  the pulled act back), and quarantines the pulled act until a
+  fresh passing practice — `status()` always shows the hook's
   target before you pull it.
 - **Observe**: `dispatchLive` records outcomes; `evaluateLive`
   (called after each live response, and callable directly) pulls
