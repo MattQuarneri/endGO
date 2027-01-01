@@ -8,19 +8,21 @@ intention ([policy.design.md](./policy.design.md),
 `pending-tests/policy.pending.ts`,
 `pending-tests/deployment.pending.ts`,
 `pending-tests/sdep.pending.ts`, and
-`pending-tests/paddle-cloudflare.pending.ts` (`npm run test:pending`
-runs all four); this file is the prose index of that gap. Updated
-2026-12-31 (Paddle-on-Cloudflare slice,
-docs/paddle-cloudflare.design.md).
+`pending-tests/paddle-cloudflare.pending.ts`, and
+`pending-tests/dynamic-worker-loader.pending.ts`
+(`npm run test:pending` runs all five); this file is the prose index
+of that gap. Updated 2027-01-01 (Dynamic Worker Loader slice,
+docs/dynamic-worker-loader.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-21 pending tests, 0 passing — by design. Policy truths 1–11 name
+22 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2 (5–6 graduated
 2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
 (14 graduated 2026-12-30); SDEP truths 17–22 in
 sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
-paddle-cloudflare.design.md §2:
+paddle-cloudflare.design.md §2; Dynamic Worker Loader truth 29 in
+dynamic-worker-loader.design.md §2:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -86,6 +88,12 @@ paddle-cloudflare.design.md §2:
     `/health` green on deployed URL. Wrangler was unavailable in the
     build environment; the example is fake-double tested only.
     (paddle-cloudflare.design §2)
+29. Live Dynamic Worker execution: paid-plan account, deploy
+    `examples/deployment-cloudflare/`, upload → practice → promote →
+    live dispatch → big hook against the deployed host. Adapter and
+    host are fake-loader tested only; manager state in the host is
+    isolate-local (truths 12/16 unchanged), uploads unsigned (13).
+    (dynamic-worker-loader.design §2)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
@@ -174,6 +182,12 @@ uid assertion shape. Deployment example (`DEFAULT_DEPLOYMENT_POLICY`, deployment
 `requiredChecks [health, list-notes, create-note]`,
 `maxPracticeAgeMs 15m`, `retention.keepVersions 5`,
 `autoRollback {enabled, windowRequests 20, maxErrorRate 0.5}`.
+Dynamic Worker Loader (`DEFAULT_DYNAMIC_WORKER_POLICY`,
+dynamic-worker-loader.design.md §5): `outbound 'none'`
+(globalOutbound null), `compatibilityFlags []`, limits unset
+(platform defaults), `maxPackageBytes` 10 MiB, `maxModules` 256;
+package `env` empty by default; compatibilityDate required explicit
+(no default). Shipped defaults awaiting ratification.
 SDEP (`DEFAULT_SDEP_POLICY`, sdep-canonical.design.md §2):
 `deploy.allowToLive true`, `promote.requireStaged false`,
 `dispatch.stageHeader 'allow'`, `idempotency.ttlMs 24h` (floor),
