@@ -251,7 +251,7 @@ additive-only by intention).
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | config + D1 `SELECT 1` |
+| `GET /health` | none | config + commerce-table probe (fails pre-migration) |
 | `GET /` | none | Paddle.js checkout page (publishable values only) |
 | `POST /vid` | none | issue signed VID cookie |
 | `GET /meta` | none | environment, SKUs, policy (no secrets/price IDs) |

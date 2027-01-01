@@ -149,10 +149,14 @@ and policy-controlled:
   resolved ledger-side — buyer hints through VID/email link records
   plus prior ledger entries for the same transaction/subscription —
   because adjustment/lifecycle payloads may carry no `custom_data`
-  at all. VID-recovery linking and cancel/refund requests delete the
-  acting uid's entry. Derivation likewise applies a buyer-less
+  at all. VID-recovery linking, refund requests, and mounted
+  `POST /eande/subscriptions/cancel` delete the acting uid's entry
+  (trailing-slash variants included — invalidation matches the
+  router-normalized path). Derivation likewise applies a buyer-less
   subscription-state event to the established source owner, so a
-  past-due/cancel that names nobody still revokes.
+  past-due/cancel that names nobody still revokes; conflicting
+  identity hints quarantine granting/transfer but a revoking state
+  still revokes the established owner.
 - Residual risk, stated plainly: a read racing a webhook can still
   re-put a pre-revocation derivation after invalidation, and KV
   propagation is eventual — both bounded by the TTL (60s default).
@@ -170,11 +174,14 @@ and policy-controlled:
 All configuration is parsed per request from `env` and fails closed:
 any missing/invalid/placeholder value ⇒ `503 {error:'config_error',
 missing:[...names...]}` with **names only, never values**. Secrets are
-never echoed in any response, including errors and `/meta`.
+never echoed in any response, including errors and `/meta`, and no
+secret may equal a published value (client token, catalog price ID,
+SKU, or grant capability — all served unauthenticated), or config
+fails closed.
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | config parse + D1 `SELECT 1` |
+| `GET /health` | none | config parse + commerce-table probe (fails pre-migration) |
 | `GET /` | none | Paddle.js checkout page (client token + environment + public price IDs; no secrets) |
 | `POST /vid` | none | issue/refresh HMAC-signed VID cookie |
 | `GET /meta` | none | environment, SKUs (no price IDs), policy summary |
@@ -186,7 +193,7 @@ never echoed in any response, including errors and `/meta`.
 | `POST /intents/checkout` | service token | checkout an approved/ready intent |
 | `GET /entitlements?uid=` | service token, or signed VID cookie | derived entitlements (KV-cached) |
 | `POST /subscriptions/cancel` | service token + uid | EandE ownership-checked cancel |
-| `/eande/*` | service-token uid / signed VID | mountEandE: consent, usage, offers, entitlements, recover, subscriptions, refunds |
+| `/eande/*` | service-token uid / signed VID | mountEandE: consent, usage, offers, entitlements, recover, subscriptions (incl. `POST /eande/subscriptions/cancel`), refunds |
 
 Identity model:
 
@@ -216,7 +223,8 @@ or `.dev.vars` locally — placeholders only in the repo):
   live — prefix must match environment), `ENDGO_CATALOG_JSON` (array of
   catalog items; placeholder `pri_…` IDs fail catalog validation),
   `ENDGO_PAST_DUE_POLICY` (`revoke`|`grace`, policy field),
-  `ENDGO_ENTITLEMENT_CACHE_TTL_SEC` (policy field, `0` disables).
+  `ENDGO_ENTITLEMENT_CACHE_TTL_SEC` (policy field, `0` disables),
+  `ENDGO_VID_LIFETIME_SEC` (policy field, default/ceiling 400 days).
 - Secrets: `PADDLE_API_KEY` (`pdl_sdbx_…`/`pdl_live_…` prefix, when
   present, must match environment), `PADDLE_WEBHOOK_SECRETS`,
   `ENDGO_SERVICE_TOKEN`, `ENDGO_VID_SECRET`. Placeholder-looking or
@@ -275,7 +283,9 @@ verified here.
 - **`requireRegisteredMandate: true`** in the Worker (stricter than the
   library's permissive shipped default, which is itself unratified).
 - Webhook replay tolerance 300s (existing provider default), VID
-  cookie lifetime 400 days, service-token uid-assertion shape
+  cookie lifetime 400 days (expiry inside the signed value, enforced
+  server-side; `ENDGO_VID_LIFETIME_SEC` may narrow it, never widen
+  past the 400-day ceiling), service-token uid-assertion shape
   (`x-endgo-uid`). All policy-shaped; none are Matthew's decisions
   until he says so. Configuration over codification: each is a named
   field/var, not buried logic.
@@ -323,3 +333,11 @@ runbook gives literal commands for each step, sandbox first.
   sorts before timed events in derivation, so a buyer-less cancel
   with no timestamp cannot revoke a timed activation. Paddle sends
   `occurred_at`; truth 27 verifies the real shape.
+- An empty-items subscription-state event is ignored by derivation
+  (deliberate guard against partial payloads), so if Paddle ever
+  sends empty-items cancel/past_due lifecycle events they would not
+  revoke. Truth 27 (live sandbox) should check the real shape.
+- No VID-secret rotation list: rotating `ENDGO_VID_SECRET`
+  invalidates every outstanding VID cookie (browsers reissue via
+  `POST /vid`, losing the old vid link). A rotation list like the
+  webhook secrets' is future work.

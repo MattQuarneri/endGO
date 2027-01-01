@@ -153,7 +153,11 @@ are added as each wave starts, docs → tests → code:
   environment marker, so a partial sandbox→live swap is undetectable
   from values alone; subscription-state events missing
   `occurred_at` sort before timed events and cannot revoke a timed
-  activation.
+  activation; empty-items subscription-state events are ignored by
+  derivation (partial-payload guard), so an empty-items
+  cancel/past_due would not revoke — truth 27 checks whether Paddle
+  sends that shape; no VID-secret rotation list (rotating invalidates
+  outstanding VID cookies, which reissue unlinking the old vid).
 
 ## Shipped defaults awaiting ratification
 

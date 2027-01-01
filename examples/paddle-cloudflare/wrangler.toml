@@ -41,6 +41,7 @@ ENDGO_CATALOG_JSON = "[{\"sku\":\"app.pro\",\"kind\":\"digital\",\"provider\":\"
 # past-due immediate revoke; entitlement cache TTL 60s (0 disables).
 ENDGO_PAST_DUE_POLICY = "revoke"
 ENDGO_ENTITLEMENT_CACHE_TTL_SEC = "60"
+# ENDGO_VID_LIFETIME_SEC = "34560000"  # optional; default/ceiling 400 days
 
 # Secrets (NOT here — `npx wrangler secret put <NAME>` each):
 #   PADDLE_API_KEY          pdl_sdbx_… / pdl_live_…
