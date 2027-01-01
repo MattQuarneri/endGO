@@ -168,7 +168,12 @@ export function freezeClone<T>(value: T): T {
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = freezeClone(v);
+    // defineProperty, not assignment: an own '__proto__' key (legal
+    // JSON) must round-trip as data, not silently set the prototype
+    // and vanish.
+    Object.defineProperty(out, k, {
+      value: freezeClone(v), enumerable: true, writable: true, configurable: true,
+    });
   }
   return Object.freeze(out) as T;
 }
@@ -728,13 +733,21 @@ export function deriveEntitlements(
           // still applies to the established owner of this
           // subscription — otherwise a past_due/canceled event that
           // names nobody would leave the grant standing forever.
-          // Conflicting hints quarantine as before; with no owner
-          // established there is nothing to grant or revoke.
-          const ownerUid = resolution.conflict ? undefined : sourceOf(sub.id).ownerUid;
+          // Conflicting hints (e.g. custom_data uid=u1 while the vid
+          // was later linked to u2 by shared-browser recovery)
+          // quarantine GRANTING as before — grants never transfer or
+          // re-own on conflict. But a revoking state is provider
+          // truth about the subscription itself (same rule as the
+          // different-single-uid claim below): it still revokes the
+          // established owner's grants, or a signed cancel/past_due
+          // would leave the grant standing to period end. With no
+          // owner established there is nothing to grant or revoke.
+          const ownerUid = sourceOf(sub.id).ownerUid;
           if (!ownerUid) {
             notes.push(`subscription without resolvable buyer grants nothing: ${event.eventId}`);
             break;
           }
+          if (resolution.conflict && grantsNow) break;
           revokeSourceGrants(sub.id);
           if (grantsNow) grantItems(event, entry, ownerUid, sub.id, 'subscription', periodEnd);
           break;

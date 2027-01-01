@@ -69,6 +69,8 @@ export interface PaddleCloudflareEnv {
   ENDGO_PAST_DUE_POLICY?: string;
   /** Policy var: entitlement cache TTL seconds; 0 disables. Default 60 (unratified). */
   ENDGO_ENTITLEMENT_CACHE_TTL_SEC?: string;
+  /** Policy var: signed VID lifetime seconds. Default 400d (unratified), ceiling 400d. */
+  ENDGO_VID_LIFETIME_SEC?: string;
 }
 
 export interface PaddleCloudflareDeps {
@@ -89,9 +91,13 @@ interface Config {
   policy: EntitlementPolicy;
   pastDue: 'revoke' | 'grace';
   cacheTtlSec: number;
+  vidLifetimeSec: number;
 }
 
 const PLACEHOLDER = /placeholder|changeme|replace|example|xxx|your[_-]/i;
+
+/** Shipped default VID lifetime ceiling: 400 days (unratified). */
+const VID_MAX_AGE_SEC = 400 * 24 * 3600;
 
 function usableSecret(value: string | undefined): value is string {
   return typeof value === 'string' && value.length >= 16 && !PLACEHOLDER.test(value);
@@ -191,6 +197,26 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
       }
     }
   }
+  // No secret may equal a PUBLISHED value. The client token and
+  // catalog price IDs are embedded in unauthenticated GET / (and the
+  // client token returned by /checkout); SKUs/grants are in /meta.
+  // A secret set to one of those passes distinctness yet is served
+  // publicly — VID cookies forgeable, service token / webhook secret
+  // readable off the checkout page. Fail closed, names only.
+  const published = new Set<string>();
+  if (typeof clientToken === 'string' && clientToken !== '') published.add(clientToken);
+  for (const item of catalog) {
+    if (!item || typeof item !== 'object') continue;
+    for (const v of [item.providerPriceId, item.sku]) {
+      if (typeof v === 'string' && v !== '') published.add(v);
+    }
+    if (Array.isArray(item.grants)) {
+      for (const g of item.grants) if (typeof g === 'string' && g !== '') published.add(g);
+    }
+  }
+  for (const [name, value] of namedSecrets) {
+    if (value && published.has(value)) problems.push(name);
+  }
   if (!env.DB || typeof env.DB.prepare !== 'function') problems.push('DB');
   if (
     env.ENTITLEMENT_CACHE !== undefined &&
@@ -221,6 +247,18 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
     }
   }
 
+  let vidLifetimeSec = VID_MAX_AGE_SEC;
+  if (env.ENDGO_VID_LIFETIME_SEC !== undefined) {
+    const parsed = Number(env.ENDGO_VID_LIFETIME_SEC);
+    // Positive, ceiling = shipped default: config may narrow the
+    // signed-cookie lifetime, never widen it past 400 days.
+    if (!Number.isInteger(parsed) || parsed <= 0 || parsed > VID_MAX_AGE_SEC) {
+      problems.push('ENDGO_VID_LIFETIME_SEC');
+    } else {
+      vidLifetimeSec = parsed;
+    }
+  }
+
   if (problems.length > 0) return { problems: [...new Set(problems)] };
   return {
     config: {
@@ -234,6 +272,7 @@ function parseConfig(env: PaddleCloudflareEnv): { config: Config } | { problems:
       pastDue: pastDueRaw as 'revoke' | 'grace',
       policy: { pastDue: pastDueRaw as 'revoke' | 'grace' },
       cacheTtlSec,
+      vidLifetimeSec,
     },
   };
 }
@@ -263,23 +302,36 @@ async function hmacHex(secret: string, message: string): Promise<string> {
 }
 
 const VID_COOKIE = 'endgo_vid';
-const VID_MAX_AGE_SEC = 400 * 24 * 3600; // shipped default, unratified
 
-async function signVid(secret: string, vid: string): Promise<string> {
-  return `${vid}.${await hmacHex(secret, `vid:${vid}`)}`;
+/**
+ * Signed VID cookie: `<vid>.<expiresAtSec>.<hmac(vid:expiresAtSec)>`.
+ * Expiry is inside the signed value and enforced server-side — the
+ * cookie Max-Age attribute alone meant a copied cookie was accepted
+ * indefinitely. Pre-expiry-format cookies fail closed (POST /vid
+ * reissues). No secret-rotation list yet (known-issues).
+ */
+async function signVid(secret: string, vid: string, expiresAtSec: number): Promise<string> {
+  return `${vid}.${expiresAtSec}.${await hmacHex(secret, `vid:${vid}:${expiresAtSec}`)}`;
 }
 
-async function verifyVid(secret: string, cookieHeader: string | null): Promise<string | undefined> {
+async function verifyVid(
+  secret: string,
+  cookieHeader: string | null,
+  nowMs: number,
+): Promise<string | undefined> {
   if (!cookieHeader) return undefined;
   for (const part of cookieHeader.split(';')) {
     const eq = part.indexOf('=');
     if (eq < 0 || part.slice(0, eq).trim() !== VID_COOKIE) continue;
     const value = part.slice(eq + 1).trim();
-    const dot = value.lastIndexOf('.');
-    if (dot <= 0) return undefined;
-    const vid = value.slice(0, dot);
-    const expected = await hmacHex(secret, `vid:${vid}`);
-    return constantTimeEqual(expected, value.slice(dot + 1)) ? vid : undefined;
+    const parts = value.split('.');
+    if (parts.length !== 3) return undefined;
+    const [vid, expRaw, sig] = parts;
+    if (!vid || !/^\d+$/.test(expRaw)) return undefined;
+    const expiresAtSec = Number(expRaw);
+    if (!Number.isSafeInteger(expiresAtSec) || expiresAtSec * 1000 <= nowMs) return undefined;
+    const expected = await hmacHex(secret, `vid:${vid}:${expiresAtSec}`);
+    return constantTimeEqual(expected, sig) ? vid : undefined;
   }
   return undefined;
 }
@@ -394,8 +446,15 @@ export function createPaddleCloudflareWorker(
       const response = await composed.app.fetch(request);
       // Recovery linking / refund requests change derived entitlements:
       // drop the acting uid's cache entry after the handler completes.
-      const path = new URL(request.url).pathname;
-      if (composed.cache && (path === '/eande/recover' || path === '/eande/refunds')) {
+      // Router normalization serves trailing-slash variants too; the
+      // invalidation check must match what was actually served.
+      const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
+      if (
+        composed.cache &&
+        (path === '/eande/recover' ||
+          path === '/eande/refunds' ||
+          path === '/eande/subscriptions/cancel')
+      ) {
         const uid = composed.assertedUid(request);
         if (uid) await composed.cache.invalidate(uid);
       }
@@ -455,7 +514,7 @@ function composeWorker(
   };
   const resolveUid = (ctx: { request: { raw: Request } }) => assertedUid(ctx.request.raw);
   const resolveVid = (ctx: { request: { raw: Request } }) =>
-    verifyVid(config.vidSecret, ctx.request.raw.headers.get('cookie'));
+    verifyVid(config.vidSecret, ctx.request.raw.headers.get('cookie'), now());
 
   const entitlementsFor = async (uid: string) => {
     const cached = await cache?.get(uid);
@@ -470,10 +529,17 @@ function composeWorker(
   app.end('/health', {
     GET: async () => {
       try {
+        // Probe the commerce tables, not SELECT 1: /health is the
+        // runbook's deploy gate, and a forgotten migrations apply
+        // must fail it (table-less D1 otherwise greens while
+        // webhook/entitlements 500).
         const row = await (env.DB as CommerceD1DatabaseLike)
-          .prepare('SELECT 1 AS ok')
-          .first<{ ok: number }>();
-        return row?.ok === 1
+          .prepare(
+            'SELECT (SELECT COUNT(*) FROM commerce_events) AS events, ' +
+              '(SELECT COUNT(*) FROM commerce_records) AS records',
+          )
+          .first<{ events: number; records: number }>();
+        return row !== null && typeof row.events === 'number' && typeof row.records === 'number'
           ? json(200, { ok: true, environment: config.environment })
           : json(503, { ok: false, error: 'database_unavailable' });
       } catch {
@@ -561,11 +627,12 @@ button.addEventListener('click', async () => {
 
   app.end('/vid', {
     POST: async ({ request }: { request: { raw: Request } }) => {
-      const existing = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
+      const existing = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'), now());
       const vid = existing ?? `vid_${idGen()}`;
+      const expiresAtSec = Math.floor(now() / 1000) + config.vidLifetimeSec;
       const cookie =
-        `${VID_COOKIE}=${await signVid(config.vidSecret, vid)}; HttpOnly; Secure; ` +
-        `SameSite=Lax; Path=/; Max-Age=${VID_MAX_AGE_SEC}`;
+        `${VID_COOKIE}=${await signVid(config.vidSecret, vid, expiresAtSec)}; HttpOnly; Secure; ` +
+        `SameSite=Lax; Path=/; Max-Age=${config.vidLifetimeSec}`;
       return Response.json({ vid }, { headers: { 'set-cookie': cookie } });
     },
   });
@@ -780,7 +847,7 @@ button.addEventListener('click', async () => {
         if ('response' in gate) return gate.response;
         return json(200, { uid: gate.uid, entitlements: await entitlementsFor(gate.uid) });
       }
-      const vid = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'));
+      const vid = await verifyVid(config.vidSecret, request.raw.headers.get('cookie'), now());
       if (!vid) return json(401, { error: 'unauthorized' });
       if (queryUid !== undefined) return json(403, { error: 'uid_mismatch' });
       const link = await store.getRecord<{ uid: string }>('eande:vid-links', vid);

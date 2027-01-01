@@ -34,6 +34,8 @@ export class FakeD1 implements CommerceD1DatabaseLike {
   records = new Map<string, string>(); // `${collection}\0${id}` -> value_json
   execSql: string[] = [];
   queries: string[] = [];
+  /** False simulates a D1 with no migrations applied. */
+  tablesPresent = true;
   private nextRowid = 1;
 
   async exec(sql: string): Promise<unknown> {
@@ -48,7 +50,14 @@ export class FakeD1 implements CommerceD1DatabaseLike {
     let bound: unknown[] = [];
     const key = (collection: unknown, id: unknown) => `${String(collection)}\0${String(id)}`;
     const execute = (): { rows: Record<string, unknown>[]; changes: number } => {
-      if (norm === 'SELECT 1 AS ok') return { rows: [{ ok: 1 }], changes: 0 };
+      if (
+        norm ===
+        'SELECT (SELECT COUNT(*) FROM commerce_events) AS events, ' +
+          '(SELECT COUNT(*) FROM commerce_records) AS records'
+      ) {
+        if (!db.tablesPresent) throw new Error('no such table: commerce_events');
+        return { rows: [{ events: db.events.length, records: db.records.size }], changes: 0 };
+      }
       if (
         norm ===
         'INSERT OR IGNORE INTO commerce_events (event_id, received_at, event_json) VALUES (?, ?, ?)'
@@ -1080,5 +1089,163 @@ describe('adversarial: concurrent intents and response headers', () => {
       expect(res.headers.get('cache-control')).toBe('no-store');
       expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Verified-catch regressions (2026-12-31 evening re-probe)
+// ---------------------------------------------------------------------------
+
+describe('verified catch: secret equal to a published value fails closed', () => {
+  test('vid/service/webhook secret = client token or price id: 503, value never served', async () => {
+    const clientToken = 'test_0123456789abcdef';
+    const priceId = 'pri_01pro000000000000000000';
+    const cases: Partial<PaddleCloudflareEnv>[] = [
+      { ENDGO_VID_SECRET: clientToken },
+      { ENDGO_SERVICE_TOKEN: clientToken },
+      { PADDLE_WEBHOOK_SECRETS: clientToken },
+      { ENDGO_SERVICE_TOKEN: priceId },
+      { ENDGO_VID_SECRET: priceId },
+      { PADDLE_WEBHOOK_SECRETS: priceId },
+    ];
+    for (const over of cases) {
+      const { req } = makeWorker(over);
+      for (const path of ['/health', '/']) {
+        const res = await req(path);
+        expect(res.status).toBe(503);
+        const text = await res.text();
+        expect(text).toContain('config_error');
+      }
+    }
+  });
+
+  test('secret equal to a published grant capability fails closed', async () => {
+    const catalog = JSON.stringify([
+      {
+        sku: 'app.pro', kind: 'digital', provider: 'paddle',
+        providerPriceId: 'pri_01pro000000000000000000',
+        grants: [SECRETS.service], priceMinor: 2000, currency: 'USD',
+      },
+    ]);
+    const { req } = makeWorker({ ENDGO_CATALOG_JSON: catalog });
+    expect((await req('/health')).status).toBe(503);
+  });
+});
+
+describe('verified catch: conflicting identity hints still revoke', () => {
+  async function conflictSetup() {
+    const w = makeWorker({ ENDGO_ENTITLEMENT_CACHE_TTL_SEC: '0' });
+    const vidRes = await w.req('/vid', { method: 'POST' });
+    const cookie = (vidRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const { vid } = (await vidRes.json()) as { vid: string };
+    // Activation names u1 alone, establishing source ownership in
+    // derivation replay; the conflicting hints arrive on the later
+    // lifecycle event (uid u1 + a vid since linked to u2).
+    const activated = JSON.parse(subscriptionPayload('subscription.activated', 'evt_sub_1', 'active'));
+    activated.data.custom_data = { uid: 'u1' };
+    await webhook(w.worker, JSON.stringify(activated));
+    expect(await entitlements(w.req)).toEqual(['app.sub']);
+    // Shared-browser recovery links the vid to a second uid.
+    const linked = await w.req('/eande/recover', {
+      method: 'POST', token: SECRETS.service, uid: 'u2', cookie, body: { vid },
+    });
+    expect(linked.status).toBe(200);
+    return { ...w, vid };
+  }
+
+  test('signed canceled with conflicting hints revokes owner, grants nobody', async () => {
+    const { worker, req, vid } = await conflictSetup();
+    const canceled = JSON.parse(subscriptionPayload('subscription.canceled', 'evt_sub_2', 'canceled'));
+    canceled.data.custom_data = { uid: 'u1', vid };
+    canceled.data.current_billing_period = undefined;
+    expect((await webhook(worker, JSON.stringify(canceled))).status).toBe(200);
+    expect(await entitlements(req)).toEqual([]);
+    expect(await entitlements(req, 'u2')).toEqual([]);
+  });
+
+  test('signed past_due with conflicting hints revokes owner (default policy)', async () => {
+    const { worker, req, vid } = await conflictSetup();
+    const pastDue = JSON.parse(subscriptionPayload('subscription.past_due', 'evt_sub_2', 'past_due'));
+    pastDue.data.custom_data = { uid: 'u1', vid };
+    expect((await webhook(worker, JSON.stringify(pastDue))).status).toBe(200);
+    expect(await entitlements(req)).toEqual([]);
+    expect(await entitlements(req, 'u2')).toEqual([]);
+  });
+
+  test('granting state with conflicting hints transfers nothing', async () => {
+    const { worker, req, vid } = await conflictSetup();
+    const restated = JSON.parse(subscriptionPayload('subscription.activated', 'evt_sub_2', 'active'));
+    restated.data.custom_data = { uid: 'u1', vid };
+    await webhook(worker, JSON.stringify(restated));
+    expect(await entitlements(req)).toEqual(['app.sub']); // owner stands
+    expect(await entitlements(req, 'u2')).toEqual([]); // never transfers
+  });
+});
+
+describe('verified catch: LOWs', () => {
+  test('/health fails when migrations were never applied', async () => {
+    const { req, db } = makeWorker();
+    expect((await req('/health')).status).toBe(200);
+    db.tablesPresent = false;
+    const res = await req('/health');
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { ok: boolean }).ok).toBe(false);
+  });
+
+  test('trailing-slash recover still invalidates the entitlement cache', async () => {
+    const { worker, req } = makeWorker();
+    const vidRes = await req('/vid', { method: 'POST' });
+    const cookie = (vidRes.headers.get('set-cookie') ?? '').split(';')[0];
+    const { vid } = (await vidRes.json()) as { vid: string };
+    await webhook(worker, purchasePayload({}, { custom_data: { vid } }));
+    expect(await entitlements(req)).toEqual([]); // cached empty for u1
+    const linked = await req('/eande/recover/', {
+      method: 'POST', token: SECRETS.service, uid: 'u1', cookie, body: { vid },
+    });
+    expect(linked.status).toBe(200);
+    expect(await entitlements(req)).toEqual(['app.pro']); // not stale until TTL
+  });
+
+  test('VID cookie expiry is enforced server-side; old format fails closed', async () => {
+    const { req } = makeWorker();
+    const hmac = async (message: string) => {
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        'raw', enc.encode(SECRETS.vid), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+      );
+      const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+      return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    };
+    const nowSec = Math.floor(NOW / 1000);
+    // Correctly signed but expired.
+    const expired = `vid_x.${nowSec - 60}.${await hmac(`vid:vid_x:${nowSec - 60}`)}`;
+    expect((await req('/entitlements', { cookie: `endgo_vid=${expired}` })).status).toBe(401);
+    // Tampered expiry (signature was for the past value).
+    const tampered = `vid_x.${nowSec + 3600}.${await hmac(`vid:vid_x:${nowSec - 60}`)}`;
+    expect((await req('/entitlements', { cookie: `endgo_vid=${tampered}` })).status).toBe(401);
+    // Pre-expiry format, correctly signed under the old scheme.
+    const oldFormat = `vid_x.${await hmac('vid:vid_x')}`;
+    expect((await req('/entitlements', { cookie: `endgo_vid=${oldFormat}` })).status).toBe(401);
+    // Correctly signed and unexpired is accepted (unlinked: empty).
+    const valid = `vid_x.${nowSec + 3600}.${await hmac(`vid:vid_x:${nowSec + 3600}`)}`;
+    const ok = await req('/entitlements', { cookie: `endgo_vid=${valid}` });
+    expect(ok.status).toBe(200);
+    // Lifetime policy var: widening past the ceiling is a config error.
+    const widened = makeWorker({ ENDGO_VID_LIFETIME_SEC: String(401 * 24 * 3600) });
+    expect((await widened.req('/health')).status).toBe(503);
+  });
+
+  test('D1 canonical JSON: sparse arrays reject; __proto__ keys round-trip as data', async () => {
+    const store = createD1CommerceStore(new FakeD1());
+    const sparse: unknown[] = [];
+    sparse[2] = 1;
+    await expect(store.putRecord('c', 'sparse', { a: sparse })).rejects.toThrow(/sparse/);
+    expect(await store.getRecord('c', 'sparse')).toBeUndefined();
+    const withProto = JSON.parse('{"__proto__":{"polluted":true},"n":1}') as unknown;
+    await store.putRecord('c', 'proto', withProto);
+    const got = (await store.getRecord('c', 'proto')) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(got, '__proto__')).toBe(true);
+    expect(got.n).toBe(1);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

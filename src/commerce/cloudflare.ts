@@ -122,6 +122,20 @@ function canonicalJson(value: unknown, seen: Set<object> = new Set()): string {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      // Sparse arrays and arrays carrying extra own keys would be
+      // silently mangled (holes join into invalid JSON that then
+      // reads back as record_corrupt forever). Reject, per contract.
+      for (let i = 0; i < value.length; i++) {
+        if (!(i in value)) {
+          throw new CommerceError('record_sparse', 'commerce record arrays must not be sparse');
+        }
+      }
+      if (Object.keys(value).length !== value.length) {
+        throw new CommerceError(
+          'record_non_plain',
+          'commerce record arrays must not carry extra own keys',
+        );
+      }
       return `[${value.map((v) => canonicalJson(v === undefined ? null : v, seen)).join(',')}]`;
     }
     const proto = Object.getPrototypeOf(value) as unknown;
