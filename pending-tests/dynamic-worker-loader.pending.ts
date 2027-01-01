@@ -15,3 +15,10 @@ describe('pending: live Dynamic Worker execution (truth 29)', () => {
     expect(process.env.ENDGO_DYNAMIC_WORKER_E2E_URL).toMatch(/^https:\/\//);
   });
 });
+
+describe('pending: live bundle+redeploy ceremony (truth 30)', () => {
+  test('versions upload -> preview practice -> deploy @100% -> rollback', () => {
+    expect(process.env.ENDGO_BUNDLE_REDEPLOY_E2E).toBe('1');
+    expect(process.env.ENDGO_BUNDLE_REDEPLOY_E2E_URL).toMatch(/^https:\/\//);
+  });
+});

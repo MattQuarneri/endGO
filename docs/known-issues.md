@@ -16,13 +16,13 @@ docs/dynamic-worker-loader.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-22 pending tests, 0 passing — by design. Policy truths 1–11 name
+23 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2 (5–6 graduated
 2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
 (14 graduated 2026-12-30); SDEP truths 17–22 in
 sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
 paddle-cloudflare.design.md §2; Dynamic Worker Loader truth 29 in
-dynamic-worker-loader.design.md §2:
+dynamic-worker-loader.design.md §2 (29–30):
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -94,6 +94,11 @@ dynamic-worker-loader.design.md §2:
     host are fake-loader tested only; manager state in the host is
     isolate-local (truths 12/16 unchanged), uploads unsigned (13).
     (dynamic-worker-loader.design §2)
+30. Live bundle+redeploy ceremony: `bundle-redeploy.sh --execute`
+    versions upload → preview practice → deploy @100% → rollback on
+    a real account; script dry-run tested only, wrangler unverified
+    offline, no in-Worker practice gate on this path.
+    (dynamic-worker-loader.design §0/§2)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /

@@ -7,9 +7,38 @@ with each package running as a sandboxed Cloudflare Dynamic Worker.
 Design: `../../docs/dynamic-worker-loader.design.md`. The Bun/Node
 version of the same ceremony is `../deployment/`.
 
-**Status: not live-verified.** Built and tested with a fake loader;
-live execution is pending truth 29. Requires a **Workers Paid plan**
-(Dynamic Workers are in open beta).
+**Status: not live-verified.** Two paths, both available:
+
+- **Bundle+redeploy** (simplest today, any Workers plan): package
+  compiled into the Worker; SDEP ceremony mapped onto Workers
+  Versions via `./bundle-redeploy.sh` — see below. Live run is
+  pending truth 30.
+- **Dynamic Worker Loader** (runtime loading, recursive
+  endGO-deploying-endGO): built and tested with a fake loader; live
+  execution is pending truth 29. Requires a **Workers Paid plan**
+  (Dynamic Workers are in open beta).
+
+## Bundle+redeploy path
+
+`src/worker-bundled.ts` imports the package entry
+(`packages/notes/entry.js` sample — swap in yours; a package may
+bundle endGO itself) and `wrangler.bundled.toml` has no Loader
+binding. The ceremony, dry-run by default:
+
+```sh
+./bundle-redeploy.sh stage                 # versions upload = STAGE
+./bundle-redeploy.sh practice <preview-url> # rehearsal vs preview
+./bundle-redeploy.sh promote <version-id>  # versions deploy @100%
+./bundle-redeploy.sh big-hook              # wrangler rollback
+./bundle-redeploy.sh status
+# add --execute to actually run; wrangler unverified offline here
+```
+
+Gate honesty: bundle+redeploy has no in-Worker practice gate —
+promoting without a passing practice is prevented by operator/CI
+discipline, not by the platform. The Loader path enforces the gate
+in-Worker on every LIVE-entry verb. Programmatic alternative to
+wrangler: the Workers Scripts/Versions API with an API token.
 
 ## How it fits together
 

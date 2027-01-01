@@ -1,0 +1,10 @@
+# Bundle+redeploy variant: package compiled into the Worker.
+# No worker_loaders binding, no Dynamic Workers, no paid-plan Loader
+# dependency. Ceremony: ./bundle-redeploy.sh (README.md).
+#   npx wrangler versions upload -c wrangler.bundled.toml   # STAGE
+#   npx wrangler versions deploy -c wrangler.bundled.toml   # PROMOTE
+#   npx wrangler rollback -c wrangler.bundled.toml          # big hook
+
+name = "endgo-deployment-cloudflare-bundled"
+main = "src/worker-bundled.ts"
+compatibility_date = "2026-11-10"

@@ -20,6 +20,7 @@ import {
   type PackageLoader,
 } from '../examples/deployment/manager.js';
 import worker from '../examples/deployment-cloudflare/src/worker.js';
+import bundledWorker from '../examples/deployment-cloudflare/src/worker-bundled.js';
 
 interface FakeCall {
   id: string;
@@ -342,5 +343,29 @@ describe('example host Worker', () => {
       env,
     );
     expect(ok.status).toBe(200);
+  });
+});
+
+describe('bundle+redeploy path', () => {
+  test('bundled worker serves the package directly (no loader)', async () => {
+    const res = await bundledWorker.fetch(new Request('https://x/api/health'), {}, {});
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-package-version')).toBe('1.0.0');
+  });
+
+  test('ceremony script dry-runs the Versions mapping, executes nothing', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const script = new URL(
+      '../examples/deployment-cloudflare/bundle-redeploy.sh',
+      import.meta.url,
+    ).pathname;
+    const stage = execFileSync('bash', [script, 'stage'], { encoding: 'utf8' });
+    expect(stage).toContain('wrangler versions upload');
+    expect(stage).toContain('dry-run');
+    const promote = execFileSync('bash', [script, 'promote', 'v-123'], { encoding: 'utf8' });
+    expect(promote).toContain('wrangler versions deploy v-123@100%');
+    const hook = execFileSync('bash', [script, 'big-hook'], { encoding: 'utf8' });
+    expect(hook).toContain('wrangler rollback');
+    expect(() => execFileSync('bash', [script, 'promote'], { encoding: 'utf8' })).toThrow();
   });
 });

@@ -3,9 +3,35 @@
 Status: implemented locally 2027-01-01 (adapter + example host Worker +
 tests with a fake loader); live Dynamic Worker execution is pending
 truth 29. Commissioned by Matthew 2027-01-01: "Build the Dynamic
-Worker Loader adapter for SDEP packages". Every default below is a
-shipped default awaiting ratification, not a decision, unless it says
-otherwise.
+Worker Loader adapter for SDEP packages", with the addendum that
+"we should also have the basic bundle+redeploy process available to
+us as well" and that aspirations belong in pending truths with
+stubbed failure points rather than silently partial code. Both paths
+are built; neither is presented as his decision between them — he
+wants both available. Every default below is a shipped default
+awaiting ratification, not a decision, unless it says otherwise.
+
+## 0. Two paths to a package on Cloudflare
+
+| | Bundle+redeploy | Dynamic Worker Loader |
+|---|---|---|
+| Package loading | compiled into the Worker at build time | loaded at runtime from uploaded files |
+| STAGE | `wrangler versions upload` (not deployed) | manager upload → STAGE isolate |
+| Practice | version preview URL | practice performance vs STAGE isolate |
+| PROMOTE | `wrangler versions deploy <id>@100%` | manager promote (gate-enforced) |
+| Big hook | `wrangler rollback` | manager big hook (quarantine + ledger) |
+| Gate enforcement | operator discipline / CI (no in-Worker gate) | in-Worker, every LIVE-entry verb |
+| Plan dependency | any Workers plan | Workers Paid (Loader beta) |
+| Recursive endGO-deploying-endGO | package bundled per deploy | package uploaded at runtime, may itself bundle endGO |
+| Surface | `examples/deployment-cloudflare/bundle-redeploy.sh`, `wrangler.bundled.toml`, `src/worker-bundled.ts` | `endgo/sdep/cloudflare`, `wrangler.toml`, `src/worker.ts` |
+
+Bundle+redeploy is the simplest path today and the fallback if the
+Loader beta or paid plan is unavailable. The Loader path is the
+runtime-loading, recursive one. Programmatic alternative to wrangler
+for bundle+redeploy: the Cloudflare Workers Scripts/Versions API
+with an API token — same stage/practice/promote/hook mapping.
+Wrangler itself is unverified in this environment; both live paths
+are pending truths (29 Loader, 30 bundle+redeploy).
 
 ## 1. Why
 
@@ -72,6 +98,10 @@ Pending (failing test checked in, `pending-tests/`):
     `wrangler deploy` of `examples/deployment-cloudflare/`, then
     upload → practice → promote → live dispatch → big hook against
     the deployed host. Graduates on recorded live evidence only.
+30. Live bundle+redeploy ceremony: `bundle-redeploy.sh --execute`
+    stage → practice against the preview URL → promote @100% →
+    big-hook rollback on a real account. Script is dry-run tested
+    only; wrangler unverified offline.
 
 Already-pending truths this does not close: durable deployment store
 (12/16 — manager state is isolate-local in the example host; an
