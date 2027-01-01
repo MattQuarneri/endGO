@@ -63,6 +63,19 @@ function errorJson(err: unknown): Response {
   if (err instanceof DeploymentError) {
     return json(err.httpStatus, { error: { code: err.code, message: err.message } });
   }
+  // Loader refusals carry the same code/httpStatus shape.
+  if (
+    err &&
+    typeof err === 'object' &&
+    'code' in err &&
+    typeof err.code === 'string' &&
+    'httpStatus' in err &&
+    typeof err.httpStatus === 'number'
+  ) {
+    return json(err.httpStatus, {
+      error: { code: err.code, message: err instanceof Error ? err.message : String(err) },
+    });
+  }
   return json(500, {
     error: { code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err) },
   });

@@ -706,8 +706,19 @@ export class DeploymentManager {
       await this.pruneRetention();
       return this.summary(record);
     } catch (err) {
-      if (err instanceof DeploymentError) {
-        await this.appendLedger('upload_refused', `${err.code}: ${err.message}`);
+      // Loader refusals (e.g. DynamicWorkerLoaderError) carry a code
+      // too: every refused upload is ledgered, whoever refused it.
+      const code =
+        err instanceof DeploymentError
+          ? err.code
+          : err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+            ? err.code
+            : null;
+      if (code) {
+        await this.appendLedger(
+          'upload_refused',
+          `${code}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
       throw err;
     }
