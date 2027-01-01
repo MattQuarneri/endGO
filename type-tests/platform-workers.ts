@@ -12,6 +12,7 @@ import type {
   CloudObjectStubLike,
   CloudflareQueuedJob,
 } from '../src/adapters/cloudflare.js';
+import type { WorkerLoaderLike } from '../src/sdep/cloudflare.js';
 import type {
   CommerceD1DatabaseLike,
   CommerceKVNamespaceLike,
@@ -28,6 +29,7 @@ declare const queue: Queue<CloudflareQueuedJob>;
 declare const workflow: Workflow<CloudflareQueuedJob>;
 interface CloudObjectRpc extends Rpc.DurableObjectBranded, CloudObjectStubLike {}
 declare const objects: DurableObjectNamespace<CloudObjectRpc>;
+declare const loader: WorkerLoader;
 
 const d1Check: AssertAssignable<D1Database, D1DatabaseLike> = true;
 const kvCheck: AssertAssignable<KVNamespace, KVNamespaceLike> = true;
@@ -39,6 +41,7 @@ const workflowCheck: AssertAssignable<Workflow<CloudflareQueuedJob>, WorkflowLik
 const commerceD1Check: AssertAssignable<D1Database, CommerceD1DatabaseLike> = true;
 const commerceKvCheck: AssertAssignable<KVNamespace, CommerceKVNamespaceLike> = true;
 const objectsCheck: AssertAssignable<DurableObjectNamespace<CloudObjectRpc>, DurableObjectNamespaceLike> = true;
+const loaderCheck: AssertAssignable<WorkerLoader, WorkerLoaderLike> = true;
 
-export const bindings = { d1, kv, r2, vec, ai, queue, workflow, objects };
-export { d1Check, kvCheck, r2Check, vecCheck, aiCheck, queueCheck, workflowCheck, objectsCheck, commerceD1Check, commerceKvCheck };
+export const bindings = { d1, kv, r2, vec, ai, queue, workflow, objects, loader };
+export { d1Check, kvCheck, r2Check, vecCheck, aiCheck, queueCheck, workflowCheck, objectsCheck, commerceD1Check, commerceKvCheck, loaderCheck };

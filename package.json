@@ -35,6 +35,10 @@
       "types": "./dist/sdep.d.ts",
       "import": "./dist/sdep.js"
     },
+    "./sdep/cloudflare": {
+      "types": "./dist/sdep/cloudflare.d.ts",
+      "import": "./dist/sdep/cloudflare.js"
+    },
     "./adapters/bun": {
       "types": "./dist/adapters/bun.d.ts",
       "import": "./dist/adapters/bun.js"
