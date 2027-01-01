@@ -296,7 +296,28 @@ export async function buildPackage(input: {
 // Data-URL dynamic import is verified on Bun and Node.
 // ---------------------------------------------------------------------------
 
-type PackageHandler = (request: Request) => Response | Promise<Response>;
+export type PackageHandler = (request: Request) => Response | Promise<Response>;
+
+/**
+ * Package loader seam (docs/dynamic-worker-loader.design.md §4):
+ * verified package in, separate STAGE/LIVE fetch handlers out.
+ * `digest` is the sha256 of the canonical manifest (criteria
+ * included) so loaders can key caches/IDs on exact package identity.
+ * Default: the data-URL loader below (Bun/Node). On Cloudflare
+ * Workers, inject `createDynamicWorkerLoader` from
+ * `endgo/sdep/cloudflare` — Workers forbids dynamic code evaluation,
+ * so the default loader cannot run there. Each loader documents the
+ * entry-module contract it loads; packages are not reinterpreted
+ * across loaders.
+ */
+export interface LoadedPackage {
+  readonly stage: PackageHandler;
+  readonly live: PackageHandler;
+}
+
+export interface PackageLoader {
+  load(pkg: DeploymentPackage, digest: string): Promise<LoadedPackage>;
+}
 
 function resolveRelative(fromFile: string, specifier: string): string {
   const parts = fromFile.split('/').slice(0, -1);
@@ -349,9 +370,7 @@ function moduleDataUrl(
   return url;
 }
 
-async function loadPackageHandlers(
-  pkg: DeploymentPackage,
-): Promise<{ stage: PackageHandler; live: PackageHandler }> {
+async function loadPackageHandlers(pkg: DeploymentPackage): Promise<LoadedPackage> {
   const entryUrl = moduleDataUrl(pkg.manifest.entry, pkg.files, new Map(), []);
   let mod: Record<string, unknown>;
   try {
@@ -407,6 +426,12 @@ export interface DeploymentManagerOptions {
   readonly random?: () => number;
   /** SDEP service path. Default '/api/*' (wildcard routes subpaths). */
   readonly servicePath?: string;
+  /**
+   * How uploaded packages become handlers. Default: data-URL dynamic
+   * import (Bun/Node, entry exports createHandler(host)). Inject the
+   * Dynamic Worker Loader adapter on Cloudflare Workers.
+   */
+  readonly packageLoader?: PackageLoader;
 }
 
 interface PackageRecord extends PackageSummary {
@@ -442,6 +467,7 @@ export class DeploymentManager {
   readonly plane: ReturnType<typeof createSdep>['plane'];
 
   private readonly sdep: ReturnType<typeof createSdep>;
+  private readonly packageLoader: PackageLoader;
   private readonly nowFn: () => number;
   private readonly packages = new Map<string, PackageRecord>(); // digest -> record
   private readonly reports: PracticeReport[] = [];
@@ -466,6 +492,9 @@ export class DeploymentManager {
       );
     }
     this.policy = resolvePolicy(options.policy);
+    this.packageLoader = options.packageLoader ?? {
+      load: (pkg) => loadPackageHandlers(pkg),
+    };
     this.servicePath = options.servicePath ?? '/api/*';
     this.nowFn = options.now ?? (() => Date.now());
     this.sdep = createSdep({
@@ -632,7 +661,7 @@ export class DeploymentManager {
       }
       changedFiles.removed.sort();
 
-      const handlers = await loadPackageHandlers(pkg);
+      const handlers = await this.packageLoader.load(pkg, digest);
       this.plane.registerHandler(source, {
         signature: 'REQ_RES',
         handler: (request: Request) =>
