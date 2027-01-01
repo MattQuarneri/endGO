@@ -52,9 +52,28 @@ export interface DynamicWorkerModuleLike {
   wasm?: ArrayBuffer | ArrayBufferView;
 }
 
+export interface DynamicWorkerSocketLike {
+  readonly readable: ReadableStream;
+  readonly writable: WritableStream;
+  readonly closed: Promise<void>;
+  readonly opened: Promise<{
+    remoteAddress?: string;
+    localAddress?: string;
+    tls?: { sni?: string };
+  }>;
+  readonly upgraded: boolean;
+  readonly secureTransport: 'on' | 'off' | 'starttls';
+  readonly protocol: 'tcp' | 'udp';
+  close(): Promise<void>;
+  startTls(options?: unknown): DynamicWorkerSocketLike;
+}
+
 export interface DynamicWorkerServiceStubLike {
   fetch(request: Request): Promise<Response>;
-  connect(address: string | { hostname: string; port: number }): unknown;
+  connect(
+    address: string | { hostname: string; port: number },
+    options?: unknown,
+  ): DynamicWorkerSocketLike;
 }
 
 export interface DynamicWorkerCodeLike {
