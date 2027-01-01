@@ -1,0 +1,22 @@
+# endGO deployment host Worker (SDEP packages on Dynamic Workers).
+# Runbook: README.md in this folder. Design:
+# ../../docs/dynamic-worker-loader.design.md
+#
+# Requires a Workers Paid plan (Dynamic Workers, open beta).
+# No secrets in this file: ENDGO_DEPLOY_TOKEN is set with
+# `npx wrangler secret put ENDGO_DEPLOY_TOKEN`.
+
+name = "endgo-deployment-cloudflare"
+main = "src/worker.ts"
+compatibility_date = "2026-11-10"
+
+# Dynamic Worker Loader binding: uploaded SDEP packages run as
+# sandboxed Dynamic Workers instantiated through this binding.
+[[worker_loaders]]
+binding = "LOADER"
+
+[vars]
+# Explicit compatibility date applied to loaded packages. No default
+# in code — set deliberately; changing it changes package runtime
+# semantics and produces fresh isolates.
+ENDGO_COMPATIBILITY_DATE = "2026-11-10"
