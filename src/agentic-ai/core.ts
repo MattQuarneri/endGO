@@ -423,6 +423,9 @@ export function validateChatRequest(
     } else if (m.content === null || m.content === undefined) {
       content = null;
     } else if (Array.isArray(m.content)) {
+      if (m.content.length === 0) {
+        aiFail('INVALID_PARAMS', `messages[${i}].content parts must not be empty`);
+      }
       content = m.content.map((part, j) => {
         if (!part || typeof part !== 'object' || Array.isArray(part)) {
           aiFail('INVALID_PARAMS', `messages[${i}].content[${j}] must be an object`);
@@ -884,6 +887,31 @@ export class AiGateway {
     };
   }
 
+
+  /**
+   * Scrub prompt text out of a ledger detail string. A provider error
+   * can echo prompt content back (content-filter rejections do); the
+   * ledger must not become a prompt store by the back door when
+   * recordPromptContent is off (the privacy shipped default).
+   */
+  private scrubPrompt(detail: string, request: ChatRequest): string {
+    if (this.policy.recordPromptContent) return detail;
+    let out = detail;
+    for (const message of request.messages) {
+      const texts = typeof message.content === 'string'
+        ? [message.content]
+        : Array.isArray(message.content)
+          ? message.content.map((p) => p.text)
+          : [];
+      for (const text of texts) {
+        for (const piece of [text, ...text.split('\n')]) {
+          if (piece.length >= 8) out = out.split(piece).join('[prompt redacted]');
+        }
+      }
+    }
+    return out;
+  }
+
   // -- error normalization ---------------------------------------------------
 
   /** Scrub + bound an error from a provider (untrusted text). */
@@ -989,7 +1017,27 @@ export class AiGateway {
       });
       throw coded;
     }
-    const route = this.resolveRoute(request.model);
+    if (request.stream) {
+      const coded = new AgenticAiError(
+        'INVALID_PARAMS', 'chat() does not stream; use chatStream() for stream:true', 400);
+      await this.recordLedger({
+        kind: 'chat', alias: request.model, outcome: 'refused',
+        detail: `${coded.code}: ${coded.message}`, demo: false,
+      });
+      throw coded;
+    }
+    let route;
+    try {
+      route = this.resolveRoute(request.model);
+    } catch (err) {
+      const coded = this.normalizeError(err);
+      await this.recordLedger({
+        kind: 'chat', alias: request.model, outcome: 'refused',
+        ...this.promptLedgerFields(request),
+        detail: `${coded.code}: ${coded.message}`, demo: false,
+      });
+      throw coded;
+    }
     const targets = [route.primary, ...route.fallbacks];
     const attempts: AttemptRecord[] = [];
     let lastError: AgenticAiError | undefined;
@@ -1029,7 +1077,7 @@ export class AiGateway {
           providerModel: target.model, outcome: 'error',
           latencyMs: this.nowFn() - started,
           ...this.promptLedgerFields(request),
-          detail: `${coded.code}: ${coded.message}`,
+          detail: this.scrubPrompt(`${coded.code}: ${coded.message}`, request),
           demo: provider.demo,
         });
         lastError = coded;
@@ -1105,7 +1153,18 @@ export class AiGateway {
   ): AsyncIterable<ChatChunk> {
     const started = this.nowFn();
     const request = validateChatRequest({ ...input, stream: true }, this.policy);
-    const route = this.resolveRoute(request.model);
+    let route;
+    try {
+      route = this.resolveRoute(request.model);
+    } catch (err) {
+      const coded = this.normalizeError(err);
+      await this.recordLedger({
+        kind: 'chat', alias: request.model, outcome: 'refused',
+        ...this.promptLedgerFields(request),
+        detail: `${coded.code}: ${coded.message}`, demo: false,
+      });
+      throw coded;
+    }
     const targets = [route.primary, ...route.fallbacks];
     let lastError: AgenticAiError | undefined;
     for (let i = 0; i < targets.length; i++) {
@@ -1120,13 +1179,14 @@ export class AiGateway {
       let emitted = 0;
       let usage: Usage | undefined;
       let completed = false;
+      let iterator: AsyncIterator<ProviderChatChunk> | undefined;
       try {
         const { model: _alias, stream: _stream, ...rest } = request;
         const iterable = provider.chatStream(
           { ...rest, model: target.model },
           { signal: controller.signal, maxStreamBytes: this.policy.maxStreamBytes },
         );
-        const iterator = iterable[Symbol.asyncIterator]();
+        iterator = iterable[Symbol.asyncIterator]();
         // First-byte timeout: the policy timeout bounds time to first
         // chunk; a healthy long stream is bounded by maxStreamBytes.
         let first = true;
@@ -1180,7 +1240,7 @@ export class AiGateway {
           providerModel: target.model, outcome: 'error',
           usage, latencyMs: this.nowFn() - started,
           ...this.promptLedgerFields(request),
-          detail: `${coded.code}: ${coded.message} (after ${emitted} chunk(s))`,
+          detail: this.scrubPrompt(`${coded.code}: ${coded.message} (after ${emitted} chunk(s))`, request),
           demo: provider.demo,
         });
         lastError = coded;
@@ -1189,7 +1249,12 @@ export class AiGateway {
           throw coded;
         }
       } finally {
-        if (!completed) controller.abort();
+        if (!completed) {
+          controller.abort();
+          // Consumer break / error: return the provider iterator so
+          // its cleanup (reader cancel) actually runs.
+          await iterator?.return?.().catch(() => undefined);
+        }
         opts.signal?.removeEventListener('abort', onAbort);
       }
     }
@@ -1204,7 +1269,17 @@ export class AiGateway {
   ): Promise<EmbeddingResult> {
     const started = this.nowFn();
     const request = validateEmbeddingRequest(input, this.policy);
-    const route = this.resolveRoute(request.model);
+    let route;
+    try {
+      route = this.resolveRoute(request.model);
+    } catch (err) {
+      const coded = this.normalizeError(err);
+      await this.recordLedger({
+        kind: 'embedding', alias: request.model, outcome: 'refused',
+        detail: `${coded.code}: ${coded.message}`, demo: false,
+      });
+      throw coded;
+    }
     const targets = [route.primary, ...route.fallbacks];
     const attempts: AttemptRecord[] = [];
     let lastError: AgenticAiError | undefined;

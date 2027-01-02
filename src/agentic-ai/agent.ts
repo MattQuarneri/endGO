@@ -144,7 +144,7 @@ export class AgentRunner {
     });
 
     // Expose allowlisted MCP tools as namespaced function definitions.
-    const serverIds = input.mcpServers ?? [...this.proxies.keys()];
+    const serverIds = [...new Set(input.mcpServers ?? [...this.proxies.keys()])];
     if (!Array.isArray(serverIds) || serverIds.some((s) => typeof s !== 'string')) {
       aiFail('INVALID_PARAMS', 'mcpServers must be an array of MCP server ids');
     }
@@ -165,6 +165,13 @@ export class AgentRunner {
           aiFail(
             'MCP_TOOL_NAME_INVALID',
             `namespaced tool '${namespaced}' exceeds the tool-name shape; shorten the server id or tool name`,
+          );
+        }
+        if (toolRoute.has(namespaced)) {
+          aiFail(
+            'MCP_TOOL_NAME_COLLISION',
+            `namespaced tool '${namespaced}' is claimed by two MCP servers; ` +
+            'rename a server id so tool routing is unambiguous',
           );
         }
         toolDefs.push({
@@ -365,13 +372,30 @@ export class AgentRunner {
       if (!this.files) {
         aiFail('FILE_REGISTRY_UNAVAILABLE', 'saveOutputAsFile needs a file registry wired', 503);
       }
-      outputFile = await this.files!.register({
-        name: input.saveOutputAsFile.name,
-        version: input.saveOutputAsFile.version,
-        mediaType: input.saveOutputAsFile.mediaType ?? 'text/plain',
-        content: content ?? '',
-        source: 'generated',
-      });
+      try {
+        outputFile = await this.files!.register({
+          name: input.saveOutputAsFile.name,
+          version: input.saveOutputAsFile.version,
+          mediaType: input.saveOutputAsFile.mediaType ?? 'text/plain',
+          content: content ?? '',
+          source: 'generated',
+        });
+      } catch (err) {
+        // The run happened and spent tokens: ledger it before the
+        // FILE failure surfaces, or the audit trail loses the run.
+        const coded = err instanceof AgenticAiError
+          ? err
+          : new AgenticAiError('FILE_ERROR', String(err), 500);
+        await this.gateway.recordLedger({
+          kind: 'agent', alias: model, provider: lastProvider,
+          providerModel: lastProviderModel, outcome: 'error',
+          usage: usageReported ? usage : undefined,
+          detail: `agent run ${rendered.templateId}@v${rendered.templateVersion} ` +
+            `stopped=${stoppedReason} steps=${steps.length}; output FILE failed: ${coded.code}`,
+          demo: lastDemo,
+        });
+        throw coded;
+      }
     }
 
     await this.gateway.recordLedger({

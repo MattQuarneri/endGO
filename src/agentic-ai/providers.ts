@@ -46,6 +46,36 @@ function ipv4Parts(host: string): number[] | undefined {
   return parts.every((p) => p <= 255) ? parts : undefined;
 }
 
+
+/** Expand an IPv6 literal to 8 groups, or undefined when malformed. */
+function expandIpv6(host: string): number[] | undefined {
+  let text = host;
+  // Trailing dotted-quad (e.g. ::ffff:127.0.0.1 before normalization).
+  const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    const parts = ipv4Parts(dotted[1]);
+    if (!parts) return undefined;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    text = `${text.slice(0, dotted.index)}${hi}:${lo}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return undefined;
+  const parse = (s: string): number[] | undefined => {
+    if (!s) return [];
+    const groups = s.split(':').map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+    return groups.some((g) => Number.isNaN(g)) ? undefined : groups;
+  };
+  if (halves.length === 1) {
+    const groups = parse(halves[0]);
+    return groups && groups.length === 8 ? groups : undefined;
+  }
+  const left = parse(halves[0]);
+  const right = parse(halves[1]);
+  if (!left || !right || left.length + right.length > 7) return undefined;
+  return [...left, ...new Array(8 - left.length - right.length).fill(0), ...right];
+}
+
 type HostClass = 'loopback' | 'private' | 'public' | 'hostname';
 
 export function classifyHost(rawHost: string): HostClass {
@@ -67,13 +97,31 @@ export function classifyHost(rawHost: string): HostClass {
     return 'public';
   }
   if (host.includes(':')) {
-    // IPv6 literal (URL parser has normalized it).
-    if (host === '::1') return 'loopback';
-    if (host === '::') return 'private';
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
-    if (mapped) return classifyHost(mapped[1]);
-    const first = host.split(':')[0];
-    const head = parseInt(first || '0', 16);
+    // IPv6 literal (URL parser has normalized it, e.g. an IPv4-mapped
+    // address arrives as ::ffff:7f00:1, not ::ffff:127.0.0.1).
+    const groups = expandIpv6(host);
+    if (!groups) return 'private'; // unparseable literal: fail closed
+    if (groups.every((g) => g === 0)) return 'private'; // :: unspecified
+    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) {
+      return 'loopback'; // ::1
+    }
+    // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d embed
+    // an IPv4 address in the last 32 bits: classify by that address,
+    // so a mapped loopback/private address cannot slip past as public.
+    const embeddedV4 = (): string =>
+      `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+    if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+      return classifyHost(embeddedV4());
+    }
+    if (groups.slice(0, 6).every((g) => g === 0)) {
+      return classifyHost(embeddedV4());
+    }
+    if (groups[0] === 0x2002) {
+      // 6to4 embeds an IPv4 address in groups 1-2.
+      const v4 = `${groups[1] >> 8}.${groups[1] & 0xff}.${groups[2] >> 8}.${groups[2] & 0xff}`;
+      return classifyHost(v4) === 'public' ? 'public' : 'private';
+    }
+    const head = groups[0];
     if ((head & 0xffc0) === 0xfe80) return 'private'; // fe80::/10 link-local
     if ((head & 0xfe00) === 0xfc00) return 'private'; // fc00::/7 unique-local
     if ((head & 0xff00) === 0xff00) return 'private'; // multicast
