@@ -180,12 +180,23 @@ export function declaredManifest(adapter: string): CapabilityManifest {
       e.model = 'request-scoped'; e.backgroundAfterResponse = true; e.scaleToZero = true;
       break;
     case 'aws-lambda':
-      t.http1 = 'ingress'; t.http2 = 'ingress'; t.http3 = 'ingress';
-      t.websocket = { support: 'ingress', over: ['http1'], hibernation: false };
+      // Claims only what the Lambda adapter (endgo/adapters/lambda)
+      // serves over Function URL / API Gateway HTTP ingress: buffered
+      // request/response, no WebSocket (the API Gateway WebSocket API
+      // is a different event shape the adapter does not accept), no
+      // response streaming (streamifyResponse is not implemented),
+      // no request-body streaming. http2/http3 are not claimed: the
+      // adapter sees a translated event, and an http2 requirement
+      // fails closed until live evidence (pending truth 34) says
+      // otherwise — same honesty rule as Node websocket above.
+      // maxRequestMs is the 15min function ceiling; the tighter
+      // API Gateway ingress ceiling lives in the deployment-target
+      // descriptor (src/cloud-management/targets.ts).
+      t.http1 = 'ingress'; t.http2 = 'none'; t.http3 = 'none';
+      t.websocket = { support: 'none', over: [], hibernation: false };
       t.grpc = { support: 'translated', modes: ['grpc-web', 'connect'], streaming: { client: false, server: false, bidi: false } };
       t.tcp = 'none'; t.udp = 'none';
-      f.responseStreaming = true;
-      e.model = 'request-scoped'; e.scaleToZero = true;
+      e.model = 'request-scoped'; e.maxRequestMs = 900_000; e.scaleToZero = true;
       break;
     case 'aws-ecs-alb':
       t.http1 = 'native'; t.http2 = 'native'; t.http3 = 'ingress';

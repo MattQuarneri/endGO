@@ -12,3 +12,4 @@
 export * from './core.js';
 export * from './cloudflare.js';
 export * from './demo.js';
+export * from './targets.js';
