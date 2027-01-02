@@ -31,9 +31,12 @@ export function createContainerApp(): endGO {
 export function containerPort(env: Record<string, string | undefined>): number {
   const raw = env.PORT;
   if (raw === undefined || raw === '') return 8080;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error('PORT must be an integer 1-65535 (value not echoed)');
+  }
   const port = Number(raw);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`PORT must be an integer 1-65535, got ${JSON.stringify(raw)}`);
+    throw new Error('PORT must be an integer 1-65535 (value not echoed)');
   }
   return port;
 }

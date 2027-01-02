@@ -215,10 +215,19 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f]/;
-const HOP_BY_HOP = new Set([
-  'connection', 'keep-alive', 'proxy-connection', 'te', 'trailer',
-  'transfer-encoding',
+// Hop-by-hop headers that must never reach the app: refused, not
+// silently dropped, because their presence in a materialized event
+// is a discrepancy (smuggling shape), not a transport detail.
+// `connection`/`keep-alive` are handled by honoring the Connection
+// token list (named headers are removed) since clients legitimately
+// send them and ingress may pass them through.
+const HOP_BY_HOP_REFUSED = new Set([
+  'proxy-connection', 'proxy-authorization', 'te', 'trailer',
+  'transfer-encoding', 'upgrade',
 ]);
+const HOP_BY_HOP_DROPPED = new Set(['connection', 'keep-alive']);
+const MAX_HEADER_PAIRS = 512;
+const MAX_HEADER_BYTES = 64 * 1024;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -228,13 +237,17 @@ function validatePath(path: unknown): string {
   if (typeof path !== 'string' || !path.startsWith('/')) {
     fail('LAMBDA_EVENT_INVALID', 'lambda event path must be a string starting with "/"');
   }
-  if (CONTROL.test(path) || /[\s\\#?]/.test(path)) {
+  if (CONTROL.test(path) || /[\s\\#?]/.test(path) || /%00/i.test(path)) {
     fail('LAMBDA_EVENT_INVALID',
-      'lambda event path contains whitespace, backslash, fragment, or query characters');
+      'lambda event path contains whitespace, backslash, fragment, query, or NUL characters');
+  }
+  if (path.startsWith('//')) {
+    fail('LAMBDA_EVENT_INVALID',
+      'lambda event path starts with "//" (protocol-relative shape); refusing to route it');
   }
   for (const segment of path.split('/')) {
     const decoded = segment.replace(/%2e/gi, '.');
-    if (decoded === '.' || decoded === '..') {
+    if (decoded === '.' || decoded === '..' || decoded.startsWith('..;')) {
       fail('LAMBDA_EVENT_INVALID',
         'lambda event path contains a dot segment; refusing to normalize it into a different route');
     }
@@ -245,6 +258,28 @@ function validatePath(path: unknown): string {
 function collectHeaders(
   pairs: readonly (readonly [string, string])[],
 ): { headers: Headers; host: string | null; contentLengths: string[] } {
+  if (pairs.length > MAX_HEADER_PAIRS) {
+    fail('LAMBDA_EVENT_INVALID',
+      `lambda event carries ${pairs.length} headers, over the adapter cap of ${MAX_HEADER_PAIRS}`);
+  }
+  let headerBytes = 0;
+  for (const [name, value] of pairs) headerBytes += name.length + value.length;
+  if (headerBytes > MAX_HEADER_BYTES) {
+    fail('LAMBDA_EVENT_INVALID',
+      `lambda event headers total ${headerBytes} bytes, over the adapter cap of ${MAX_HEADER_BYTES}`);
+  }
+  // Honor the Connection token list: headers it names are hop-by-hop
+  // and are removed before the app sees them.
+  const connectionTokens = new Set<string>();
+  for (const [rawName, value] of pairs) {
+    if (typeof rawName === 'string' && rawName.toLowerCase() === 'connection'
+        && typeof value === 'string') {
+      for (const token of value.split(',')) {
+        const t = token.trim().toLowerCase();
+        if (t) connectionTokens.add(t);
+      }
+    }
+  }
   const headers = new Headers();
   let host: string | null = null;
   const contentLengths: string[] = [];
@@ -264,7 +299,12 @@ function collectHeaders(
         'websocket upgrade on HTTP ingress is not served by the Lambda adapter; ' +
         'the API Gateway WebSocket API is a different event shape (manifest: websocket none for aws-lambda)');
     }
-    if (HOP_BY_HOP.has(name) || name === 'upgrade') continue;
+    if (HOP_BY_HOP_REFUSED.has(name)) {
+      fail('LAMBDA_EVENT_INVALID',
+        `lambda event carries hop-by-hop header "${name}"; refusing rather than silently dropping it (smuggling shape)`);
+    }
+    if (HOP_BY_HOP_DROPPED.has(name)) continue;
+    if (connectionTokens.has(name)) continue;
     if (name === 'host') {
       if (host !== null && host !== trimmed) {
         fail('LAMBDA_EVENT_INVALID', 'lambda event carries conflicting host headers');
@@ -286,7 +326,13 @@ function collectHeaders(
       fail('LAMBDA_EVENT_INVALID', `lambda event header "${name}" is not a valid web header`);
     }
   }
-  if (cookieParts.length > 0) headers.set('cookie', cookieParts.join('; '));
+  if (cookieParts.length > 0) {
+    try {
+      headers.set('cookie', cookieParts.join('; '));
+    } catch {
+      fail('LAMBDA_EVENT_INVALID', 'lambda event cookie header is not a valid web header');
+    }
+  }
   return { headers, host, contentLengths };
 }
 
@@ -304,6 +350,13 @@ function decodeBody(
   }
   let bytes: Uint8Array;
   if (isBase64Encoded) {
+    // Decoded length is known from the encoded length; refuse
+    // before decoding so the cap bounds work, not just the result.
+    const padding = body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0;
+    if (Math.floor(body.length / 4) * 3 - padding > maxBytes) {
+      fail('LAMBDA_BODY_TOO_LARGE',
+        `lambda event body decodes past the adapter cap of ${maxBytes} bytes (buffered adapter; platform sync-invoke ceiling is 6 MiB)`);
+    }
     if (!BASE64.test(body)) {
       fail('LAMBDA_EVENT_INVALID', 'lambda event body claims base64 but is not strict base64');
     }
@@ -316,6 +369,11 @@ function decodeBody(
     bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   } else {
+    // UTF-8 byte length is never below the UTF-16 unit count.
+    if (body.length > maxBytes) {
+      fail('LAMBDA_BODY_TOO_LARGE',
+        `lambda event body is over the adapter cap of ${maxBytes} bytes (buffered adapter; platform sync-invoke ceiling is 6 MiB)`);
+    }
     bytes = new TextEncoder().encode(body);
   }
   if (bytes.length > maxBytes) {
@@ -337,7 +395,13 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
   event: unknown,
   options: LambdaAdapterOptions<TEnv> = {},
 ): ParsedLambdaEvent {
-  const opts = resolveOptions(options);
+  return parseLambdaEventResolved(event, resolveOptions(options));
+}
+
+function parseLambdaEventResolved<TEnv>(
+  event: unknown,
+  opts: ResolvedOptions<TEnv>,
+): ParsedLambdaEvent {
   if (!isRecord(event)) {
     fail('LAMBDA_EVENT_INVALID',
       'lambda event must be an object (Function URL / API Gateway HTTP API payload 2.0, or REST API payload 1.0)');
@@ -349,14 +413,17 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
   const pairs: [string, string][] = [];
   let domainName: string | undefined;
 
-  if (event.version === '2.0') {
+  const eventVersion = event.version;
+  const eventHttpMethod = event.httpMethod;
+  if (eventVersion === '2.0') {
     format = '2.0';
     const rc = isRecord(event.requestContext) ? event.requestContext : {};
     const http = isRecord(rc.http) ? rc.http : {};
     method = typeof http.method === 'string' ? http.method.toUpperCase() : '';
     path = validatePath(event.rawPath);
     const rawQuery = event.rawQueryString ?? '';
-    if (typeof rawQuery !== 'string' || CONTROL.test(rawQuery) || /[\s#]/.test(rawQuery)) {
+    if (typeof rawQuery !== 'string' || CONTROL.test(rawQuery) || /[\s#]/.test(rawQuery)
+        || rawQuery.startsWith('?')) {
       fail('LAMBDA_EVENT_INVALID', 'lambda event rawQueryString contains whitespace or fragment characters');
     }
     query = rawQuery;
@@ -379,14 +446,18 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
       }
       for (const cookie of event.cookies as string[]) pairs.push(['cookie', cookie]);
     }
-  } else if (typeof event.httpMethod === 'string') {
+  } else if (typeof eventHttpMethod === 'string') {
     format = '1.0';
-    method = event.httpMethod.toUpperCase();
+    method = eventHttpMethod.toUpperCase();
     path = validatePath(event.path);
     const rc = isRecord(event.requestContext) ? event.requestContext : {};
     domainName = typeof rc.domainName === 'string' ? rc.domainName : undefined;
     const multi = event.multiValueHeaders;
-    if (multi !== undefined && multi !== null) {
+    if (multi !== undefined && multi !== null && !isRecord(multi)) {
+      fail('LAMBDA_EVENT_INVALID', 'lambda event multiValueHeaders must be an object');
+    }
+    const multiUsable = isRecord(multi) && Object.keys(multi).length > 0;
+    if (multi !== undefined && multi !== null && multiUsable) {
       if (!isRecord(multi)) {
         fail('LAMBDA_EVENT_INVALID', 'lambda event multiValueHeaders must be an object');
       }
@@ -413,7 +484,11 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
     const params = new URLSearchParams();
     const multiQuery = event.multiValueQueryStringParameters;
     const singleQuery = event.queryStringParameters;
-    if (multiQuery !== undefined && multiQuery !== null) {
+    if (multiQuery !== undefined && multiQuery !== null && !isRecord(multiQuery)) {
+      fail('LAMBDA_EVENT_INVALID', 'lambda event multiValueQueryStringParameters must be an object');
+    }
+    const multiQueryUsable = isRecord(multiQuery) && Object.keys(multiQuery).length > 0;
+    if (multiQuery !== undefined && multiQuery !== null && multiQueryUsable) {
       if (!isRecord(multiQuery)) {
         fail('LAMBDA_EVENT_INVALID', 'lambda event multiValueQueryStringParameters must be an object');
       }
@@ -445,8 +520,16 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
   if (!METHOD.test(method)) {
     fail('LAMBDA_EVENT_INVALID', 'lambda event carries an invalid HTTP method');
   }
+  if (method === 'CONNECT' || method === 'TRACE') {
+    fail('LAMBDA_EVENT_INVALID',
+      `${method} is not served on Lambda HTTP ingress; refusing rather than forwarding it to the app`);
+  }
   const { headers, host, contentLengths } = collectHeaders(pairs);
-  const effectiveHost = host ?? domainName ?? 'lambda.invalid';
+  const effectiveHost = host ?? domainName;
+  if (effectiveHost === undefined) {
+    fail('LAMBDA_EVENT_INVALID',
+      'lambda event carries neither a host header nor requestContext.domainName; refusing to invent a host for URL construction');
+  }
   if (!HOST.test(effectiveHost)) {
     fail('LAMBDA_EVENT_INVALID', 'lambda event host is not a valid host name');
   }
@@ -480,6 +563,13 @@ export function parseLambdaEvent<TEnv = Record<string, unknown>>(
   } catch (err) {
     fail('LAMBDA_EVENT_INVALID',
       `lambda event cannot be expressed as a web Request (${err instanceof Error ? err.message : 'invalid'})`);
+  }
+  // Some runtimes silently normalize unknown methods to GET when
+  // constructing a Request; that would route a non-GET request (with
+  // its body) into GET handlers. Verify, never downgrade.
+  if (request.method !== method) {
+    fail('LAMBDA_EVENT_INVALID',
+      `runtime normalized method ${method} to ${request.method}; refusing to serve a downgraded method`);
   }
   return { request, format };
 }
@@ -524,7 +614,61 @@ export async function responseToLambdaResult<TEnv = Record<string, unknown>>(
   options: LambdaAdapterOptions<TEnv> = {},
   requestMethod?: string,
 ): Promise<LambdaResult> {
-  const opts = resolveOptions(options);
+  return responseToLambdaResultResolved(response, format, resolveOptions(options), requestMethod);
+}
+
+async function readResponseBodyCapped(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  // Stream with the cap enforced as bytes arrive: a streaming body
+  // must not be buffered unbounded before the cap is checked.
+  const body = (response as { body?: unknown }).body;
+  const getReader = (body as { getReader?: unknown } | null)?.getReader;
+  if (body && typeof getReader === 'function') {
+    const reader = (getReader as () => {
+      read(): Promise<{ done: boolean; value?: Uint8Array }>;
+      cancel(): Promise<void>;
+    }).call(body);
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array)) {
+        await reader.cancel().catch(() => {});
+        fail('LAMBDA_RESPONSE_INVALID', 'app response body stream yielded a non-byte chunk');
+      }
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        fail('LAMBDA_BODY_TOO_LARGE',
+          `app response body is over the adapter cap of ${maxBytes} bytes (buffered adapter; platform sync-invoke ceiling is 6 MiB)`);
+      }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+    return out;
+  }
+  const buffer = await response.arrayBuffer();
+  if (!(buffer instanceof ArrayBuffer)) {
+    fail('LAMBDA_RESPONSE_INVALID', 'app response arrayBuffer() did not return an ArrayBuffer');
+  }
+  if (buffer.byteLength > maxBytes) {
+    fail('LAMBDA_BODY_TOO_LARGE',
+      `app response body is ${buffer.byteLength} bytes, over the adapter cap of ${maxBytes} bytes (buffered adapter; platform sync-invoke ceiling is 6 MiB)`);
+  }
+  return new Uint8Array(buffer);
+}
+
+async function responseToLambdaResultResolved<TEnv>(
+  response: Response,
+  format: LambdaPayloadFormat,
+  opts: ResolvedOptions<TEnv>,
+  requestMethod?: string,
+): Promise<LambdaResult> {
   if (!response || typeof response !== 'object'
       || typeof response.status !== 'number'
       || !response.headers || typeof response.headers.entries !== 'function'
@@ -532,24 +676,38 @@ export async function responseToLambdaResult<TEnv = Record<string, unknown>>(
     fail('LAMBDA_RESPONSE_INVALID', 'app did not return a web Response');
   }
   const status = response.status;
-  if (!Number.isInteger(status) || status < 100 || status > 599) {
+  if (!Number.isInteger(status) || status < 200 || status > 599) {
     fail('LAMBDA_RESPONSE_INVALID', `app returned invalid status ${String(status)}`);
   }
 
   const headers: Record<string, string> = {};
   const getSetCookie = (response.headers as { getSetCookie?: unknown }).getSetCookie;
-  const setCookies: string[] = typeof getSetCookie === 'function'
-    ? ((getSetCookie as () => string[]).call(response.headers) ?? [])
-    : [];
+  let setCookies: string[] = [];
+  if (typeof getSetCookie === 'function') {
+    const raw = (getSetCookie as () => unknown).call(response.headers);
+    if (!Array.isArray(raw) || raw.some((c) => typeof c !== 'string')) {
+      fail('LAMBDA_RESPONSE_INVALID', 'app response getSetCookie() did not return an array of strings');
+    }
+    setCookies = [...raw];
+  }
   for (const [name, value] of response.headers.entries()) {
+    if (typeof name !== 'string' || typeof value !== 'string') {
+      fail('LAMBDA_RESPONSE_INVALID', 'app returned a non-string response header');
+    }
     const lower = name.toLowerCase();
     if (lower === 'set-cookie') {
       if (typeof getSetCookie !== 'function') setCookies.push(value);
       continue;
     }
-    if (HOP_BY_HOP.has(lower) || lower === 'content-length') continue;
-    if (!HEADER_NAME.test(lower) || CONTROL.test(value) || /[\r\n]/.test(value)) {
+    if (HOP_BY_HOP_REFUSED.has(lower) || HOP_BY_HOP_DROPPED.has(lower)
+        || lower === 'content-length') continue;
+    if (!HEADER_NAME.test(lower) || CONTROL.test(value) || /[\r\n]/.test(value)
+        || lower === '__proto__' || lower === 'constructor' || lower === 'prototype') {
       fail('LAMBDA_RESPONSE_INVALID', `app returned an invalid "${lower}" header`);
+    }
+    if (Object.prototype.hasOwnProperty.call(headers, lower)) {
+      fail('LAMBDA_RESPONSE_INVALID',
+        `app returned duplicate "${lower}" response headers the web Headers model should have combined`);
     }
     headers[lower] = value;
   }
@@ -563,17 +721,14 @@ export async function responseToLambdaResult<TEnv = Record<string, unknown>>(
     || requestMethod === 'HEAD';
   const bytes = noBody
     ? new Uint8Array(0)
-    : new Uint8Array(await response.arrayBuffer());
-  if (bytes.length > opts.maxResponseBodyBytes) {
-    fail('LAMBDA_BODY_TOO_LARGE',
-      `app response body is ${bytes.length} bytes, over the adapter cap of ${opts.maxResponseBodyBytes} bytes (buffered adapter; platform sync-invoke ceiling is 6 MiB)`);
-  }
+    : await readResponseBodyCapped(response, opts.maxResponseBodyBytes);
 
   let body = '';
   let isBase64Encoded = false;
   if (bytes.length > 0) {
+    const contentEncoding = headers['content-encoding']?.trim().toLowerCase();
     const binary = isBinaryContentType(headers['content-type'] ?? null, opts.binaryContentTypes)
-      || headers['content-encoding'] !== undefined;
+      || (contentEncoding !== undefined && contentEncoding !== 'identity');
     if (binary) {
       body = encodeBase64(bytes);
       isBase64Encoded = true;
@@ -619,13 +774,13 @@ export function lambdaHandler<TEnv = Record<string, unknown>>(
   }
   const opts = resolveOptions(options);
   try {
-    void app.emit?.('startup');
+    void Promise.resolve(app.emit?.('startup')).catch(() => {});
   } catch {
     // A startup listener failure must not prevent handler creation;
     // request handling surfaces app errors per invocation.
   }
   return async (event: unknown): Promise<LambdaResult> => {
-    const { request, format } = parseLambdaEvent(event, options);
+    const { request, format } = parseLambdaEventResolved(event, opts);
     const pending: Promise<unknown>[] = [];
     const ctx: ExecutionContext = {
       waitUntil: (promise) => {
@@ -634,7 +789,7 @@ export function lambdaHandler<TEnv = Record<string, unknown>>(
     };
     try {
       const response = await app.fetch(request, opts.env, ctx);
-      const result = await responseToLambdaResult(response, format, options, request.method);
+      const result = await responseToLambdaResultResolved(response, format, opts, request.method);
       // Lambda freezes after the response: background work completes
       // inside the invocation or not at all. Failures settle without
       // changing the response (backgroundAfterResponse is not claimed).

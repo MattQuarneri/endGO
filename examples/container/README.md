@@ -69,7 +69,9 @@ docker push us-docker.pkg.dev/<project>/<repo>/endgo-container-example:2027-01-0
 gcloud run deploy endgo-container-example \
   --image us-docker.pkg.dev/<project>/<repo>/endgo-container-example:2027-01-02 \
   --port 8080 --region <region> \
-  --set-env-vars DATABASE_URL=<injected-by-operator-or-secret-manager>
+  --set-secrets DATABASE_URL=<secret-name>:latest
+# Secrets via Secret Manager references, never --set-env-vars with a
+# secret value in CLI args (shell history / process list exposure).
 ```
 
 Cloud Run injects `$PORT`; a new revision takes traffic per the

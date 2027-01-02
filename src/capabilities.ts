@@ -441,6 +441,31 @@ export function reconcileCapabilities(
 ): ReconciledCapabilities {
   const decisions: string[] = [];
 
+  if (!operator || typeof operator !== 'object' || Array.isArray(operator)) {
+    throw new CapabilityError(
+      'operator', null, 'operator',
+      'operator config must be an object { transports, capabilities, bindings }',
+    );
+  }
+  // Unknown operator fields fail closed: a typo'd key must not
+  // silently drop a narrowing, however the config was built.
+  for (const key of Object.keys(operator)) {
+    if (!['transports', 'capabilities', 'bindings'].includes(key)) {
+      throw new CapabilityError(
+        key, null, 'operator',
+        `operator config names unknown field "${key}"; known fields: transports, capabilities, bindings`,
+      );
+    }
+  }
+  for (const [cap, value] of Object.entries(operator.capabilities ?? {})) {
+    if (value !== 'off' && value !== 'on') {
+      throw new CapabilityError(
+        cap, null, 'operator',
+        `operator capability ${cap} must be "off" or "on"`,
+      );
+    }
+  }
+
   // Unknown operator names fail closed however the config was built; a
   // typo must not read as "no narrowing requested".
   for (const cap of Object.keys(operator.capabilities ?? {})) {
@@ -478,7 +503,7 @@ export function reconcileCapabilities(
   const transportAllow = operator.transports ? new Set(operator.transports) : null;
 
   const enabled = new Set<CapabilityName>();
-  const grpcModes: Record<string, GrpcMode> = {};
+  const grpcModeEntries = new Map<string, GrpcMode>();
 
   for (const req of requirements) {
     for (const cap of req.require ?? []) {
@@ -524,11 +549,11 @@ export function reconcileCapabilities(
             `but adapter ${manifest.adapter} offers [${modes.join(', ') || 'none'}]`,
           );
         }
-        grpcModes[req.endpoint] = req.grpc.require;
+        grpcModeEntries.set(req.endpoint, req.grpc.require);
       } else if (modes.includes(req.grpc.prefer)) {
-        grpcModes[req.endpoint] = req.grpc.prefer;
+        grpcModeEntries.set(req.endpoint, req.grpc.prefer);
       } else if (modes.includes(req.grpc.fallback)) {
-        grpcModes[req.endpoint] = req.grpc.fallback;
+        grpcModeEntries.set(req.endpoint, req.grpc.fallback);
         decisions.push(
           `endpoint ${req.endpoint}: grpc prefer ${req.grpc.prefer} unavailable on ${manifest.adapter}, using fallback ${req.grpc.fallback}`,
         );
@@ -576,6 +601,7 @@ export function reconcileCapabilities(
   }
   const reconciledManifest: CapabilityManifest = { ...manifest, bindings, provenance };
 
+  const grpcModes: Record<string, GrpcMode> = Object.fromEntries(grpcModeEntries);
   const distinctModes = [...new Set(Object.values(grpcModes))];
   const grpcMode = distinctModes.length === 1 ? distinctModes[0] : null;
   if (distinctModes.length > 1) {
