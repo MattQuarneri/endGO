@@ -73,6 +73,7 @@ Transport shells are explicit subpath exports, never imported by the root entry:
   Bun/Node/Deno/Cloudflare/Fastly):
   [docs/connection-adapters.design.md](./docs/connection-adapters.design.md).
 - **`endgo/mcp`** — MCP **catalog seam only** for now: operation-descriptor projection, provider/transform interfaces, hidden-means-uncallable enforcement via `evaluateMcpAccess`, and the `ACTOR_EVT_SRV` event binding. There is no MCP wire server yet; the entry-point/naming/schema decisions (meta-MCP D1–D9) are still open.
+- **`endgo/agentic-ai`** — Agentic AI home gateway package: KIND layer (chat completions, embeddings, agent runs, contexts+templates, FILE resources) over TYPE providers (OpenAI-compatible cloud, loopback-pinned local, Anthropic-style translation, labelled demo) plus an MCP **client** proxy with exact-name tool allowlists (distinct from the `endgo/mcp` catalog seam; D1–D9 untouched). Example: `examples/ai-gateway/` (OpenAI-compatible Bun app, loopback + token gate). Design: [docs/agentic-ai.design.md](./docs/agentic-ai.design.md); live local/cloud/MCP verification pending (truths 37–40).
 
 ## Quickstart (Cloudflare Workers)
 

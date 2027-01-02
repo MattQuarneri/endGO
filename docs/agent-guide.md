@@ -533,6 +533,50 @@ Invariants:
   ships, durable D1/KV/SQLite bindings implement the same interface.
 
 
+## 8.6 Agentic AI home gateway
+
+`endgo/agentic-ai` packages endGO as a home AI gateway (design:
+[agentic-ai.design.md](./agentic-ai.design.md); example:
+`examples/ai-gateway/`). KIND (Keeps Intentions Notionally Declared):
+chat completions, embeddings, event-triggered agent runs,
+contexts+templates, FILE resources (Formally Identified Logical
+Entities). TYPE (Text Yielding Procedural Execution) providers:
+OpenAI-compatible cloud (https-pinned), local (loopback-pinned,
+LAN opt-in), Anthropic-style messages translation, deterministic
+labelled demo. Model aliases resolve through a declared route table
+or fail closed; fallback only per policy (`fallbackMode`, shipped
+default `'never'`), always ledgered; usage ledger is hash-chained
+with no prompt content by default. The MCP support is a **client**
+proxy to operator-configured MCP servers with exact-name tool
+allowlists — it does not decide meta-MCP D1–D9 and `endgo/mcp`
+remains a catalog seam. Live local/cloud/MCP verification is pending
+(truths 37–40); stdio MCP is truth 40.
+
+```ts
+import {
+  createAiGateway, createLocalProvider, createOpenAiCompatibleProvider,
+} from 'endgo/agentic-ai';
+
+const gateway = createAiGateway({
+  providers: [
+    createLocalProvider(), // http://127.0.0.1:11434/v1
+    createOpenAiCompatibleProvider({
+      baseUrl: 'https://api.openai.com/v1', apiKey, // from env, never a request
+    }),
+  ],
+  routes: [{
+    alias: 'default',
+    primary: { provider: 'local', model: 'llama3.1' },
+    fallbacks: [{ provider: 'openai', model: '<cloud-model>' }],
+  }],
+  policy: { fallbackMode: 'on-unavailable' }, // shipped default: 'never'
+});
+const result = await gateway.chat({
+  model: 'default',
+  messages: [{ role: 'user', content: 'hello' }],
+});
+```
+
 ## 9. Portability discipline (modifying endGO itself)
 
 Full treatment: [portability-types.design.md](./portability-types.design.md).
@@ -592,6 +636,10 @@ npm run smoke:package # packed-tarball consumer smoke
   ([plan](./data-first-codegen.plan.md)).
 - **MCP wire server** — `endgo/mcp` is a catalog seam; meta-MCP
   decisions D1–D9 are open ([plan](./meta-mcp.implementation.plan.md)).
+- **Agentic AI live verification** — `endgo/agentic-ai` is
+  fake-fetch/demo tested; live local model, live cloud, live MCP
+  proxy, and stdio MCP are pending truths 37–40
+  ([design](./agentic-ai.design.md) §2).
 - **Better Auth binding** — design + example only (§7).
 - **Fastly capability profile** — none; `probeRuntime` fail-closes on
   Fastly. **Fastly CLI build/deploy unverified** end-to-end.

@@ -1186,17 +1186,18 @@ export class AiGateway {
           { ...rest, model: target.model },
           { signal: controller.signal, maxStreamBytes: this.policy.maxStreamBytes },
         );
-        iterator = iterable[Symbol.asyncIterator]();
+        const providerIterator = iterable[Symbol.asyncIterator]();
+        iterator = providerIterator;
         // First-byte timeout: the policy timeout bounds time to first
         // chunk; a healthy long stream is bounded by maxStreamBytes.
         let first = true;
         for (;;) {
           let next: IteratorResult<ProviderChatChunk>;
           if (first) {
-            next = await this.withTimeout(() => iterator.next(), opts.signal);
+            next = await this.withTimeout(() => providerIterator.next(), opts.signal);
             first = false;
           } else {
-            next = await iterator.next();
+            next = await providerIterator.next();
           }
           if (next.done) break;
           const raw = next.value;

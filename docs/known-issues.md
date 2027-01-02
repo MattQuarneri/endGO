@@ -10,15 +10,16 @@ intention ([policy.design.md](./policy.design.md),
 `pending-tests/sdep.pending.ts`, and
 `pending-tests/paddle-cloudflare.pending.ts`,
 `pending-tests/dynamic-worker-loader.pending.ts`, and
-`pending-tests/cloud-management.pending.ts`, and
-`pending-tests/deployment-targets.pending.ts`
-(`npm run test:pending` runs all seven); this file is the prose index
-of that gap. Updated 2027-01-02 (Deployment targets slice,
-docs/deployment-targets.design.md).
+`pending-tests/cloud-management.pending.ts`,
+`pending-tests/deployment-targets.pending.ts`, and
+`pending-tests/agentic-ai.pending.ts`
+(`npm run test:pending` runs all eight); this file is the prose index
+of that gap. Updated 2027-01-02 (Agentic AI slice,
+docs/agentic-ai.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-29 pending tests, 0 passing — by design. Policy truths 1–11 name
+33 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2 (5–6 graduated
 2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
 (14 graduated 2026-12-30); SDEP truths 17–22 in
@@ -26,7 +27,8 @@ sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
 paddle-cloudflare.design.md §2; Dynamic Worker Loader truth 29 in
 dynamic-worker-loader.design.md §2 (29–30); Cloud Management
 truths 31–33 in cloud-management.design.md §2; deployment-target
-truths 34–36 in deployment-targets.design.md §2:
+truths 34–36 in deployment-targets.design.md §2; Agentic AI truths
+37–40 in agentic-ai.design.md §2:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -141,6 +143,24 @@ truths 34–36 in deployment-targets.design.md §2:
 36. Azure provider behind the cloud-management seam (Container Apps
     revisions/traffic), env credentials, fake-fetch then live
     verification. (deployment-targets.design §2)
+37. Live local model for Agentic AI (`endgo/agentic-ai` +
+    `examples/ai-gateway/`): real loopback model server (Ollama or
+    other OpenAI-compatible endpoint), chat + streaming + embeddings
+    + agent run. Wire shapes follow vendor-documented conventions;
+    fake-fetch/demo tested only, field mapping unverified-live.
+    (agentic-ai.design §2)
+38. Live cloud provider for Agentic AI: real OpenAI-compatible
+    and/or Anthropic-style key, completion + streaming + usage and
+    401/429/5xx error mapping against the live API. No live call has
+    run. (agentic-ai.design §2)
+39. Live MCP server proxy: real streamable-HTTP MCP server,
+    initialize/session, tools/list, allowlisted tools/call,
+    SSE-framed responses, agent loop driving a real tool.
+    Fake-fetch tested only. (agentic-ai.design §2)
+40. Stdio MCP servers behind the Agentic AI proxy: JSON-RPC over a
+    child process's stdio needs a process-spawning seam core
+    deliberately lacks; seam placement (example-only vs adapter) is
+    Matthew's call. (agentic-ai.design §2/§10)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
@@ -259,6 +279,24 @@ live container truth; container base image `oven/bun:1.4-alpine`,
 port 8080, `/health`; ceremony required only when the intent
 declares it; descriptor payload/ingress numbers are declared facts
 awaiting live correction. Shipped defaults awaiting ratification.
+Agentic AI (`DEFAULT_AGENTIC_AI_POLICY`, agentic-ai.design.md §6):
+local-first `default` alias shape, `fallbackMode 'never'`,
+`recordPromptContent false` (privacy default), `maxMessages 256`,
+`maxPromptBytes 1MiB`, `maxOutputTokensCap 32768`,
+`requestTimeoutMs 120s` (streaming: first byte), `maxStreamBytes
+16MiB`, `maxAgentSteps 4`, `maxToolResultBytes 64KiB`,
+`maxAgentTotalTokens 0` (unbounded), `ledgerCapacity 1000`,
+`mcpToolsCacheTtlSeconds 60`, `maxFileBytes 4MiB`,
+`maxTemplateBytes 256KiB`; Anthropic `anthropic-version 2023-06-01`,
+default `max_tokens 4096`; MCP exact-name allowlist (wildcards
+refused), timeout 30s; gateway port 3211, loopback bind, token
+minimum 8 chars; local base URL default
+`http://127.0.0.1:11434/v1`. Hostnames in operator-configured base
+URLs are not resolved/pinned by IP (DNS rebinding out of scope);
+state (ledger/templates/contexts/FILEs/MCP session) in-memory; chat
+content parts text-only; no cost-in-currency (tokens only), no rate
+limiting/multi-user auth; agent runs synchronous, no trigger
+subscriptions. Shipped defaults awaiting ratification.
 
 ## Next steps (sequence)
 
@@ -296,6 +334,12 @@ awaiting live correction. Shipped defaults awaiting ratification.
    AWS mapping for 33 (Lambda vs ECS) and container order for 35
    are Matthew's calls; Lambda response streaming / WebSocket API
    as pending truths vs manifest-none is his call.
+10. **Agentic AI:** live local model (37), live cloud (38), live MCP
+    proxy (39) when a model server / keys / MCP server are supplied;
+    stdio MCP seam placement (40), MCP allowlist wildcards, price
+    table for cost ledgering, trigger transports + durable runs,
+    persistent store, and whether `recordPromptContent: true` should
+    exist are Matthew's calls (agentic-ai.design §10).
 
 Each wave: adversarial review before merge, full gate
 (`check:all`, default suite, build, package smoke), compare-verified.
