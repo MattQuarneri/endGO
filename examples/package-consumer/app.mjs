@@ -13,6 +13,7 @@ import { buildPaddleCheckoutConfig } from 'endgo/commerce/paddle';
 import { createEandEService } from 'endgo/EandE';
 import { createCloudManager, createDemoProvider, checkDeploymentCompatibility } from 'endgo/cloud-management';
 import { lambdaHandler } from 'endgo/adapters/lambda';
+import { createAiGateway, createDemoAiProvider } from 'endgo/agentic-ai';
 
 assert.equal(typeof denoUpgradeHandler, 'function');
 
@@ -215,6 +216,19 @@ try {
   );
   assert.equal(compat.ok, false);
   assert.match(compat.failures[0].guidance, /cloudflare-workers/);
+
+  // Agentic AI subpath resolves and the demo gateway answers.
+  const aiGateway = createAiGateway({
+    providers: [createDemoAiProvider()],
+    routes: [{ alias: 'default', primary: { provider: 'demo', model: 'demo-echo' } }],
+  });
+  const aiResult = await aiGateway.chat({
+    model: 'default',
+    messages: [{ role: 'user', content: 'package smoke' }],
+  });
+  assert.equal(aiResult.demo, true);
+  assert.match(aiResult.message.content, /\[demo\] echo: package smoke/);
+  assert.equal(await aiGateway.verifyLedger(), true);
 
   console.log(
     'Installed tarball: Node HTTP/1.1 + HTTP/2 servers, middleware, router, ' +
