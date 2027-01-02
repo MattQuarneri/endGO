@@ -59,6 +59,10 @@
       "types": "./dist/adapters/fastly.d.ts",
       "import": "./dist/adapters/fastly.js"
     },
+    "./adapters/lambda": {
+      "types": "./dist/adapters/lambda.d.ts",
+      "import": "./dist/adapters/lambda.js"
+    },
     "./adapters/node": {
       "types": "./dist/adapters/node.d.ts",
       "import": "./dist/adapters/node.js"
