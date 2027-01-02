@@ -213,9 +213,10 @@ headers; passthrough is a leakage path, §5).
   wire shape (Ollama and peers serve it), but the base URL is pinned to
   loopback by default — `127.0.0.0/8`, `::1`, `localhost`, http or
   https. A LAN address (model on another home machine) requires the
-  explicit `allowPrivateNetwork` opt-in at construction; public
-  addresses are always refused for the local provider, so "local"
-  cannot be silently repointed at the internet. An optional local API
+  explicit `allowPrivateNetwork` opt-in at construction (a named LAN
+  host is allowed only under that opt-in; hostnames are not resolved,
+  §5.3); public IP literals are always refused for the local
+  provider, so "local" cannot be silently repointed at the internet. An optional local API
   key (some local servers want one) follows the same closure rules.
 - **Anthropic-style provider** (`createAnthropicProvider`): translates
   KIND chat to the Messages shape (`POST {base}/messages`,

@@ -809,7 +809,7 @@ export class AiGateway {
   usageTotals(): { provider: string; providerModel: string; requests: number; totalTokens: number }[] {
     const totals = new Map<string, { provider: string; providerModel: string; requests: number; totalTokens: number }>();
     for (const entry of this.ledgerEntries) {
-      if (!entry.provider || entry.outcome !== 'ok') continue;
+      if (!entry.provider || (entry.outcome !== 'ok' && entry.outcome !== 'fallback')) continue;
       const key = `${entry.provider}\0${entry.providerModel ?? ''}`;
       const row = totals.get(key) ?? {
         provider: entry.provider, providerModel: entry.providerModel ?? '',
