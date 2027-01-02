@@ -1,6 +1,6 @@
 # endGO known issues
 
-Step 5 of the TDD procedure: known issues (with defaults and
+Step 5 of the Truth-Driven Development procedure: known issues (with defaults and
 non-working/underspecified work) and next steps bridging documented
 intention ([policy.design.md](./policy.design.md),
 [deployment.design.md](./deployment.design.md), step 1) and code
@@ -8,21 +8,23 @@ intention ([policy.design.md](./policy.design.md),
 `pending-tests/policy.pending.ts`,
 `pending-tests/deployment.pending.ts`,
 `pending-tests/sdep.pending.ts`, and
-`pending-tests/paddle-cloudflare.pending.ts`, and
-`pending-tests/dynamic-worker-loader.pending.ts`
-(`npm run test:pending` runs all five); this file is the prose index
-of that gap. Updated 2027-01-01 (Dynamic Worker Loader slice,
-docs/dynamic-worker-loader.design.md).
+`pending-tests/paddle-cloudflare.pending.ts`,
+`pending-tests/dynamic-worker-loader.pending.ts`, and
+`pending-tests/cloud-management.pending.ts`
+(`npm run test:pending` runs all six); this file is the prose index
+of that gap. Updated 2027-01-01 (Cloud Management slice,
+docs/cloud-management.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-23 pending tests, 0 passing — by design. Policy truths 1–11 name
+26 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2 (5–6 graduated
 2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
 (14 graduated 2026-12-30); SDEP truths 17–22 in
 sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
 paddle-cloudflare.design.md §2; Dynamic Worker Loader truth 29 in
-dynamic-worker-loader.design.md §2 (29–30):
+dynamic-worker-loader.design.md §2 (29–30); Cloud Management
+truths 31–33 in cloud-management.design.md §2:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -99,6 +101,25 @@ dynamic-worker-loader.design.md §2 (29–30):
     a real account; script dry-run tested only, wrangler unverified
     offline, no in-Worker practice gate on this path.
     (dynamic-worker-loader.design §0/§2)
+31. Live Cloudflare verification for Cloud Management
+    (`endgo/cloud-management` + `examples/cloud-dashboard/`): real
+    account + scoped API token, list → stage → practice → promote
+    @100% → big-hook against the live Workers Scripts/Versions/
+    Deployments API. Endpoint shapes checked against Cloudflare's
+    published docs 2027-01-01; provider is fake-fetch tested only,
+    response-field mapping unverified-live. Practice is an
+    existence/deployability check (no preview-URL rehearsal on this
+    API surface); stage uploads one module, dashboard accepts no
+    bindings; ledger/practice/confirmation state in-memory.
+    (cloud-management.design §2/§6)
+32. GCP provider behind the cloud-management seam (Cloud Run
+    services/revisions is the natural first mapping), env
+    credentials, fake-fetch then live verification.
+    (cloud-management.design §2)
+33. AWS provider behind the cloud-management seam (Lambda
+    versions/aliases vs ECS services is Matthew's mapping call),
+    env credentials, fake-fetch then live verification.
+    (cloud-management.design §2/§9)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
@@ -193,7 +214,13 @@ dynamic-worker-loader.design.md §5): `outbound 'none'`
 (platform defaults), `maxPackageBytes` 10 MiB, `maxModules` 256;
 package `env` empty by default; compatibilityDate required explicit
 (no default). Shipped defaults awaiting ratification.
-SDEP (`DEFAULT_SDEP_POLICY`, sdep-canonical.design.md §2):
+Cloud Management (`DEFAULT_CLOUD_MANAGEMENT_POLICY`,
+cloud-management.design.md §5): `confirmBeforeDeploy true`,
+`confirmTtlMs 5m`, `requirePractice true`, `maxPracticeAgeMs 15m`,
+`cacheTtlSeconds 15`, `cacheCapacity 128`, `ledgerCapacity 1000`,
+`maxUploadBytes 10MiB`; Cloudflare provider `timeoutMs 15s`;
+dashboard port 3210, loopback bind. Shipped defaults awaiting
+ratification. SDEP (`DEFAULT_SDEP_POLICY`, sdep-canonical.design.md §2):
 `deploy.allowToLive true`, `promote.requireStaged false`,
 `dispatch.stageHeader 'allow'`, `idempotency.ttlMs 24h` (floor),
 `retention` unlimited (0/0), `guard {threatRatio 0.8, minSamples 1}`,
@@ -226,6 +253,13 @@ awaiting ratification — hosts narrow via options.
 7. **SDEP pending truths:** webhook delivery (17), IMMEDIATE guard
    watch (18), AFFINITY pinning (19), rate limiting (20), RESUME
    verb (21), META POLICY provenance (22) — order is Matthew's call.
+8. **Cloud Management:** live Cloudflare verification (31) when a
+   scoped token + account are supplied; preview-URL practice,
+   multi-module stage, persistent ledger binding; GCP (32) and AWS
+   (33) providers. Dashboard has no Host-header/DNS-rebinding check
+   beyond loopback bind + local token gate (token is never embedded
+   or stored in the page, and cross-origin callers cannot set the
+   auth header without a preflight this server never approves).
 
 Each wave: adversarial review before merge, full gate
 (`check:all`, default suite, build, package smoke), compare-verified.

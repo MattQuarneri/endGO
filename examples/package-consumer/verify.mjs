@@ -40,6 +40,8 @@ try {
     'dist/commerce/paddle.js',
     'dist/commerce/paddle.d.ts',
     // Exact case: the EandE subpath is case-sensitive.
+    'dist/cloud-management/index.js',
+    'dist/cloud-management/index.d.ts',
     'dist/EandE/index.js',
     'dist/EandE/index.d.ts',
     // The agent skill and guide ship inside the npm package.

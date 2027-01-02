@@ -272,7 +272,7 @@ function deepRedact<T>(value: T, secrets: readonly string[]): T {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = deepRedact(v, secrets);
+      out[redactSecrets(k, secrets)] = deepRedact(v, secrets);
     }
     return out as T;
   }
@@ -568,7 +568,10 @@ export class CloudManager {
     if (
       typeof upload.compatibilityDate !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}$/.test(upload.compatibilityDate) ||
-      Number.isNaN(Date.parse(`${upload.compatibilityDate}T00:00:00Z`))
+      Number.isNaN(Date.parse(`${upload.compatibilityDate}T00:00:00Z`)) ||
+      // Roundtrip check: Date.parse rolls 2026-02-30 over to March.
+      new Date(Date.parse(`${upload.compatibilityDate}T00:00:00Z`)).toISOString().slice(0, 10) !==
+        upload.compatibilityDate
     ) {
       fail('INVALID_PARAMS', 'upload.compatibilityDate is required explicitly as YYYY-MM-DD (no silent platform default)');
     }
@@ -765,7 +768,8 @@ export class CloudManager {
   private normalizeError(err: unknown): CloudManagementError {
     if (err instanceof CloudManagementError) {
       return new CloudManagementError(
-        err.code,
+        // A provider-supplied code is untrusted text too.
+        /^[A-Z][A-Z0-9_]*$/.test(err.code) ? err.code : 'PROVIDER_ERROR',
         redactSecrets(err.message, this.secrets).slice(0, 500),
         err.httpStatus,
       );
@@ -894,6 +898,10 @@ export class CloudManager {
 
   private recordStage(params: ActionParams, versionId: string): void {
     const key = this.ceremonyKey(params, versionId);
+    if (!this.practiceRecords.has(key) && this.practiceRecords.size >= 1024) {
+      const oldest = this.practiceRecords.keys().next().value as string;
+      this.practiceRecords.delete(oldest);
+    }
     const dag = this.ceremonyDag();
     dag.applyState('stage', 'done');
     this.practiceRecords.set(key, {
@@ -909,6 +917,11 @@ export class CloudManager {
 
   private recordPractice(params: ActionParams, report: PracticeReport): void {
     const key = this.ceremonyKey(params, params.versionId!);
+    // Bounded state: evict oldest ceremony records past the cap.
+    if (!this.practiceRecords.has(key) && this.practiceRecords.size >= 1024) {
+      const oldest = this.practiceRecords.keys().next().value as string;
+      this.practiceRecords.delete(oldest);
+    }
     let record = this.practiceRecords.get(key);
     // A failed practice is terminal in the Dag; a re-practice (e.g.
     // after a transient provider error) starts a fresh graph with the

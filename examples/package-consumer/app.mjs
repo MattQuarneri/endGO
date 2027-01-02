@@ -11,6 +11,7 @@ import { RegExRouter } from 'endgo/routers';
 import { createCommerce } from 'endgo/commerce';
 import { buildPaddleCheckoutConfig } from 'endgo/commerce/paddle';
 import { createEandEService } from 'endgo/EandE';
+import { createCloudManager, createDemoProvider } from 'endgo/cloud-management';
 
 assert.equal(typeof denoUpgradeHandler, 'function');
 
@@ -180,6 +181,17 @@ try {
     }),
     /physical/,
   );
+
+  // Cloud Management subpath resolves and the demo ceremony runs.
+  const cloudManager = createCloudManager({
+    providers: [createDemoProvider()],
+    policy: { confirmBeforeDeploy: false },
+  });
+  const cloudStatus = await cloudManager.status('demo');
+  assert.equal(cloudStatus.demo, true);
+  await cloudManager.practice('demo', 'demo-api', 'demo-ver-2');
+  const promoted = await cloudManager.promote('demo', 'demo-api', 'demo-ver-2');
+  assert.equal(promoted.deployment.versions[0].versionId, 'demo-ver-2');
 
   console.log(
     'Installed tarball: Node HTTP/1.1 + HTTP/2 servers, middleware, router, ' +

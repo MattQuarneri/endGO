@@ -146,9 +146,9 @@ structural fetch seam (same pattern as `endgo/commerce/paddle`).
   (services/versions/deployments/status) with a policy TTL, bounded
   capacity, invalidated on any mutation for that service. This is a
   read cache only; it never caches credentials or mutation results.
-- **`Scheduler`** is deliberately **not** used yet: there are no timed
-  jobs (health polling, scheduled deploys) in this slice. Naming it
-  here as a future fit rather than forcing it in.
+- **`Scheduler` (structures)** orders confirmation expiry: each
+  outstanding confirmation is scheduled at its expiry and swept in
+  due order. Health polling / scheduled deploys remain a future fit.
 - cloudC's intent compiler (`src/cloudC.ts`) is not wrapped: managing
   providers is an adapter-side concern in cloudC's own terms ("No
   credentials … or provider calls belong here. Adapters own those.").
@@ -191,13 +191,14 @@ ratification, not decisions:
 | --- | --- | --- |
 | `readOnly` | `false` | refuse every mutation (stage/practice/promote/big-hook) |
 | `allowedActions` | all seven actions | allow-list; anything else refused |
-| `confirmBeforeDeploy` | `true` | mutations need a single-use confirmation bound to the exact action+params |
+| `confirmBeforeDeploy` | `true` | stage/promote/big-hook need a single-use confirmation bound to the exact action+params |
 | `confirmTtlMs` | `300_000` (5m) | confirmation lifetime |
 | `requirePractice` | `true` | promote needs a passing, fresh practice for that version |
 | `maxPracticeAgeMs` | `900_000` (15m) | practice freshness window |
 | `cacheTtlSeconds` | `15` | provider-state LRU TTL (0 disables) |
 | `cacheCapacity` | `128` | LRU bound |
 | `ledgerCapacity` | `1000` | retained ledger entries (chain anchor kept) |
+| `maxUploadBytes` | `10 MiB` | stage code cap (code ceiling 64 MiB) |
 
 Unknown policy keys, NaN/negative/wrong-typed values, and unknown action
 names are construction errors naming the key (fail closed; a typo must
