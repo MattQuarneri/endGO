@@ -122,6 +122,10 @@
     "./EandE": {
       "types": "./dist/EandE/index.d.ts",
       "import": "./dist/EandE/index.js"
+    },
+    "./cloud-management": {
+      "types": "./dist/cloud-management/index.d.ts",
+      "import": "./dist/cloud-management/index.js"
     }
   },
   "scripts": {
@@ -136,7 +140,7 @@
     "smoke:package": "node examples/package-consumer/verify.mjs",
     "test": "bun test",
     "test:worker": "npm --prefix platforms/cloudflare run test:worker",
-    "test:pending": "bun test ./pending-tests/policy.pending.ts ./pending-tests/deployment.pending.ts ./pending-tests/sdep.pending.ts ./pending-tests/paddle-cloudflare.pending.ts ./pending-tests/dynamic-worker-loader.pending.ts"
+    "test:pending": "bun test ./pending-tests/policy.pending.ts ./pending-tests/deployment.pending.ts ./pending-tests/sdep.pending.ts ./pending-tests/paddle-cloudflare.pending.ts ./pending-tests/dynamic-worker-loader.pending.ts ./pending-tests/cloud-management.pending.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261223.1",
