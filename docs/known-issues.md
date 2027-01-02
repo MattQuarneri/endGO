@@ -10,21 +10,23 @@ intention ([policy.design.md](./policy.design.md),
 `pending-tests/sdep.pending.ts`, and
 `pending-tests/paddle-cloudflare.pending.ts`,
 `pending-tests/dynamic-worker-loader.pending.ts`, and
-`pending-tests/cloud-management.pending.ts`
-(`npm run test:pending` runs all six); this file is the prose index
-of that gap. Updated 2027-01-01 (Cloud Management slice,
-docs/cloud-management.design.md).
+`pending-tests/cloud-management.pending.ts`, and
+`pending-tests/deployment-targets.pending.ts`
+(`npm run test:pending` runs all seven); this file is the prose index
+of that gap. Updated 2027-01-02 (Deployment targets slice,
+docs/deployment-targets.design.md).
 
 ## Pending truths (tests checked in, currently failing)
 
-26 pending tests, 0 passing — by design. Policy truths 1–11 name
+29 pending tests, 0 passing — by design. Policy truths 1–11 name
 their desired truth in policy.design.md §2 (5–6 graduated
 2026-12-31); deployment truths 12–16 in deployment.design.md §2/§7
 (14 graduated 2026-12-30); SDEP truths 17–22 in
 sdep-canonical.design.md §1; Paddle-Cloudflare truths 27–28 in
 paddle-cloudflare.design.md §2; Dynamic Worker Loader truth 29 in
 dynamic-worker-loader.design.md §2 (29–30); Cloud Management
-truths 31–33 in cloud-management.design.md §2:
+truths 31–33 in cloud-management.design.md §2; deployment-target
+truths 34–36 in deployment-targets.design.md §2:
 
 1. accessControl HTTP defaults allow when `defaultPolicy` omitted; MCP
    defaults deny. Desired: deny both / require explicit. (§2.7)
@@ -120,6 +122,25 @@ truths 31–33 in cloud-management.design.md §2:
     versions/aliases vs ECS services is Matthew's mapping call),
     env credentials, fake-fetch then live verification.
     (cloud-management.design §2/§9)
+34. Live Lambda deploy: real AWS account, endGO app behind a
+    Function URL and an API Gateway HTTP API; synthetic-event shapes
+    (headers, cookies, binary/base64), the 30s API Gateway ingress
+    ceiling vs the 15min function ceiling, and cold starts verified
+    live. Adapter (`endgo/adapters/lambda`) is synthetic-event
+    tested only; buffered bodies, no WebSocket, no response
+    streaming (manifest claims none, target check fails closed).
+    (deployment-targets.design §2/§6)
+35. Live container deploy: build `examples/container/` with a real
+    Docker (none in the build environment — image unbuilt, entry
+    server verified under Bun only), push to a registry, deploy to
+    GCP Cloud Run (first named target, shipped-default order),
+    verify $PORT contract, health/startup probe, scale-from-zero,
+    WebSocket. ECS/Azure Container Apps follow; no registry API
+    client exists (descriptor + documented commands only).
+    (deployment-targets.design §2/§7)
+36. Azure provider behind the cloud-management seam (Container Apps
+    revisions/traffic), env credentials, fake-fetch then live
+    verification. (deployment-targets.design §2)
 ## Known issues without pending tests yet (SDEP canonical)
 
 23. SDEP seam re-entrancy: `promoteGuard` / `artifactResolver` /
@@ -160,7 +181,7 @@ are added as each wave starts, docs → tests → code:
   provider error, consent category set + legacy personalization←tracking
   fallback, offer scoring weights, claim token size, beta capabilities
   satisfy requirements without opt-in, META CAPABILITIES exposes binding
-  values (doc says names only), Lambda/Workers `maxRequestMs: null`,
+  values (doc says names only), Workers `maxRequestMs: null` (Lambda fixed 2027-01-02: 900000),
   UDP queue cap literal, WS `maxFrameBytes` unbounded by default, cache
   unbounded + miss-only increment default, Guard signal weights/decay,
   resolver precedence unvalidated.
@@ -169,7 +190,10 @@ are added as each wave starts, docs → tests → code:
   TCP beta unimplemented (fail-closed), Fastly CLI build/deploy
   unverified, no `fastly-compute` capability profile, HTTP/3
   ingress-only, gRPC translated-only, trusted client address not
-  surfaced.
+  surfaced. Lambda adapter buffered-only (no response streaming, no
+  WebSocket API event shape, authorizer claims not surfaced);
+  container image unbuilt/unverified (truth 35); deployment-target
+  declared facts unverified-live until truths 34–36.
 - **Commerce gaps:** Stripe seam-only, Shopify physical parked, no
   live Paddle sandbox end-to-end run (pending truth 27; D1 durable
   binding + KV entitlement cache shipped 2026-12-31 as
@@ -228,6 +252,13 @@ ratification. SDEP (`DEFAULT_SDEP_POLICY`, sdep-canonical.design.md §2):
 `webhook.allowedHosts []`; capability lists (runtimes incl. wasm/
 go/python the JS binding cannot execute) likewise shipped defaults
 awaiting ratification — hosts narrow via options.
+Deployment targets (deployment-targets.design.md §8): Lambda adapter
+6 MiB request/response buffer caps, generic-502 on app error, https
+scheme assumption, binary content-type list; Cloud Run first for the
+live container truth; container base image `oven/bun:1.4-alpine`,
+port 8080, `/health`; ceremony required only when the intent
+declares it; descriptor payload/ingress numbers are declared facts
+awaiting live correction. Shipped defaults awaiting ratification.
 
 ## Next steps (sequence)
 
@@ -260,6 +291,11 @@ awaiting ratification — hosts narrow via options.
    beyond loopback bind + local token gate (token is never embedded
    or stored in the page, and cross-origin callers cannot set the
    auth header without a preflight this server never approves).
+9. **Deployment targets:** live Lambda verification (34), container
+   image build/push/Cloud Run deploy (35), Azure provider (36);
+   AWS mapping for 33 (Lambda vs ECS) and container order for 35
+   are Matthew's calls; Lambda response streaming / WebSocket API
+   as pending truths vs manifest-none is his call.
 
 Each wave: adversarial review before merge, full gate
 (`check:all`, default suite, build, package smoke), compare-verified.

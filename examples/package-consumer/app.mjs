@@ -11,7 +11,8 @@ import { RegExRouter } from 'endgo/routers';
 import { createCommerce } from 'endgo/commerce';
 import { buildPaddleCheckoutConfig } from 'endgo/commerce/paddle';
 import { createEandEService } from 'endgo/EandE';
-import { createCloudManager, createDemoProvider } from 'endgo/cloud-management';
+import { createCloudManager, createDemoProvider, checkDeploymentCompatibility } from 'endgo/cloud-management';
+import { lambdaHandler } from 'endgo/adapters/lambda';
 
 assert.equal(typeof denoUpgradeHandler, 'function');
 
@@ -192,6 +193,28 @@ try {
   await cloudManager.practice('demo', 'demo-api', 'demo-ver-2');
   const promoted = await cloudManager.promote('demo', 'demo-api', 'demo-ver-2');
   assert.equal(promoted.deployment.versions[0].versionId, 'demo-ver-2');
+
+  // Lambda adapter subpath resolves and serves a synthetic event;
+  // deployment-target check fails closed for websocket on Lambda.
+  const lambdaResult = await lambdaHandler(app)({
+    version: '2.0',
+    rawPath: '/health',
+    rawQueryString: '',
+    headers: { host: 'example.lambda-url.us-east-1.on.aws' },
+    requestContext: {
+      domainName: 'example.lambda-url.us-east-1.on.aws',
+      http: { method: 'GET' },
+    },
+    isBase64Encoded: false,
+  });
+  assert.equal(lambdaResult.statusCode, 200);
+  assert.deepEqual(JSON.parse(lambdaResult.body), { status: 'ok' });
+  const compat = checkDeploymentCompatibility(
+    { service: 'chat', endpoints: [{ endpoint: '/chat', require: ['websocket'] }] },
+    'aws-lambda-function-url',
+  );
+  assert.equal(compat.ok, false);
+  assert.match(compat.failures[0].guidance, /cloudflare-workers/);
 
   console.log(
     'Installed tarball: Node HTTP/1.1 + HTTP/2 servers, middleware, router, ' +

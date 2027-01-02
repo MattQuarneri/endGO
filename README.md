@@ -161,6 +161,19 @@ serveFastly(app);
 ```
 See [platforms/fastly/](./platforms/fastly/) for the example service (adapter dispatch is tested locally; a Fastly CLI build/deploy has not been run from this repo yet).
 
+### AWS Lambda
+Lambda invokes a handler with an API Gateway / Function URL event, not a web `Request`. Use the adapter (buffered bodies, no WebSocket or response streaming — the capability manifest says so and the deployment-target check fails closed):
+
+```ts
+import { lambdaHandler } from 'endgo/adapters/lambda';
+export const handler = lambdaHandler(app);
+```
+
+Synthetic-event tested; a live Lambda deploy is pending truth 34. See [deployment-targets.design.md](./docs/deployment-targets.design.md).
+
+### Containers (ECS / Cloud Run / Azure Container Apps)
+The same app packaged as an OCI image whose entry is the Bun adapter on `$PORT`: see [examples/container/](./examples/container/README.md) (Dockerfile, health endpoint, registry push commands labelled unverified-live; image build/deploy is pending truth 35).
+
 ### Deno
 Deno passes per-request handler info (`remoteAddr`, `completed`) where `app.fetch` expects `workerEnv`, so `Deno.serve(app.fetch)` does not type-check. Use the adapter, which keeps handler info out of `server.env`:
 ```ts
@@ -202,6 +215,8 @@ endGO includes pre-configured launch scripts and boilerplate for rapid deploymen
 | Deno / Deno Deploy | Use `serveDeno()` / `denoFetchHandler()` adapter | ✅ Supported |
 | Bun | Use `app.listen()` or `serveBun()` | ✅ Supported |
 | Node.js | Use `serveNode()` adapter | ✅ Supported |
+| AWS Lambda | Use `lambdaHandler()` adapter | 🧪 Adapter, synthetic-event tested; live deploy pending (truth 34) |
+| Containers (ECS/Cloud Run/Container Apps) | [examples/container/](./examples/container/README.md) | 🧪 Packaging example; image build/deploy unverified (truth 35) |
 
 See the `platforms/` directory README for quick-start guides.
 

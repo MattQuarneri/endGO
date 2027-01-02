@@ -55,6 +55,33 @@ Truth-Driven order:
    does not provide — choose a container or Workers target, or drop
    the requirement."
 
+Matthew's framing of the model (2027-01-02): **KIND** is *Keeps
+Intentions Notionally Declared* and **TYPE** is *Text Yielding
+Procedural Execution*. The power of cloudC was to abstract cloud
+services into functional kinds that could be implemented against
+different provider types, and the deployment-target layer keeps that
+split explicit:
+
+- A **KIND** keeps the intention notionally declared. The functional
+  kinds here are the materialization kinds — `function`,
+  `container`, `local-process` — together with the intention itself
+  (endpoints, state, ceremony, env names, payload): what is wanted,
+  declared once, naming no provider.
+- A **TYPE** is the text that yields procedural execution against a
+  specific provider: the Workers script bundle, the Lambda handler
+  behind a Function URL or API Gateway, the ECS task definition, the
+  Cloud Run revision, the Container Apps revision, the Bun process —
+  plus the adapter code that compiles the intention into that
+  provider's shapes. A deployment target (§3) is a TYPE: a concrete
+  provider realization of a KIND, carrying the declared facts the
+  intention is reconciled against.
+- The compatibility check (§5) is where KIND meets TYPE: the
+  declared intention is proven against the type's facts before any
+  procedural text executes, and a type that cannot honor the kind's
+  intention fails closed with guidance instead of silently
+  downgrading it. New provider types implement existing kinds; they
+  do not redefine the intention.
+
 The same app, three materializations:
 
 ```ts
@@ -230,7 +257,13 @@ profile of the place the intention would land:
 - State and ceremony requirements check against descriptor offerings
   with the same fail-closed shape.
 - Operator config (`ENDGO_*`) still only narrows; passing operator
-  config to the check cannot widen a target.
+  config to the check cannot widen a target, and its shape is
+  validated (unknown fields fail, so a typo cannot silently drop a
+  narrowing). Intent, descriptor, and container-descriptor fields
+  are snapshotted once — the facts validated are the facts checked.
+  A caller-asserted descriptor cannot reuse a builtin target id with
+  different facts, and provider/capability-profile incoherence is
+  refused.
 - Every failure carries guidance naming a remedy: a different kind
   that honors the requirement, the pending truth that would build
   it, or dropping the requirement from the intention. Guidance never
@@ -241,7 +274,9 @@ profile of the place the intention would land:
 - **Buffered, not streaming.** Request and response bodies are fully
   buffered (shipped-default cap 6 MiB each, the platform sync-invoke
   ceiling; configurable downward/upward as an option, but the
-  platform ceiling still binds live). Lambda response streaming
+  platform ceiling still binds live). The response cap is enforced
+  as stream chunks arrive (the stream is cancelled past the cap),
+  so a streaming body cannot be buffered unbounded first. Lambda response streaming
   (`streamifyResponse`, Function URLs) is not implemented; the
   manifest claims `responseStreaming: false` for `aws-lambda`, so a
   streaming endpoint fails the target check instead of silently
@@ -261,10 +296,22 @@ profile of the place the intention would land:
   combining is a stated limit, not a silent one.
 - **Header smuggling:** header names/values with control characters
   or CRLF, duplicate conflicting `Content-Length`, a `Content-Length`
-  that disagrees with the decoded body, and hop-by-hop headers are
-  refused before the app runs. `x-forwarded-*` is not trusted for
-  URL construction; scheme is `https` unless the operator overrides
-  it in options.
+  that disagrees with the decoded body, and hop-by-hop headers
+  (`transfer-encoding`, `trailer`, `te`, `proxy-*`, any `upgrade`)
+  are refused before the app runs; the `Connection` token list is
+  honored (named headers removed). Header count/size are capped
+  (512 pairs / 64 KiB, shipped defaults). Unknown HTTP methods are
+  verified against the constructed `Request` — a runtime that
+  silently normalizes an unknown method to GET is refused, never
+  downgraded — and `CONNECT`/`TRACE` are refused outright.
+  `x-forwarded-*` is not trusted for URL construction; scheme is
+  `https` unless the operator overrides it in options; an event with
+  neither host header nor domain name fails closed rather than
+  inventing a host. Encoded path segments (`%2F`, `%5C`) are
+  preserved verbatim and routing matches the encoded pathname; apps
+  must not `decodeURIComponent` the pathname blindly. For REST API
+  ingress the adapter uses `event.path` as-is; stage-prefix mapping
+  is API configuration.
 - **`waitUntil`** promises are awaited before the result returns:
   Lambda freezes the environment after the response, so
   background-after-response is not claimed (manifest agrees) and the

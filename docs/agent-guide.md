@@ -17,7 +17,7 @@ Subpath exports are `endgo/middleware`, `endgo/routers`, `endgo/cloudC`,
 `endgo/commerce`, `endgo/commerce/paddle`, `endgo/EandE` (exact case;
 §8.5),
 `endgo/connections` (TCP/UDP shells, §5),
-`endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,node}`, and
+`endgo/adapters/{bun,cloudflare,cloudland,deno,fastly,lambda,node}`, and
 the WebSocket upgrade seams `endgo/adapters/ws-{bun,cloudflare,deno}`.
 Zero runtime dependencies; platform type packages are devDependencies
 only and never reach shipped `.d.ts` files.
@@ -111,6 +111,23 @@ serveFastly(app);
 Example service: [platforms/fastly/](../platforms/fastly/README.md).
 Adapter dispatch is simulation-tested; a Fastly CLI build/deploy has
 not been run from this repo (§11).
+
+**AWS Lambda** — event adapter, *not* a listening server (Function
+URL / API Gateway HTTP API payload 2.0 and REST API payload 1.0;
+buffered bodies, no WebSocket, no response streaming):
+
+```ts
+import { lambdaHandler } from 'endgo/adapters/lambda';
+export const handler = lambdaHandler(app);
+```
+
+Synthetic-event tested; live deploy pending (truth 34).
+**Containers** (ECS/Cloud Run/Azure Container Apps) run the Bun
+adapter on `$PORT` from an OCI image: `examples/container/`
+(unverified-live, truth 35). Intent → target compatibility
+(materialization kinds, fail-closed guidance) is
+`checkDeploymentCompatibility` in `endgo/cloud-management`;
+see `docs/deployment-targets.design.md`.
 
 **Bun:**
 
