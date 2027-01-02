@@ -1,0 +1,16 @@
+# Secrets and local state must never enter an image layer or the
+# build context. Keep this file and Dockerfile.dockerignore identical:
+# with the repo root as build context, BuildKit reads the
+# Dockerfile-specific ignore file beside the Dockerfile.
+.git
+**/.env
+**/.env.*
+!**/.env.example
+**/.dev.vars
+**/.wrangler
+**/node_modules
+dist
+coverage
+**/*.log
+**/*.tgz
+**/.DS_Store
